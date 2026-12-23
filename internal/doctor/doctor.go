@@ -10,11 +10,18 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"xiezhi/internal/executil"
 	xzruntime "xiezhi/internal/runtime"
 )
+
+// Options configures `xzhi doctor` discovery and verification.
+type Options struct {
+	ManifestPath string
+}
 
 // ToolCheck describes the discovery result for one local tool.
 type ToolCheck struct {
@@ -47,6 +54,12 @@ type probeSpec struct {
 
 // Run discovers installed tools and command conflicts without modifying or installing anything.
 func Run(ctx context.Context, runner executil.Runner) Report {
+	return RunWithOptions(ctx, runner, Options{})
+}
+
+// RunWithOptions discovers installed tools and verifies an explicit manifest when provided.
+// When opts.ManifestPath is non-empty it never falls back to DefaultManifestPath().
+func RunWithOptions(ctx context.Context, runner executil.Runner, opts Options) Report {
 	if runner == nil {
 		runner = executil.SystemRunner{}
 	}
@@ -59,12 +72,12 @@ func Run(ctx context.Context, runner executil.Runner) Report {
 		{name: "gitleaks", versionArgs: []string{"version"}, requiredForStage: "pre-commit,ci", noteIfMissing: "缺失时相关检查将明确报 UNCOVERED", discoverOnly: true},
 		{name: "lefthook", versionArgs: []string{"version"}, requiredForStage: "git-hooks", noteIfMissing: "缺失时无法托管 Git hooks", discoverOnly: true},
 	}
-	tools := make([]ToolCheck, 0, len(specs))
+	tools := make([]ToolCheck, 0, len(specs)+2)
 	for _, s := range specs {
 		tools = append(tools, probeTool(ctx, runner, s))
 	}
-	manifestCheck, manifest := probeManifest()
-	tools = append(tools, manifestCheck, probePrivateJRE21(manifest))
+	manifestCheck, manifest := probeManifest(opts.ManifestPath)
+	tools = append(tools, manifestCheck, probePrivateJRE21(manifest, opts.ManifestPath != ""))
 
 	cmdChecks := []ToolCheck{
 		inspectCommandOnly("xz", "已知与 XZ Utils 冲突，严禁作为 xiezhi 命令名使用"),
@@ -133,38 +146,102 @@ func probeTool(ctx context.Context, runner executil.Runner, s probeSpec) ToolChe
 	return tc
 }
 
+// validateRawPath rejects empty/control/backslash/dot-traversal segments BEFORE any Clean/Abs.
+func validateRawPath(p string) bool {
+	if p == "" || len(p) > xzruntime.MaxToolPathLen || !utf8.ValidString(p) || strings.ContainsRune(p, 0) {
+		return false
+	}
+	if strings.ContainsRune(p, '\\') {
+		return false
+	}
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	segs := strings.Split(p, "/")
+	for i, seg := range segs {
+		if seg == "." || seg == ".." {
+			return false
+		}
+		if seg == "" && i != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // probeManifest reports trusted manifest.json load and per-tool verification status.
+// When explicitPath is non-empty, it never falls back to DefaultManifestPath().
 // It never echoes manifest contents or file content in notes.
-func probeManifest() (ToolCheck, *xzruntime.Manifest) {
+func probeManifest(explicitPath string) (ToolCheck, *xzruntime.Manifest) {
 	tc := ToolCheck{
 		Name:             "manifest",
 		RequiredForStage: "pre-commit,pre-push,ci",
 		Status:           "MISSING",
 		Note:             "未找到受信任 manifest.json（XZHI_MANIFEST 或默认用户本地目录）；缺失时工具版本与摘要无法核验",
 	}
-	path := xzruntime.DefaultManifestPath()
+	path := explicitPath
 	if path == "" {
+		path = xzruntime.DefaultManifestPath()
+		if path == "" {
+			return tc, nil
+		}
+	} else {
+		tc.Note = "指定的 manifest.json 不存在"
+	}
+	if !validateRawPath(path) {
+		tc.Found = false
+		tc.Status = "UNAVAILABLE"
+		tc.Note = "manifest_path_invalid"
 		return tc, nil
 	}
-	fi, err := os.Lstat(path)
+	absPath := path
+	if !filepath.IsAbs(absPath) {
+		var err error
+		absPath, err = filepath.Abs(path)
+		if err != nil {
+			tc.Status = "UNAVAILABLE"
+			tc.Note = "manifest_path_invalid"
+			return tc, nil
+		}
+	}
+	fi, err := os.Lstat(absPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return tc, nil
 		}
 		tc.Found = true
-		tc.DiscoveredPath = path
+		tc.DiscoveredPath = absPath
 		tc.Status = "UNAVAILABLE"
 		tc.Note = "manifest_stat_failed"
 		return tc, nil
 	}
 	tc.Found = true
-	tc.DiscoveredPath = path
+	tc.DiscoveredPath = absPath
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		tc.Status = "UNAVAILABLE"
 		tc.Note = "manifest_not_regular_file"
 		return tc, nil
 	}
-	m, err := xzruntime.LoadManifest(path)
+	f, err := os.OpenFile(absPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		tc.Status = "UNAVAILABLE"
+		if errors.Is(err, syscall.ELOOP) {
+			tc.Note = "manifest_not_regular_file"
+		} else {
+			tc.Note = "manifest_open_failed"
+		}
+		return tc, nil
+	}
+	ffi, fErr := f.Stat()
+	_ = f.Close()
+	if fErr != nil || !ffi.Mode().IsRegular() {
+		tc.Status = "UNAVAILABLE"
+		tc.Note = "manifest_not_regular_file"
+		return tc, nil
+	}
+	m, err := xzruntime.LoadManifest(absPath)
 	if err != nil {
 		tc.Status = "UNAVAILABLE"
 		tc.Note = "manifest_invalid"
@@ -186,20 +263,61 @@ func probeManifest() (ToolCheck, *xzruntime.Manifest) {
 	return tc, &m
 }
 
+func verifyManifestJREEntry(tc ToolCheck, entry xzruntime.ToolEntry) ToolCheck {
+	tc.DiscoveredPath = entry.Path
+	if !validateRawPath(entry.Path) || filepath.Base(entry.Path) != "java" || filepath.Base(filepath.Dir(entry.Path)) != "bin" {
+		tc.Found = true
+		tc.Status = "UNVERIFIED"
+		tc.Note = "manifest rule_runner_jdk 路径不是有效的 bin/java"
+		return tc
+	}
+	if err := xzruntime.VerifyTool(entry); err != nil {
+		if errors.Is(err, xzruntime.ErrToolNotFound) {
+			tc.Found = false
+			tc.DiscoveredPath = ""
+			tc.Status = "MISSING"
+			tc.Note = "manifest rule_runner_jdk 文件不存在"
+			return tc
+		}
+		tc.Found = true
+		tc.Status = "UNVERIFIED"
+		tc.Note = "manifest rule_runner_jdk 版本/SHA-256 核验失败"
+		return tc
+	}
+	tc.Found = true
+	tc.Status = "OK"
+	tc.Version = entry.Version
+	tc.Note = "manifest 已核验版本与 SHA-256；仅在子进程注入 JAVA_HOME，不修改当前环境"
+	return tc
+}
+
 // probePrivateJRE21 reports the xzhi-controlled private trimmed JRE 21 used as
-// rule_runner_jdk for Java rule tooling. When missing it is reported honestly as
-// MISSING; downstream PMD / spotless-cli / ArchUnit checks will emit UNCOVERED.
-// Discovery alone is reported as UNVERIFIED until manifest version/SHA-256 passes.
-// Discovery only inspects bin/java and never modifies JAVA_HOME or PATH.
-func probePrivateJRE21(manifest *xzruntime.Manifest) ToolCheck {
+// rule_runner_jdk for Java rule tooling. Raw env paths are validated before any
+// filepath.Clean folding. When an explicit manifest provides rule_runner_jdk
+// and XZHI_JRE21_HOME is unset, it is verified directly without being shadowed
+// by another JRE in the default user-local directory.
+func probePrivateJRE21(manifest *xzruntime.Manifest, explicitManifest bool) ToolCheck {
 	tc := ToolCheck{
 		Name:             "jre21",
 		RequiredForStage: "ci",
 		Status:           "MISSING",
 		Note:             "rule_runner_jdk 私有精简 JRE 21 未找到；缺失时 PMD/spotless-cli/ArchUnit 将报 UNCOVERED",
 	}
-	home, ok := xzruntime.DiscoverPrivateJRE21("")
-	if !ok {
+	envHome := os.Getenv(xzruntime.JRE21EnvVar)
+	if envHome != "" {
+		if !validateRawPath(envHome) || !filepath.IsAbs(envHome) {
+			tc.Status = "UNAVAILABLE"
+			tc.Note = "jre21_path_invalid"
+			return tc
+		}
+	}
+	if explicitManifest && envHome == "" && manifest != nil {
+		if entry, ok := manifest.Tools["rule_runner_jdk"]; ok {
+			return verifyManifestJREEntry(tc, entry)
+		}
+	}
+	home, discovered := xzruntime.DiscoverPrivateJRE21("")
+	if !discovered {
 		return tc
 	}
 	tc.Found = true
@@ -215,12 +333,19 @@ func probePrivateJRE21(manifest *xzruntime.Manifest) ToolCheck {
 		tc.Note = "manifest 缺少 rule_runner_jdk 条目，未通过版本与 SHA-256 核验"
 		return tc
 	}
-	if filepath.Clean(entry.Path) != filepath.Clean(tc.DiscoveredPath) {
+	if !validateRawPath(entry.Path) || entry.Path != tc.DiscoveredPath {
 		tc.Status = "UNVERIFIED"
 		tc.Note = "manifest rule_runner_jdk 路径与探测到的私有 JRE 不一致"
 		return tc
 	}
 	if err := xzruntime.VerifyTool(entry); err != nil {
+		if errors.Is(err, xzruntime.ErrToolNotFound) {
+			tc.Found = false
+			tc.DiscoveredPath = ""
+			tc.Status = "MISSING"
+			tc.Note = "manifest rule_runner_jdk 文件不存在"
+			return tc
+		}
 		tc.Status = "UNVERIFIED"
 		tc.Note = "manifest rule_runner_jdk 版本/SHA-256 核验失败"
 		return tc

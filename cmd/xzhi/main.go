@@ -14,12 +14,13 @@ import (
 
 	"xiezhi/internal/check"
 	"xiezhi/internal/doctor"
+	"xiezhi/internal/fixcmd"
 	"xiezhi/internal/hooks"
 	"xiezhi/internal/initcmd"
 	"xiezhi/internal/verdict"
 )
 
-const Version = "0.1.0-phase0"
+const Version = "0.2.0-phase2"
 
 var stageAllowedFlags = map[string]map[string]bool{
 	"post-tool":  {"stage": true, "client": true, "repo": true, "config": true, "json": true},
@@ -42,7 +43,7 @@ func main() {
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|check|adjudicate|init> [flags]")
+		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|check|adjudicate|init|fix> [flags]")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -59,6 +60,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdAdjudicate(args[1:], stdout, stderr)
 	case "init":
 		return cmdInit(args[1:], stdout, stderr)
+	case "fix":
+		return cmdFix(args[1:], ctx, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command: %s\n", args[0])
 		return 2
@@ -89,6 +92,8 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "output JSON")
+	var manifestFlag multiOnceFlag
+	fs.Var(&manifestFlag, "manifest", "explicit trusted manifest.json path to verify")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -96,7 +101,11 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 		fmt.Fprintln(stderr, "doctor takes no positional arguments")
 		return 2
 	}
-	rep := doctor.Run(ctx, nil)
+	if manifestFlag.set && manifestFlag.val == "" {
+		fmt.Fprintln(stderr, "error: --manifest cannot be empty")
+		return 2
+	}
+	rep := doctor.RunWithOptions(ctx, nil, doctor.Options{ManifestPath: manifestFlag.val})
 	if *jsonOut {
 		b, _ := json.MarshalIndent(rep, "", "  ")
 		_, _ = fmt.Fprintln(stdout, string(b))
@@ -387,6 +396,109 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		GitleaksConfig: *glCfg,
 		GitleaksIgnore: *glIgnore,
 		ConfigPath:     *cfgPath,
+	})
+	if *jsonOut {
+		_, _ = stdout.Write(res.JSON())
+	} else {
+		_, _ = io.WriteString(stdout, res.Human())
+	}
+	return res.ExitCode
+}
+
+func cmdFix(args []string, ctx context.Context, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("fix", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var repoFlag, filesFlag, filesFromFlag, manifestFlag multiOnceFlag
+	var jre21Flag, spotlessJarFlag, formatterXMLFlag, importOrderFlag multiOnceFlag
+	fs.Var(&repoFlag, "repo", "target repository path (default current directory)")
+	fs.Var(&filesFlag, "files", "comma-separated exact .java paths (relative to repo or absolute inside repo)")
+	fs.Var(&filesFromFlag, "files-from", "path to file containing one exact .java path per line")
+	staged := fs.Bool("staged", false, "format added/modified .java files from git index (never runs git add)")
+	fs.Var(&manifestFlag, "manifest", "trusted manifest.json path (verifies rule_runner_jdk and spotless_cli SHA-256)")
+	fs.Var(&jre21Flag, "jre21-home", "private trimmed JRE 21 home")
+	fs.Var(&spotlessJarFlag, "spotless-jar", "spotless-cli fat JAR path")
+	fs.Var(&formatterXMLFlag, "formatter-xml", "Eclipse formatter XML path")
+	fs.Var(&importOrderFlag, "import-order", "optional import order groups (e.g. java,javax,org,com,)")
+	removeUnused := fs.Bool("remove-unused-imports", false, "remove unused imports via spotless-cli")
+	dryRun := fs.Bool("dry-run", false, "preview pending formatting changes without writing (default mode)")
+	apply := fs.Bool("apply", false, "apply formatting only to pending files after hash re-verification")
+	jsonOut := fs.Bool("json", false, "output JSON")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	writeFixErr := func(code string) int {
+		if *jsonOut {
+			r := fixcmd.Result{
+				SchemaVersion: verdict.SchemaVersion,
+				Mode:          fixcmd.ModeDryRun,
+				Status:        verdict.StatusError,
+				ExitCode:      2,
+				Reason:        code,
+			}
+			if *apply && !*dryRun {
+				r.Mode = fixcmd.ModeApply
+			}
+			_, _ = stdout.Write(r.JSON())
+			return 2
+		}
+		fmt.Fprintf(stderr, "error: %s\n", code)
+		return 2
+	}
+	if fs.NArg() != 0 {
+		return writeFixErr("unexpected_positional_args")
+	}
+
+	emptyPathFlag := false
+	emptyValueFlag := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "repo", "files", "files-from", "manifest", "jre21-home", "spotless-jar", "formatter-xml":
+			if f.Value.String() == "" {
+				emptyPathFlag = true
+			}
+		case "import-order":
+			if f.Value.String() == "" {
+				emptyValueFlag = true
+			}
+		}
+	})
+	if emptyPathFlag {
+		return writeFixErr("empty_path_flag")
+	}
+	if emptyValueFlag {
+		return writeFixErr("empty_flag_value")
+	}
+	if *dryRun && *apply {
+		return writeFixErr("conflicting_modes")
+	}
+
+	var files []string
+	if filesFlag.set {
+		parts := strings.Split(filesFlag.val, ",")
+		files = make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p == "" {
+				return writeFixErr("empty_file_entry")
+			}
+			files = append(files, p)
+		}
+	}
+
+	res := fixcmd.Run(ctx, fixcmd.Options{
+		RepoPath:            repoFlag.val,
+		Files:               files,
+		FilesFrom:           filesFromFlag.val,
+		Staged:              *staged,
+		Apply:               *apply,
+		DryRun:              *dryRun,
+		ManifestPath:        manifestFlag.val,
+		JRE21Home:           jre21Flag.val,
+		SpotlessJar:         spotlessJarFlag.val,
+		FormatterXML:        formatterXMLFlag.val,
+		ImportOrder:         importOrderFlag.val,
+		RemoveUnusedImports: *removeUnused,
 	})
 	if *jsonOut {
 		_, _ = stdout.Write(res.JSON())

@@ -149,3 +149,100 @@ func TestDoctorManifestVerificationFailureIsHonestWithoutEcho(t *testing.T) {
 		t.Fatalf("expected jre21 UNVERIFIED when manifest invalid, got %+v", tc)
 	}
 }
+
+func TestDoctorExplicitManifestOptions(t *testing.T) {
+	tmp := t.TempDir()
+	realTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", filepath.Join(realTmp, "home"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(realTmp, "data"))
+	t.Setenv("XZHI_JRE21_HOME", "")
+	t.Setenv("XZHI_MANIFEST", "")
+
+	jreHome := filepath.Join(realTmp, "jre-21")
+	if err := os.MkdirAll(filepath.Join(jreHome, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	javaData := []byte("#!/bin/sh\nexit 0\n")
+	javaBin := filepath.Join(jreHome, "bin", "java")
+	if err := os.WriteFile(javaBin, javaData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(javaData)
+	manifestPath := filepath.Join(realTmp, "explicit-manifest.json")
+	manifestJSON := `{"schema_version":1,"tools":{"rule_runner_jdk":{"version":"21.0.8","path":"` +
+		javaBin + `","sha256":"` + hex.EncodeToString(sum[:]) + `"}}}`
+	if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid explicit manifest verifies both manifest and rule_runner_jdk even when XZHI_JRE21_HOME is unset.
+	rep := RunWithOptions(context.Background(), nil, Options{ManifestPath: manifestPath})
+	if m := findToolCheck(t, rep, "manifest"); m.Status != "OK" || m.DiscoveredPath != manifestPath {
+		t.Fatalf("expected explicit manifest OK, got %+v", m)
+	}
+	if j := findToolCheck(t, rep, "jre21"); j.Status != "OK" || j.DiscoveredPath != javaBin || j.Version != "21.0.8" {
+		t.Fatalf("expected jre21 OK from explicit manifest, got %+v", j)
+	}
+
+	// Explicit missing manifest must NOT fall back to XZHI_MANIFEST.
+	t.Setenv("XZHI_MANIFEST", manifestPath)
+	missingPath := filepath.Join(realTmp, "does-not-exist.json")
+	rep = RunWithOptions(context.Background(), nil, Options{ManifestPath: missingPath})
+	if m := findToolCheck(t, rep, "manifest"); m.Found || m.Status != "MISSING" {
+		t.Fatalf("explicit missing manifest must report MISSING without fallback, got %+v", m)
+	}
+
+	// Symlink manifest rejected as UNAVAILABLE.
+	symPath := filepath.Join(realTmp, "sym-manifest.json")
+	if err := os.Symlink(manifestPath, symPath); err != nil {
+		t.Fatal(err)
+	}
+	rep = RunWithOptions(context.Background(), nil, Options{ManifestPath: symPath})
+	if m := findToolCheck(t, rep, "manifest"); m.Status != "UNAVAILABLE" || m.Note != "manifest_not_regular_file" {
+		t.Fatalf("symlink manifest expected UNAVAILABLE/manifest_not_regular_file, got %+v", m)
+	}
+
+	// Raw traversal ".." rejected as UNAVAILABLE without folding.
+	rep = RunWithOptions(context.Background(), nil, Options{ManifestPath: realTmp + "/../" + filepath.Base(realTmp) + "/explicit-manifest.json"})
+	if m := findToolCheck(t, rep, "manifest"); m.Status != "UNAVAILABLE" || m.Note != "manifest_path_invalid" {
+		t.Fatalf("traversal manifest expected UNAVAILABLE/manifest_path_invalid, got %+v", m)
+	}
+
+	// Raw traversal in XZHI_JRE21_HOME rejected honestly before Clean.
+	t.Setenv("XZHI_JRE21_HOME", realTmp+"/../"+filepath.Base(realTmp)+"/jre-21")
+	rep = RunWithOptions(context.Background(), nil, Options{ManifestPath: manifestPath})
+	if j := findToolCheck(t, rep, "jre21"); j.Status != "UNAVAILABLE" || j.Note != "jre21_path_invalid" {
+		t.Fatalf("traversal XZHI_JRE21_HOME expected UNAVAILABLE/jre21_path_invalid, got %+v", j)
+	}
+
+	// Explicit --manifest must NOT be shadowed by another JRE 21 in $XDG_DATA_HOME/xiezhi/runtimes/jre-21.
+	t.Setenv("XZHI_JRE21_HOME", "")
+	t.Setenv("XZHI_MANIFEST", "")
+	defaultJREBin := filepath.Join(realTmp, "data", "xiezhi", "runtimes", "jre-21", "bin")
+	if err := os.MkdirAll(defaultJREBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(defaultJREBin, "java"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rep = RunWithOptions(context.Background(), nil, Options{ManifestPath: manifestPath})
+	if j := findToolCheck(t, rep, "jre21"); !j.Found || j.Status != "OK" || j.DiscoveredPath != javaBin || j.Version != "21.0.8" {
+		t.Fatalf("explicit manifest jre21 must not be shadowed by default dir JRE, got %+v", j)
+	}
+
+	// Explicit manifest pointing at a non-existent rule_runner_jdk file must report Found: false / MISSING.
+	missingJavaBin := filepath.Join(realTmp, "missing-jre", "bin", "java")
+	missingManifest := filepath.Join(realTmp, "missing-jre-manifest.json")
+	missingJSON := `{"schema_version":1,"tools":{"rule_runner_jdk":{"version":"21.0.8","path":"` +
+		missingJavaBin + `","sha256":"` + hex.EncodeToString(sum[:]) + `"}}}`
+	if err := os.WriteFile(missingManifest, []byte(missingJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep = RunWithOptions(context.Background(), nil, Options{ManifestPath: missingManifest})
+	if j := findToolCheck(t, rep, "jre21"); j.Found || j.Status != "MISSING" {
+		t.Fatalf("missing rule_runner_jdk file must report Found:false/MISSING, got %+v", j)
+	}
+}

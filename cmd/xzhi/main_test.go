@@ -98,8 +98,56 @@ func TestCLIFlagsAndExitCodes(t *testing.T) {
 		t.Fatalf("version --json expected 0, got %d", code)
 	}
 	var v map[string]any
-	if err := json.Unmarshal(out.Bytes(), &v); err != nil || v["name"] != "xzhi" {
+	if err := json.Unmarshal(out.Bytes(), &v); err != nil || v["name"] != "xzhi" || v["version"] != "0.2.0-phase2" {
 		t.Fatalf("unexpected version output: %s err=%v", out.String(), err)
+	}
+}
+
+func TestCLIDoctorManifestAndFixFlags(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	// doctor --manifest="" rejected with 2.
+	if code := run([]string{"doctor", "--manifest="}, strings.NewReader(""), &out, &errBuf); code != 2 {
+		t.Fatalf("empty doctor --manifest expected 2, got %d (out=%q err=%q)", code, out.String(), errBuf.String())
+	}
+	// fix flag validation errors return 2.
+	badCases := [][]string{
+		{"fix"},
+		{"fix", "--files=a.java", "--staged"},
+		{"fix", "--files=a.java", "--dry-run", "--apply"},
+		{"fix", "--files="},
+		{"fix", "--files=a.java,,b.java"},
+		{"fix", "--manifest=", "--files=a.java"},
+		{"fix", "--repo=", "--files=a.java"},
+		{"fix", "--files=a.java", "extra"},
+		{"fix", "--unknown-flag"},
+		{"fix", "--files=a.java", "--files=b.java"},
+		{"fix", "--files=a.java", "--json"},
+	}
+	for _, args := range badCases {
+		out.Reset()
+		errBuf.Reset()
+		code := run(args, strings.NewReader(""), &out, &errBuf)
+		if args[len(args)-1] == "--json" {
+			// missing tools -> UNCOVERED (3), valid JSON
+			if code != 3 && code != 2 {
+				t.Fatalf("args=%v expected 2 or 3, got %d (out=%s err=%s)", args, code, out.String(), errBuf.String())
+			}
+			var m map[string]any
+			if err := json.Unmarshal(out.Bytes(), &m); err != nil {
+				t.Fatalf("args=%v invalid json: %v (%s)", args, err, out.String())
+			}
+			continue
+		}
+		if code != 2 {
+			t.Fatalf("args=%v expected exit 2, got %d (out=%q err=%q)", args, code, out.String(), errBuf.String())
+		}
+	}
+	// Explicit --import-order="" reports empty_flag_value (rc=2).
+	out.Reset()
+	errBuf.Reset()
+	code := run([]string{"fix", "--files=a.java", "--import-order=", "--json"}, strings.NewReader(""), &out, &errBuf)
+	if code != 2 || !strings.Contains(out.String(), `"empty_flag_value"`) {
+		t.Fatalf("empty --import-order expected empty_flag_value/2, got %d: %s", code, out.String())
 	}
 }
 
