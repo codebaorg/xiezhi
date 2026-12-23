@@ -389,3 +389,86 @@ func TestCLIInitDefaultRepoAndRealGitRoot(t *testing.T) {
 		t.Fatal("expected lefthook.yml at real git root")
 	}
 }
+
+func TestCLISyncFlagsAndLifecycle(t *testing.T) {
+	repo := cliInitGitRepo(t)
+	src := t.TempDir()
+	realSrc, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(realSrc, "sync"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(realSrc, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(realSrc, "mcp"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realSrc, "sync", "AGENTS.block.md"), []byte("## Rules\n- Clean.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realSrc, "skills", "README.md"), []byte("# Skills\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realSrc, "mcp", "catalog.json"), []byte("{\"schema_version\":1,\"servers\":[]}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Flag validation errors -> rc=2.
+	badCases := [][]string{
+		{"sync", "--repo", repo},
+		{"sync", "--repo=", "--source", realSrc},
+		{"sync", "--repo", repo, "--source="},
+		{"sync", "--repo", repo, "--source", realSrc, "--client="},
+		{"sync", "--repo", repo, "--source", realSrc, "--client=invalid"},
+		{"sync", "--repo", repo, "--source", realSrc, "--apply", "--check"},
+		{"sync", "--repo", repo, "--source", realSrc, "--apply", "--apply"},
+		{"sync", "--repo", repo, "--source", realSrc, "--dry-run", "--dry-run"},
+		{"sync", "--repo", repo, "--source", realSrc, "--source", realSrc},
+		{"sync", "--repo", repo, "--source", realSrc, "--unknown-flag"},
+		{"sync", "--repo", repo, "--source", realSrc, "extra"},
+	}
+	for _, args := range badCases {
+		var out, errBuf bytes.Buffer
+		if code := run(args, strings.NewReader(""), &out, &errBuf); code != 2 {
+			t.Fatalf("args=%v expected exit 2, got %d (out=%q err=%q)", args, code, out.String(), errBuf.String())
+		}
+	}
+
+	// Dry-run -> apply -> check -> uninstall.
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"sync", "--repo", repo, "--source", realSrc, "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("sync dry-run expected 0, got %d: %s %s", code, out.String(), errBuf.String())
+	}
+	var m map[string]any
+	if err := json.Unmarshal(out.Bytes(), &m); err != nil || m["mode"] != "dry-run" || m["manifest_verified"] != false || m["skills_count"] != float64(0) || m["mcp_servers_count"] != float64(0) {
+		t.Fatalf("unexpected sync dry-run JSON: %s err=%v", out.String(), err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Fatal("sync dry-run must not write AGENTS.md")
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"sync", "--repo", repo, "--source", realSrc, "--apply", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("sync apply expected 0, got %d: %s %s", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"sync", "--repo", repo, "--source", realSrc, "--check"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("sync check expected 0, got %d: %s %s", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"sync", "--repo", repo, "--uninstall", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("sync uninstall expected 0, got %d: %s %s", code, out.String(), errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(repo, "AGENTS.md")); !os.IsNotExist(err) {
+		t.Fatal("sync uninstall should remove empty AGENTS.md")
+	}
+	if _, err := os.Stat(filepath.Join(repo, "CLAUDE.md")); !os.IsNotExist(err) {
+		t.Fatal("sync uninstall should remove empty CLAUDE.md")
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"xiezhi/internal/fixcmd"
 	"xiezhi/internal/hooks"
 	"xiezhi/internal/initcmd"
+	"xiezhi/internal/synccmd"
 	"xiezhi/internal/verdict"
 )
 
@@ -43,7 +44,7 @@ func main() {
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|check|adjudicate|init|fix> [flags]")
+		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|check|adjudicate|init|fix|sync> [flags]")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -62,6 +63,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdInit(args[1:], stdout, stderr)
 	case "fix":
 		return cmdFix(args[1:], ctx, stdout, stderr)
+	case "sync":
+		return cmdSync(args[1:], ctx, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command: %s\n", args[0])
 		return 2
@@ -506,6 +509,136 @@ func cmdFix(args []string, ctx context.Context, stdout, stderr io.Writer) int {
 		_, _ = io.WriteString(stdout, res.Human())
 	}
 	return res.ExitCode
+}
+
+func cmdSync(args []string, ctx context.Context, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var repoFlag, sourceFlag, clientFlag multiOnceFlag
+	fs.Var(&repoFlag, "repo", "target repository path (default current directory; resolved to real git root)")
+	fs.Var(&sourceFlag, "source", "controlled xzhi-rules checkout or unpacked rules pack directory")
+	fs.Var(&clientFlag, "client", "target client: claude|codex|all (default all)")
+	dryRun := fs.Bool("dry-run", false, "preview planned changes without writing (default mode)")
+	apply := fs.Bool("apply", false, "atomically apply controlled sync with backups; refuse on conflict")
+	chk := fs.Bool("check", false, "drift detection: exit 0 consistent, 1 drift, 2 error")
+	uninstall := fs.Bool("uninstall", false, "remove only xzhi-managed blocks, skills, and MCP entries")
+	jsonOut := fs.Bool("json", false, "output JSON")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	writeSyncErr := func(code string) int {
+		if *jsonOut {
+			r := synccmd.Result{
+				SchemaVersion: synccmd.SchemaVersion,
+				Mode:          synccmd.ModeDryRun,
+				Client:        synccmd.ClientAll,
+				Status:        "error",
+				ExitCode:      2,
+				Files:         []synccmd.FileAction{},
+				Conflicts:     []string{},
+				Notes:         []string{},
+				Backups:       []string{},
+				Errors:        []string{code},
+			}
+			_, _ = stdout.Write(r.JSON())
+			return 2
+		}
+		fmt.Fprintf(stderr, "error: %s\n", code)
+		return 2
+	}
+	if fs.NArg() != 0 {
+		return writeSyncErr("unexpected_positional_args")
+	}
+
+	if modeErr := checkSyncModeFlags(args); modeErr != "" {
+		return writeSyncErr(modeErr)
+	}
+
+	emptyFlag := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "repo", "source", "client":
+			if f.Value.String() == "" {
+				emptyFlag = true
+			}
+		}
+	})
+	if emptyFlag {
+		return writeSyncErr("empty_flag_value")
+	}
+
+	mode := synccmd.ModeDryRun
+	switch {
+	case *apply:
+		mode = synccmd.ModeApply
+	case *chk:
+		mode = synccmd.ModeCheck
+	case *uninstall:
+		mode = synccmd.ModeUninstall
+	case *dryRun:
+		mode = synccmd.ModeDryRun
+	}
+
+	client := synccmd.ClientAll
+	if clientFlag.set {
+		switch synccmd.Client(clientFlag.val) {
+		case synccmd.ClientAll, synccmd.ClientClaude, synccmd.ClientCodex:
+			client = synccmd.Client(clientFlag.val)
+		default:
+			return writeSyncErr("invalid_sync_client")
+		}
+	}
+
+	res := synccmd.Run(ctx, synccmd.Options{
+		Repo:        repoFlag.val,
+		Source:      sourceFlag.val,
+		Client:      client,
+		Mode:        mode,
+		XzhiVersion: Version,
+	})
+	if *jsonOut {
+		_, _ = stdout.Write(res.JSON())
+	} else {
+		_, _ = io.WriteString(stdout, res.Human())
+	}
+	return res.ExitCode
+}
+
+// checkSyncModeFlags rejects repeated boolean mode flags (e.g. --apply --apply)
+// and mutually exclusive mode combinations before relying on flag.FlagSet.Visit.
+func checkSyncModeFlags(args []string) string {
+	seen := map[string]int{}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			break
+		}
+		trimmed := strings.TrimPrefix(a, "--")
+		if len(trimmed) == len(a) {
+			trimmed = strings.TrimPrefix(a, "-")
+		}
+		name, _, hasEq := strings.Cut(trimmed, "=")
+		switch name {
+		case "repo", "source", "client":
+			if !hasEq && i+1 < len(args) {
+				i++
+			}
+		case "dry-run", "apply", "check", "uninstall":
+			seen[name]++
+			if seen[name] > 1 {
+				return "duplicate_mode_flag"
+			}
+		}
+	}
+	if len(seen) > 1 {
+		return "mutually_exclusive_modes"
+	}
+	return ""
 }
 
 func cmdAdjudicate(args []string, stdout, stderr io.Writer) int {
