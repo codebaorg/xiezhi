@@ -152,6 +152,10 @@ func RunEnforcer(ctx context.Context, opts EnforcerOptions) Result {
 		// an mvnd-specific offline repository, never a cache warmed by mvn.
 		env = append(env, "MVND_OPTS=-Duser.home="+tempDir)
 	}
+	javaPaths := []string{opts.BuildBin, safeio.JavaBinPath(buildJDK), root, tempDir}
+	if repoLocal != "" {
+		javaPaths = append(javaPaths, repoLocal)
+	}
 	res, runErr := opts.runner().Run(ctx, executil.Spec{
 		Path:           opts.BuildBin,
 		Args:           args,
@@ -171,6 +175,8 @@ func RunEnforcer(ctx context.Context, opts EnforcerOptions) Result {
 			reason = "enforcer_canceled"
 		case errors.Is(runErr, exec.ErrNotFound) || errors.Is(runErr, os.ErrNotExist):
 			reason = ReasonEnforcerToolMissing
+		case hasNonACPPath(javaPaths...):
+			reason = safeio.ReasonJavaNonASCIIPathUnsupported
 		}
 		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, reason, 0, 0)
 	}
@@ -218,6 +224,9 @@ func RunEnforcer(ctx context.Context, opts EnforcerOptions) Result {
 	}
 	if parsed.skipMentioned {
 		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, "enforcer_skipped", 0, 1)
+	}
+	if hasNonACPPath(javaPaths...) {
+		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, safeio.ReasonJavaNonASCIIPathUnsupported, 0, 0)
 	}
 	return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "enforcer_build_failed", 0, 0)
 }

@@ -166,6 +166,11 @@ func RunPMD(ctx context.Context, opts PMDOptions) Result {
 	defer os.RemoveAll(tempDir)
 	reportPath := filepath.Join(tempDir, "pmd-report.xml")
 
+	javaPaths := make([]string, 0, 5+len(sourceAbs)+len(auxEntries))
+	javaPaths = append(javaPaths, jre.JavaBin, opts.PMDBin, opts.RulesetPath, tempDir, reportPath)
+	javaPaths = append(javaPaths, sourceAbs...)
+	javaPaths = append(javaPaths, auxEntries...)
+
 	args := []string{
 		"check",
 		"--no-progress",
@@ -198,6 +203,8 @@ func RunPMD(ctx context.Context, opts PMDOptions) Result {
 			reason = "pmd_canceled"
 		case errors.Is(runErr, exec.ErrNotFound) || errors.Is(runErr, os.ErrNotExist):
 			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, ReasonPMDBinMissing, 0, 0)
+		case hasNonACPPath(javaPaths...):
+			reason = safeio.ReasonJavaNonASCIIPathUnsupported
 		}
 		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, reason, 0, 0)
 	}
@@ -207,6 +214,8 @@ func RunPMD(ctx context.Context, opts PMDOptions) Result {
 		reason := "pmd_report_missing"
 		if errors.Is(rErr, ErrFileTooLarge) {
 			reason = "pmd_report_too_large"
+		} else if hasNonACPPath(javaPaths...) {
+			reason = safeio.ReasonJavaNonASCIIPathUnsupported
 		} else if !errors.Is(rErr, ErrFileMissing) {
 			reason = "pmd_report_unreadable"
 		}
@@ -255,6 +264,9 @@ func RunPMD(ctx context.Context, opts PMDOptions) Result {
 		res.Findings = findings
 		return res
 	default:
+		if hasNonACPPath(javaPaths...) {
+			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, safeio.ReasonJavaNonASCIIPathUnsupported, 0, 0)
+		}
 		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "pmd_unexpected_exit_code", 0, 0)
 	}
 }

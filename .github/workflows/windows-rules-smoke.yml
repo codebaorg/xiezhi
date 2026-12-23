@@ -327,5 +327,26 @@ jobs:
             $env:TMP = $prevTmp
           }
           Write-Host "PASS: Windows java.exe CJK TEMP reported java_non_ascii_path_unsupported"
+
+          # 4. Empirical check: Temurin JRE 21 launched from a CJK directory on Cp1252 Windows.
+          $cjkJre = Join-Path $base "中文运行时\jre"
+          New-Item -ItemType Directory -Path (Split-Path -Parent $cjkJre) -Force | Out-Null
+          Copy-Item -LiteralPath $jreHome -Destination $cjkJre -Recurse -Force
+          [System.IO.File]::WriteAllText($messyPath, $messySrc, $utf8NoBom)
+          $prevManifestEnv = $env:XZHI_MANIFEST
+          try {
+            Remove-Item Env:XZHI_MANIFEST -ErrorAction SilentlyContinue
+            $cjkJreOut = & $xzhi fix --repo $repo --files $messyRel --jre21-home $cjkJre --spotless-jar $newTools["spotless_cli"].path --formatter-xml (Join-Path $packReal "spotless\eclipse-formatter.xml") --remove-unused-imports --apply --json
+            $cjkJreRC = $LASTEXITCODE
+          } finally {
+            if ($null -ne $prevManifestEnv) { $env:XZHI_MANIFEST = $prevManifestEnv }
+          }
+          if ($cjkJreRC -eq 0) {
+            Write-Host "PASS: Windows Temurin JRE 21 launched from CJK path succeeded (rc=0)"
+          } elseif ($cjkJreRC -eq 2 -and (($cjkJreOut | ConvertFrom-Json).reason -ceq "java_non_ascii_path_unsupported")) {
+            Write-Host "PASS: Windows Temurin JRE 21 from CJK path reported java_non_ascii_path_unsupported (rc=2)"
+          } else {
+            throw "unexpected CJK JRE result: rc=$cjkJreRC out=$cjkJreOut"
+          }
           Write-Host "ALL WINDOWS END-TO-END XZHI-RULES SMOKE CHECKS PASSED!"
           exit 0

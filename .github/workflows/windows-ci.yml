@@ -33,7 +33,13 @@ jobs:
             Write-Host "Found $libSync; running CGO_ENABLED=1 go test -race -count=1 ./..."
             $env:CGO_ENABLED = "1"
             go test -race -count=1 ./...
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            go test -v -count=1 -run TestContainsNonACPWindowsAPI ./internal/safeio
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             Write-Host "::warning::libsynchronization.a unavailable ($libSync); running go test -count=1 ./... without -race"
             go test -count=1 ./...
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            go test -v -count=1 -run TestContainsNonACPWindowsAPI ./internal/safeio
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

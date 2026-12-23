@@ -103,6 +103,10 @@ func RunCompile(ctx context.Context, opts CompileOptions) CompileResult {
 	if isMvndBinary(opts.BuildBin) {
 		env = append(env, "MVND_OPTS=-Duser.home="+tempDir)
 	}
+	javaPaths := []string{opts.BuildBin, safeio.JavaBinPath(buildJDK), root, tempDir}
+	if repoLocal != "" {
+		javaPaths = append(javaPaths, repoLocal)
+	}
 	res, runErr := opts.runner().Run(ctx, executil.Spec{
 		Path:           opts.BuildBin,
 		Args:           args,
@@ -123,9 +127,15 @@ func RunCompile(ctx context.Context, opts CompileOptions) CompileResult {
 		if errors.Is(runErr, exec.ErrNotFound) || errors.Is(runErr, os.ErrNotExist) {
 			return CompileResult{Status: CompileFailed, Reason: ReasonCompileToolMissing}
 		}
+		if hasNonACPPath(javaPaths...) {
+			return CompileResult{Status: CompileFailed, Reason: safeio.ReasonJavaNonASCIIPathUnsupported}
+		}
 		return CompileResult{Status: CompileFailed, Reason: ReasonCompileFailed}
 	}
 	if res.ExitCode != 0 {
+		if hasNonACPPath(javaPaths...) {
+			return CompileResult{Status: CompileFailed, Reason: safeio.ReasonJavaNonASCIIPathUnsupported}
+		}
 		return CompileResult{Status: CompileFailed, Reason: ReasonCompileFailed}
 	}
 	return CompileResult{Status: CompilePassed, Reason: "compile_passed"}

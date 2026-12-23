@@ -228,4 +228,30 @@ func TestSpotlessAndArchUnitNonACPFailureClassification(t *testing.T) {
 	if ar := RunArchUnit(context.Background(), ArchUnitOptions{Common: missCommon, RepoRoot: asciiRepo, JarPath: jar, ConfigPath: cfg, ClassesDirs: []string{"target/classes"}}); ar.Status != verdict.StatusError || ar.Reason != safeio.ReasonJavaNonASCIIPathUnsupported {
 		t.Fatalf("archunit non-acp JRE alone got %+v", ar)
 	}
+
+	// PMD, Compile, and Enforcer non-ACP failure classification (without masking offline/violation/timeout).
+	pmdBin := filepath.Join(base, safeio.ExeName("pmd"))
+	mvnBin := filepath.Join(base, safeio.ExeName("mvn"))
+	pomFile := filepath.Join(repoRoot, "pom.xml")
+	for _, f := range []string{pmdBin, mvnBin, pomFile} {
+		if err := os.WriteFile(f, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	failExit1 := jcStubRunner{fn: func(executil.Spec) (executil.Result, error) { return executil.Result{ExitCode: 1}, nil }}
+	if pr := RunPMD(context.Background(), PMDOptions{Common: Common{JRE21Home: cjkJRE, Runner: failExit1}, RepoRoot: asciiRepo, PMDBin: pmdBin, RulesetPath: cfg, AuxClasspath: []string{asciiClasses}}); pr.Status != verdict.StatusError || pr.Reason != safeio.ReasonJavaNonASCIIPathUnsupported {
+		t.Fatalf("pmd non-acp JRE got %+v", pr)
+	}
+	if cr := RunCompile(context.Background(), CompileOptions{Runner: failExit1, RepoRoot: repoRoot, BuildBin: mvnBin, BuildJDKHome: jreHome}); cr.Status != CompileFailed || cr.Reason != safeio.ReasonJavaNonASCIIPathUnsupported {
+		t.Fatalf("compile non-acp repo got %+v", cr)
+	}
+	if er := RunEnforcer(context.Background(), EnforcerOptions{Runner: failExit1, RepoRoot: repoRoot, BuildBin: mvnBin, BuildJDKHome: jreHome}); er.Status != verdict.StatusError || er.Reason != safeio.ReasonJavaNonASCIIPathUnsupported {
+		t.Fatalf("enforcer non-acp repo got %+v", er)
+	}
+	offlineRunner := jcStubRunner{fn: func(executil.Spec) (executil.Result, error) {
+		return executil.Result{ExitCode: 1, Stderr: []byte("maven-enforcer-plugin is not available in offline mode")}, nil
+	}}
+	if er := RunEnforcer(context.Background(), EnforcerOptions{Runner: offlineRunner, RepoRoot: repoRoot, BuildBin: mvnBin, BuildJDKHome: jreHome, Offline: true}); er.Status != verdict.StatusUncovered || er.Reason != ReasonEnforcerPluginOffline {
+		t.Fatalf("enforcer offline plugin missing must not be masked, got %+v", er)
+	}
 }
