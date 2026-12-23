@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 	"xiezhi/internal/verdict"
 )
@@ -113,10 +114,20 @@ func RunSpotless(ctx context.Context, opts SpotlessOptions) Result {
 		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "spotless_list_write_failed", 0, 0)
 	}
 
+	runJar, _, sErr := safeio.StageJavaToolFile(opts.JarPath, tempDir, "spotless-cli.jar", MaxToolFileBytes)
+	if sErr != nil {
+		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "spotless_stage_failed", 0, 0)
+	}
+	runXML, _, sErr := safeio.StageJavaToolFile(opts.FormatterXML, tempDir, "formatter.xml", MaxToolFileBytes)
+	if sErr != nil {
+		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "spotless_stage_failed", 0, 0)
+	}
+	javaPaths := []string{jre.JavaBin, runJar, runXML, root, tempDir, listPath, reportPath}
+
 	args := []string{
 		"--mode=check",
 		"--repo-root=" + root,
-		"--formatter-xml=" + opts.FormatterXML,
+		"--formatter-xml=" + runXML,
 		"--files-from=" + listPath,
 		"--report=" + reportPath,
 	}
@@ -126,7 +137,7 @@ func RunSpotless(ctx context.Context, opts SpotlessOptions) Result {
 	if opts.RemoveUnusedImports {
 		args = append(args, "--remove-unused-imports")
 	}
-	res, runErr := runJavaJar(ctx, opts.Common, jre, opts.JarPath, args, tempDir, defaultTimeout(opts.Timeout, DefaultToolTimeout), 256<<10, 256<<10)
+	res, runErr := runJavaJar(ctx, opts.Common, jre, runJar, args, tempDir, defaultTimeout(opts.Timeout, DefaultToolTimeout), 256<<10, 256<<10)
 	if runErr != nil || res.TimedOut || res.Canceled {
 		reason := "spotless_exec_failed"
 		switch {
@@ -134,6 +145,8 @@ func RunSpotless(ctx context.Context, opts SpotlessOptions) Result {
 			reason = "spotless_timeout"
 		case res.Canceled || errors.Is(runErr, context.Canceled):
 			reason = "spotless_canceled"
+		case hasNonACPPath(javaPaths...):
+			reason = safeio.ReasonJavaNonASCIIPathUnsupported
 		case errors.Is(runErr, exec.ErrNotFound) || errors.Is(runErr, os.ErrNotExist):
 			reason = "spotless_cli_missing"
 		}
@@ -145,6 +158,8 @@ func RunSpotless(ctx context.Context, opts SpotlessOptions) Result {
 		reason := "spotless_report_missing"
 		if errors.Is(rErr, ErrFileTooLarge) {
 			reason = "spotless_report_too_large"
+		} else if hasNonACPPath(javaPaths...) {
+			reason = safeio.ReasonJavaNonASCIIPathUnsupported
 		} else if !errors.Is(rErr, ErrFileMissing) {
 			reason = "spotless_report_unreadable"
 		}
@@ -196,6 +211,9 @@ func RunSpotless(ctx context.Context, opts SpotlessOptions) Result {
 		r.Findings = findings
 		return r
 	default: // ERROR
+		if len(*wire.ErrorFiles) == 0 && hasNonACPPath(javaPaths...) {
+			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, safeio.ReasonJavaNonASCIIPathUnsupported, 0, 0)
+		}
 		findings := make([]Finding, 0, len(*wire.ErrorFiles))
 		for _, f := range *wire.ErrorFiles {
 			findings = append(findings, Finding{RuleID: "spotless_error_file", File: f})

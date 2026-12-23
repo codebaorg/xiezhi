@@ -405,12 +405,25 @@ func Run(ctx context.Context, opts Options) Result {
 	}
 	defer os.RemoveAll(tempDir)
 
+	runJar, _, sErr := safeio.StageJavaToolFile(spotlessJar, tempDir, "spotless-cli.jar", MaxToolFileBytes)
+	if sErr != nil {
+		r := errResult(mode, "spotless_stage_failed")
+		r.RepoRoot = repoRoot
+		return r
+	}
+	runXML, _, sErr := safeio.StageJavaToolFile(formatterXML, tempDir, "formatter.xml", MaxToolFileBytes)
+	if sErr != nil {
+		r := errResult(mode, "spotless_stage_failed")
+		r.RepoRoot = repoRoot
+		return r
+	}
+
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
 
-	checkReport, runFail := invokeSpotless(ctx, runner, jre, spotlessJar, formatterXML, repoRoot, tempDir,
+	checkReport, runFail := invokeSpotless(ctx, runner, jre, runJar, runXML, repoRoot, tempDir,
 		"check", "check", allRel, opts.ImportOrder, opts.RemoveUnusedImports, timeout)
 	if runFail != "" {
 		r := errResult(mode, runFail)
@@ -511,7 +524,7 @@ func Run(ctx context.Context, opts Options) Result {
 	}
 
 	// Invoke spotless-cli --mode=apply ONLY on the pending subset (clean/unselected files are untouched).
-	applyReport, runFail := invokeSpotless(ctx, runner, jre, spotlessJar, formatterXML, repoRoot, tempDir,
+	applyReport, runFail := invokeSpotless(ctx, runner, jre, runJar, runXML, repoRoot, tempDir,
 		"apply", "apply", pendingList, opts.ImportOrder, opts.RemoveUnusedImports, timeout)
 	if runFail != "" {
 		r := errResult(mode, runFail)
@@ -811,6 +824,8 @@ func collectTargets(ctx context.Context, runner executil.Runner, mode, repoRoot 
 	}
 }
 
+var hasNonACPPath = safeio.HasNonACPPath
+
 func invokeSpotless(
 	ctx context.Context,
 	runner executil.Runner,
@@ -824,6 +839,7 @@ func invokeSpotless(
 ) (parsedReport, string) {
 	listPath := filepath.Join(tempDir, tag+"-files.txt")
 	reportPath := filepath.Join(tempDir, tag+"-report.json")
+	javaPaths := []string{jre.javaBin, spotlessJar, formatterXML, repoRoot, tempDir, listPath, reportPath}
 	listContent := strings.Join(relFiles, "\n") + "\n"
 	if err := os.WriteFile(listPath, []byte(listContent), 0o600); err != nil {
 		return parsedReport{}, "list_write_failed"
@@ -861,6 +877,8 @@ func invokeSpotless(
 			return parsedReport{}, "spotless_timeout"
 		case res.Canceled || errors.Is(runErr, context.Canceled):
 			return parsedReport{}, "spotless_canceled"
+		case hasNonACPPath(javaPaths...):
+			return parsedReport{}, safeio.ReasonJavaNonASCIIPathUnsupported
 		default:
 			return parsedReport{}, "spotless_exec_failed"
 		}
@@ -870,10 +888,16 @@ func invokeSpotless(
 	if rErr != nil {
 		switch {
 		case errors.Is(rErr, errFileMissing):
+			if hasNonACPPath(javaPaths...) {
+				return parsedReport{}, safeio.ReasonJavaNonASCIIPathUnsupported
+			}
 			return parsedReport{}, "spotless_report_missing"
 		case errors.Is(rErr, errFileTooLarge):
 			return parsedReport{}, "spotless_report_too_large"
 		default:
+			if hasNonACPPath(javaPaths...) {
+				return parsedReport{}, safeio.ReasonJavaNonASCIIPathUnsupported
+			}
 			return parsedReport{}, "spotless_report_unreadable"
 		}
 	}
@@ -927,6 +951,17 @@ func invokeSpotless(
 		if *wire.ExecutedCount != int64(len(relFiles)) {
 			return parsedReport{}, "spotless_executed_count_mismatch"
 		}
+	}
+
+	if *wire.Status == "ERROR" && len(*wire.ErrorFiles) == 0 && hasNonACPPath(javaPaths...) {
+		allowed := make(map[string]struct{}, len(relFiles))
+		for _, rel := range relFiles {
+			allowed[rel] = struct{}{}
+		}
+		if err := validateReportedPaths(parsedReport{violationFiles: *wire.ViolationFiles, errorFiles: *wire.ErrorFiles}, allowed); err != nil {
+			return parsedReport{}, "spotless_report_mismatch"
+		}
+		return parsedReport{}, safeio.ReasonJavaNonASCIIPathUnsupported
 	}
 
 	return parsedReport{

@@ -1,12 +1,16 @@
 package javacheck
 
 import (
+	"context"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"xiezhi/internal/executil"
 	"xiezhi/internal/safeio"
+	"xiezhi/internal/verdict"
 )
 
 func envToMap(env []string) map[string]string {
@@ -83,5 +87,145 @@ func TestValidateBatchArgsRejectsInjectionCrossPlatform(t *testing.T) {
 		if err := safeio.ValidateBatchArgs(args); err == nil {
 			t.Fatalf("expected injection args %v rejected", args)
 		}
+	}
+}
+
+type jcStubRunner struct {
+	fn func(spec executil.Spec) (executil.Result, error)
+}
+
+func (r jcStubRunner) Run(_ context.Context, spec executil.Spec) (executil.Result, error) {
+	return r.fn(spec)
+}
+
+func TestSpotlessAndArchUnitNonACPFailureClassification(t *testing.T) {
+	orig := hasNonACPPath
+	t.Cleanup(func() { hasNonACPPath = orig })
+	hasNonACPPath = func(paths ...string) bool {
+		for _, p := range paths {
+			if safeio.ContainsNonASCII(p) {
+				return true
+			}
+		}
+		return false
+	}
+
+	base := t.TempDir()
+	jreHome := filepath.Join(base, "jre21")
+	if err := os.MkdirAll(filepath.Join(jreHome, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	javaBin := filepath.Join(jreHome, "bin", safeio.ExeName("java"))
+	if err := os.WriteFile(javaBin, []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoRoot := filepath.Join(base, "业务仓")
+	classesDir := filepath.Join(repoRoot, "target", "classes")
+	baselineDir := filepath.Join(repoRoot, "arch-baseline")
+	for _, d := range []string{classesDir, baselineDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	javaFile := filepath.Join(repoRoot, "A.java")
+	if err := os.WriteFile(javaFile, []byte("class A {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	classFile := filepath.Join(classesDir, "A.class")
+	if err := os.WriteFile(classFile, []byte("cls"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	jar := filepath.Join(base, "tool.jar")
+	cfg := filepath.Join(base, "cfg.xml")
+	for _, f := range []string{jar, cfg} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeReport := func(body string, rc int) jcStubRunner {
+		return jcStubRunner{fn: func(spec executil.Spec) (executil.Result, error) {
+			for _, a := range spec.Args {
+				if strings.HasPrefix(a, "--report=") {
+					_ = os.WriteFile(strings.TrimPrefix(a, "--report="), []byte(body), 0o600)
+				}
+			}
+			return executil.Result{ExitCode: rc}, nil
+		}}
+	}
+
+	// Spotless missing report -> java_non_ascii_path_unsupported.
+	sr := RunSpotless(context.Background(), SpotlessOptions{
+		Common:       Common{JRE21Home: jreHome, Runner: jcStubRunner{fn: func(executil.Spec) (executil.Result, error) { return executil.Result{ExitCode: 1}, nil }}},
+		RepoRoot:     repoRoot,
+		JarPath:      jar,
+		FormatterXML: cfg,
+		Files:        []string{"A.java"},
+	})
+	if sr.Status != verdict.StatusError || sr.Reason != safeio.ReasonJavaNonASCIIPathUnsupported {
+		t.Fatalf("spotless missing report got %+v", sr)
+	}
+
+	// Spotless per-file ERROR must not be masked.
+	sr = RunSpotless(context.Background(), SpotlessOptions{
+		Common:       Common{JRE21Home: jreHome, Runner: writeReport(`{"schema_version":1,"tool":"spotless-cli","status":"ERROR","executed_count":0,"violation_files":[],"error_files":["A.java"],"reason":"invalid_utf8"}`, 2)},
+		RepoRoot:     repoRoot,
+		JarPath:      jar,
+		FormatterXML: cfg,
+		Files:        []string{"A.java"},
+	})
+	if sr.Status != verdict.StatusError || sr.Reason != "spotless_error_invalid_utf8" {
+		t.Fatalf("spotless per-file error got %+v", sr)
+	}
+
+	// ArchUnit missing shards with non-ACP baseline -> ERROR java_non_ascii_path_unsupported.
+	ar := RunArchUnit(context.Background(), ArchUnitOptions{
+		Common:      Common{JRE21Home: jreHome, Runner: writeReport(`{"schema_version":1,"tool":"archunit-runner","status":"UNCOVERED","executed_count":3,"violations":[],"missing_shards":["rule_a"],"reason":"missing_baseline_shards"}`, 3)},
+		RepoRoot:    repoRoot,
+		JarPath:     jar,
+		ConfigPath:  cfg,
+		ClassesDirs: []string{"target/classes"},
+		BaselineDir: "arch-baseline",
+	})
+	if ar.Status != verdict.StatusError || ar.Reason != safeio.ReasonJavaNonASCIIPathUnsupported {
+		t.Fatalf("archunit non-acp baseline got %+v", ar)
+	}
+
+	// ArchUnit classes_dir_missing (executed_count=0) with non-ACP classes -> ERROR java_non_ascii_path_unsupported.
+	ar = RunArchUnit(context.Background(), ArchUnitOptions{
+		Common:      Common{JRE21Home: jreHome, Runner: writeReport(`{"schema_version":1,"tool":"archunit-runner","status":"UNCOVERED","executed_count":0,"violations":[],"missing_shards":[],"reason":"classes_dir_missing"}`, 3)},
+		RepoRoot:    repoRoot,
+		JarPath:     jar,
+		ConfigPath:  cfg,
+		ClassesDirs: []string{"target/classes"},
+	})
+	if ar.Status != verdict.StatusError || ar.Reason != safeio.ReasonJavaNonASCIIPathUnsupported {
+		t.Fatalf("archunit non-acp classes got %+v", ar)
+	}
+
+	// Non-ACP JRE path alone with ASCII repo/jar/cfg and missing report -> ERROR java_non_ascii_path_unsupported.
+	cjkJRE := filepath.Join(base, "运行时")
+	if err := os.MkdirAll(filepath.Join(cjkJRE, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cjkJRE, "bin", safeio.ExeName("java")), []byte("stub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	asciiRepo := filepath.Join(base, "repo-ascii")
+	asciiClasses := filepath.Join(asciiRepo, "target", "classes")
+	if err := os.MkdirAll(asciiClasses, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{filepath.Join(asciiRepo, "A.java"), filepath.Join(asciiClasses, "A.class")} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	missCommon := Common{JRE21Home: cjkJRE, Runner: jcStubRunner{fn: func(executil.Spec) (executil.Result, error) { return executil.Result{ExitCode: 2}, nil }}}
+	if sr := RunSpotless(context.Background(), SpotlessOptions{Common: missCommon, RepoRoot: asciiRepo, JarPath: jar, FormatterXML: cfg, Files: []string{"A.java"}}); sr.Status != verdict.StatusError || sr.Reason != safeio.ReasonJavaNonASCIIPathUnsupported {
+		t.Fatalf("spotless non-acp JRE alone got %+v", sr)
+	}
+	if ar := RunArchUnit(context.Background(), ArchUnitOptions{Common: missCommon, RepoRoot: asciiRepo, JarPath: jar, ConfigPath: cfg, ClassesDirs: []string{"target/classes"}}); ar.Status != verdict.StatusError || ar.Reason != safeio.ReasonJavaNonASCIIPathUnsupported {
+		t.Fatalf("archunit non-acp JRE alone got %+v", ar)
 	}
 }

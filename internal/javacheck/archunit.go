@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 	"xiezhi/internal/verdict"
 )
@@ -119,15 +120,30 @@ func RunArchUnit(ctx context.Context, opts ArchUnitOptions) Result {
 	}
 	defer os.RemoveAll(tempDir)
 	reportPath := filepath.Join(tempDir, "report.json")
+	runJar, _, sErr := safeio.StageJavaToolFile(opts.JarPath, tempDir, "archunit-runner.jar", MaxToolFileBytes)
+	if sErr != nil {
+		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_stage_failed", 0, 0)
+	}
+	runConfig, _, sErr := safeio.StageJavaToolFile(opts.ConfigPath, tempDir, "archunit-config.json", MaxToolFileBytes)
+	if sErr != nil {
+		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_stage_failed", 0, 0)
+	}
+	javaPaths := make([]string, 0, 6+len(classAbs))
+	javaPaths = append(javaPaths, jre.JavaBin, runJar, runConfig, tempDir, reportPath)
+	javaPaths = append(javaPaths, classAbs...)
+	if baselineAbs != "" {
+		javaPaths = append(javaPaths, baselineAbs)
+	}
+
 	args := []string{
 		"--classes=" + strings.Join(classAbs, ","),
-		"--config=" + opts.ConfigPath,
+		"--config=" + runConfig,
 		"--report=" + reportPath,
 	}
 	if baselineAbs != "" {
 		args = append(args, "--baseline-dir="+baselineAbs)
 	}
-	res, runErr := runJavaJar(ctx, opts.Common, jre, opts.JarPath, args, tempDir, defaultTimeout(opts.Timeout, DefaultToolTimeout), 256<<10, 256<<10)
+	res, runErr := runJavaJar(ctx, opts.Common, jre, runJar, args, tempDir, defaultTimeout(opts.Timeout, DefaultToolTimeout), 256<<10, 256<<10)
 	if runErr != nil || res.TimedOut || res.Canceled {
 		reason := "archunit_exec_failed"
 		switch {
@@ -135,6 +151,8 @@ func RunArchUnit(ctx context.Context, opts ArchUnitOptions) Result {
 			reason = "archunit_timeout"
 		case res.Canceled || errors.Is(runErr, context.Canceled):
 			reason = "archunit_canceled"
+		case hasNonACPPath(javaPaths...):
+			reason = safeio.ReasonJavaNonASCIIPathUnsupported
 		case errors.Is(runErr, exec.ErrNotFound) || errors.Is(runErr, os.ErrNotExist):
 			reason = ReasonArchUnitJarMissing
 		}
@@ -146,6 +164,8 @@ func RunArchUnit(ctx context.Context, opts ArchUnitOptions) Result {
 		reason := "archunit_report_missing"
 		if errors.Is(rErr, ErrFileTooLarge) {
 			reason = "archunit_report_too_large"
+		} else if hasNonACPPath(javaPaths...) {
+			reason = safeio.ReasonJavaNonASCIIPathUnsupported
 		} else if !errors.Is(rErr, ErrFileMissing) {
 			reason = "archunit_report_unreadable"
 		}
@@ -200,17 +220,26 @@ func RunArchUnit(ctx context.Context, opts ArchUnitOptions) Result {
 
 	switch *wire.Status {
 	case "ERROR":
+		if hasNonACPPath(javaPaths...) {
+			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, safeio.ReasonJavaNonASCIIPathUnsupported, 0, 0)
+		}
 		code := sanitizeReportReason(*wire.Reason, "internal_error")
 		r := newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_error_"+code, *wire.ExecutedCount, 0)
 		r.Findings = findings
 		return r
 	case "UNCOVERED":
 		if len(shards) > 0 {
+			if hasNonACPPath(baselineAbs) {
+				return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, safeio.ReasonJavaNonASCIIPathUnsupported, 0, 0)
+			}
 			r := newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, "archunit_missing_baseline_shards", *wire.ExecutedCount, 0)
 			r.MissingShards = shards
 			return r
 		}
 		if *wire.ExecutedCount == 0 {
+			if hasNonACPPath(classAbs...) {
+				return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, safeio.ReasonJavaNonASCIIPathUnsupported, 0, 0)
+			}
 			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, "archunit_zero_executed", 0, 0)
 		}
 		code := sanitizeReportReason(*wire.Reason, "uncovered")

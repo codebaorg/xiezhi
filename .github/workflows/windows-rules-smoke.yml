@@ -6,7 +6,7 @@ on:
       runtime_tag:
         description: "xiezhi runtime release tag"
         required: false
-        default: "v0.3.1"
+        default: "v0.3.3"
       rules_tag:
         description: "xzhi-rules release tag"
         required: false
@@ -25,7 +25,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RULES_TOKEN: ${{ secrets.XZHI_RULES_TOKEN }}
-          RUNTIME_TAG: ${{ inputs.runtime_tag || 'v0.3.1' }}
+          RUNTIME_TAG: ${{ inputs.runtime_tag || 'v0.3.3' }}
           RULES_TAG: ${{ inputs.rules_tag || 'v2026.12.1' }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -268,4 +268,63 @@ jobs:
             throw "expected redacted secret-access-key VIOLATION on pre-push, got: $badOut"
           }
           Write-Host "PASS: Windows xzhi-launcher pre-push stdin pass-through & redacted secret detection"
+
+          # Windows Cp1252 non-ASCII Java integration smoke (Scheme A: v0.3.3+)
+          $jreHome = Split-Path -Parent (Split-Path -Parent $newTools["rule_runner_jdk"].path)
+          $cjkTools = Join-Path $base "中文工具"
+          $cjkRules = Join-Path $base "中文规则"
+          New-Item -ItemType Directory -Path $cjkTools -Force | Out-Null
+          New-Item -ItemType Directory -Path $cjkRules -Force | Out-Null
+          $cjkJar = Join-Path $cjkTools "spotless-cli.jar"
+          $cjkXml = Join-Path $cjkRules "eclipse-formatter.xml"
+          Copy-Item -LiteralPath $newTools["spotless_cli"].path -Destination $cjkJar -Force
+          Copy-Item -LiteralPath (Join-Path $packReal "spotless\eclipse-formatter.xml") -Destination $cjkXml -Force
+
+          # 1. CJK jar + CJK formatter XML with ASCII repo & ASCII tempDir must SUCCEED via staging.
+          [System.IO.File]::WriteAllText($messyPath, $messySrc, $utf8NoBom)
+          $prevManifestEnv = $env:XZHI_MANIFEST
+          try {
+            Remove-Item Env:XZHI_MANIFEST -ErrorAction SilentlyContinue
+            $stageOut = & $xzhi fix --repo $repo --files $messyRel --jre21-home $jreHome --spotless-jar $cjkJar --formatter-xml $cjkXml --remove-unused-imports --apply --json
+            if ($LASTEXITCODE -ne 0) { throw "CJK jar/xml fix apply failed: rc=$LASTEXITCODE out=$stageOut" }
+          } finally {
+            if ($null -ne $prevManifestEnv) { $env:XZHI_MANIFEST = $prevManifestEnv }
+          }
+          $stageFixed = [System.IO.File]::ReadAllText($messyPath, $utf8NoBom)
+          if ($stageFixed.Contains("java.util.List") -or $stageFixed.Contains("java.util.Map")) {
+            throw "CJK jar/xml staged fix did not remove unused imports: $stageFixed"
+          }
+          Write-Host "PASS: Windows java.exe CJK jar/xml staged to ASCII tempDir succeeded"
+
+          # 2. CJK repoRoot must fail closed with exit 2 and java_non_ascii_path_unsupported.
+          $cjkRepo = Join-Path $base "中文业务仓"
+          $cjkMessyPath = Join-Path $cjkRepo ($messyRel.Replace("/", "\"))
+          New-Item -ItemType Directory -Path (Split-Path -Parent $cjkMessyPath) -Force | Out-Null
+          [System.IO.File]::WriteAllText($cjkMessyPath, $messySrc, $utf8NoBom)
+          $cjkRepoOut = & $launcher fix --repo $cjkRepo --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --dry-run --json
+          if ($LASTEXITCODE -ne 2) { throw "expected CJK repo fix rc=2, got $LASTEXITCODE ($cjkRepoOut)" }
+          if (($cjkRepoOut | ConvertFrom-Json).reason -cne "java_non_ascii_path_unsupported") {
+            throw "expected java_non_ascii_path_unsupported for CJK repo, got: $cjkRepoOut"
+          }
+          Write-Host "PASS: Windows java.exe CJK repoRoot reported java_non_ascii_path_unsupported"
+
+          # 3. CJK TEMP/TMP must fail closed with exit 2 and java_non_ascii_path_unsupported.
+          $cjkTmp = Join-Path $base "中文临时"
+          New-Item -ItemType Directory -Path $cjkTmp -Force | Out-Null
+          [System.IO.File]::WriteAllText($messyPath, $messySrc, $utf8NoBom)
+          $prevTemp = $env:TEMP
+          $prevTmp = $env:TMP
+          try {
+            $env:TEMP = $cjkTmp
+            $env:TMP = $cjkTmp
+            $cjkTmpOut = & $launcher fix --repo $repo --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --dry-run --json
+            if ($LASTEXITCODE -ne 2) { throw "expected CJK TEMP fix rc=2, got $LASTEXITCODE ($cjkTmpOut)" }
+            if (($cjkTmpOut | ConvertFrom-Json).reason -cne "java_non_ascii_path_unsupported") {
+              throw "expected java_non_ascii_path_unsupported for CJK TEMP, got: $cjkTmpOut"
+            }
+          } finally {
+            $env:TEMP = $prevTemp
+            $env:TMP = $prevTmp
+          }
+          Write-Host "PASS: Windows java.exe CJK TEMP reported java_non_ascii_path_unsupported"
           Write-Host "ALL WINDOWS END-TO-END XZHI-RULES SMOKE CHECKS PASSED!"

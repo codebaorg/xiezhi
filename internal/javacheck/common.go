@@ -659,6 +659,8 @@ func defaultTimeout(t time.Duration, fallback time.Duration) time.Duration {
 	return fallback
 }
 
+var hasNonACPPath = safeio.HasNonACPPath
+
 func runJavaJar(ctx context.Context, c Common, jre RunnerJava, jarPath string, args []string, tempDir string, timeout time.Duration, maxStdout, maxStderr int) (executil.Result, error) {
 	if maxStdout <= 0 {
 		maxStdout = 512 << 10
