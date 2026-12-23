@@ -584,3 +584,100 @@ func TestCLIRulesFlagsAndExitCodes(t *testing.T) {
 		t.Fatalf("expected rules verify rules_symlink_forbidden/2, got %d: %s", code, out.String())
 	}
 }
+
+func TestCLINewAndMigrateFlags(t *testing.T) {
+	base := t.TempDir()
+	badCases := [][]string{
+		// new flags
+		{"new"},
+		{"new", "--out=", "--name=demo", "--group-id=com.example"},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=", "--group-id=com.example"},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id="},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "--artifact-id="},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "--java-version="},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "--template="},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "--build-bin="},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "--maven-repo-local="},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "--build-jdk="},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "--dry-run", "--apply"},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "--dry-run", "--verify"},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "--verify"},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "--apply", "--apply"},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "--dry-run", "--dry-run"},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "--name=other"},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "--unknown"},
+		{"new", "--out=" + filepath.Join(base, "a"), "--name=demo", "--group-id=com.example", "extra-pos"},
+		// migrate flags
+		{"migrate", "--repo="},
+		{"migrate", "--config="},
+		{"migrate", "--to-version="},
+		{"migrate", "--to-version=abc"},
+		{"migrate", "--to-version=0"},
+		{"migrate", "--to-version=+1"},
+		{"migrate", "--to-version=2"},
+		{"migrate", "--repo=" + base, "--dry-run", "--apply"},
+		{"migrate", "--repo=" + base, "--apply", "--apply"},
+		{"migrate", "--repo=" + base, "--dry-run", "--dry-run"},
+		{"migrate", "--repo=" + base, "--repo=" + base},
+		{"migrate", "--repo=" + base, "--unknown"},
+		{"migrate", "--repo=" + base, "extra-pos"},
+	}
+	for _, args := range badCases {
+		var out, errBuf bytes.Buffer
+		code := run(args, strings.NewReader(""), &out, &errBuf)
+		if code != 2 {
+			t.Fatalf("args=%v expected rc=2, got %d (out=%q err=%q)", args, code, out.String(), errBuf.String())
+		}
+	}
+
+	// JSON error payload on bad flags.
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"new", "--dry-run", "--apply", "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 {
+		t.Fatalf("expected rc=2, got %d", code)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(out.Bytes(), &m); err != nil || m["status"] != "ERROR" {
+		t.Fatalf("expected ERROR JSON from new, got %q err=%v", out.String(), err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"migrate", "--to-version=2", "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 {
+		t.Fatalf("expected rc=2, got %d", code)
+	}
+	m = nil
+	if err := json.Unmarshal(out.Bytes(), &m); err != nil || m["status"] != "ERROR" {
+		t.Fatalf("expected ERROR JSON from migrate, got %q err=%v", out.String(), err)
+	}
+
+	// Happy path CLI: new --apply --json followed by migrate --dry-run --json and --apply --json (idempotent).
+	demoDir := filepath.Join(base, "cli-demo")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{
+		"new", "--template", "java-ddd-multimodule", "--out", demoDir,
+		"--name", "demo-app", "--group-id", "com.example.demo", "--java-version", "21",
+		"--apply", "--json",
+	}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("cli new failed rc=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"migrate", "--repo", demoDir, "--to-version", "1", "--dry-run", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("cli migrate dry-run failed rc=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if err := json.Unmarshal(out.Bytes(), &m); err != nil || m["changed"] != false || m["status"] != "PASS" {
+		t.Fatalf("expected migrate dry-run PASS changed=false, got %s err=%v", out.String(), err)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"migrate", "--repo", demoDir, "--to-version", "1", "--apply", "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("cli migrate apply failed rc=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	m = nil
+	if err := json.Unmarshal(out.Bytes(), &m); err != nil || m["changed"] != false || m["status"] != "PASS" {
+		t.Fatalf("expected migrate apply PASS changed=false, got %s err=%v", out.String(), err)
+	}
+}
