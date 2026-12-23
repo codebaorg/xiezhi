@@ -686,3 +686,38 @@ func TestCLINewAndMigrateFlags(t *testing.T) {
 		t.Fatalf("expected migrate apply PASS changed=false, got %s err=%v", out.String(), err)
 	}
 }
+
+func TestCLIConsumesXZHIManifestEnv(t *testing.T) {
+	missingManifest := filepath.Join(t.TempDir(), "missing-manifest.json")
+
+	// Empty XZHI_MANIFEST must fail closed in both fix and check --stage=ci.
+	t.Setenv("XZHI_MANIFEST", "")
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"fix", "--files", "A.java", "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "empty_manifest_env") {
+		t.Fatalf("fix empty XZHI_MANIFEST expected empty_manifest_env/2, got rc=%d out=%s", code, out.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"check", "--stage=ci", "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "empty_manifest_env") {
+		t.Fatalf("check ci empty XZHI_MANIFEST expected empty_manifest_env/2, got rc=%d out=%s", code, out.String())
+	}
+
+	// Non-empty XZHI_MANIFEST must be picked up by fix and check --stage=ci (not ignored).
+	t.Setenv("XZHI_MANIFEST", missingManifest)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"fix", "--files", "A.java", "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "manifest") {
+		t.Fatalf("fix with XZHI_MANIFEST expected manifest error/2, got rc=%d out=%s", code, out.String())
+	}
+	ciDir := t.TempDir()
+	planPath := filepath.Join(ciDir, "plan.json")
+	planJSON := `{"schema_version":1,"run_id":"r1","stage":"ci","subject":{"kind":"commit_range","object_format":"sha1","target_sha":"0000000000000000000000000000000000000001"},"policy_digest":"0000000000000000000000000000000000000000000000000000000000000000","tool_digest":"0000000000000000000000000000000000000000000000000000000000000000","expectations":[],"approved_empty_reason":"test"}` + "\n"
+	if err := os.WriteFile(planPath, []byte(planJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"check", "--stage=ci", "--repo", ciDir, "--plan", planPath, "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "manifest") {
+		t.Fatalf("check ci with XZHI_MANIFEST expected manifest error/2, got rc=%d out=%s", code, out.String())
+	}
+}

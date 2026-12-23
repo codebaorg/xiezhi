@@ -21,6 +21,7 @@ import (
 	"xiezhi/internal/migratecmd"
 	"xiezhi/internal/newcmd"
 	"xiezhi/internal/rulespack"
+	xzruntime "xiezhi/internal/runtime"
 	"xiezhi/internal/synccmd"
 	"xiezhi/internal/verdict"
 )
@@ -263,6 +264,7 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 	jsonFalse := false
 	allowContinueSet := false
 	compileOKSet := false
+	manifestSet := false
 	emptyConfigFlag := false
 	emptyPathFlag := false
 	fs.Visit(func(f *flag.Flag) {
@@ -277,6 +279,9 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		}
 		if f.Name == "compile-ok" {
 			compileOKSet = true
+		}
+		if f.Name == "manifest" {
+			manifestSet = true
 		}
 		if f.Name == "config" && f.Value.String() == "" {
 			emptyConfigFlag = true
@@ -323,6 +328,16 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		return writeMachineErr(stdout, "stop_max_retries_requires_allow_continue")
 	}
 
+	effectiveManifestPath := *manifestPath
+	if stageFlag.val == "ci" && !manifestSet {
+		if envManifest, ok := os.LookupEnv(xzruntime.ManifestEnvVar); ok {
+			if envManifest == "" {
+				return writeMachineErr(stdout, "empty_manifest_env")
+			}
+			effectiveManifestPath = envManifest
+		}
+	}
+
 	effectiveRulesPack := rulesPackFlag.val
 	if stageFlag.val == "ci" && !rulesPackFlag.set {
 		if envPack, ok := os.LookupEnv(rulespack.EnvRulesPack); ok {
@@ -350,7 +365,7 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		AllowContinue:      *allowContinue,
 		AllowContinueSet:   allowContinueSet,
 		MaxContinueRetries: *maxRetries,
-		ManifestPath:       *manifestPath,
+		ManifestPath:       effectiveManifestPath,
 		RulesPackDir:       effectiveRulesPack,
 		RulesVersion:       rulesVersionFlag.val,
 		RulesSHA256:        rulesSHA256Flag.val,
@@ -523,6 +538,16 @@ func cmdFix(args []string, ctx context.Context, stdout, stderr io.Writer) int {
 		}
 	}
 
+	effectiveFixManifest := manifestFlag.val
+	if !manifestFlag.set {
+		if envManifest, ok := os.LookupEnv(xzruntime.ManifestEnvVar); ok {
+			if envManifest == "" {
+				return writeFixErr("empty_manifest_env")
+			}
+			effectiveFixManifest = envManifest
+		}
+	}
+
 	effectiveFixRulesPack := rulesPackFlag.val
 	if !rulesPackFlag.set {
 		if envPack, ok := os.LookupEnv(rulespack.EnvRulesPack); ok {
@@ -540,7 +565,7 @@ func cmdFix(args []string, ctx context.Context, stdout, stderr io.Writer) int {
 		Staged:              *staged,
 		Apply:               *apply,
 		DryRun:              *dryRun,
-		ManifestPath:        manifestFlag.val,
+		ManifestPath:        effectiveFixManifest,
 		RulesPackDir:        effectiveFixRulesPack,
 		RulesVersion:        rulesVersionFlag.val,
 		RulesSHA256:         rulesSHA256Flag.val,
