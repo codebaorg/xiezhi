@@ -6,7 +6,7 @@ on:
       runtime_tag:
         description: "xiezhi runtime release tag"
         required: false
-        default: "v0.3.0"
+        default: "v0.3.1"
       rules_tag:
         description: "xzhi-rules release tag"
         required: false
@@ -25,7 +25,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RULES_TOKEN: ${{ secrets.XZHI_RULES_TOKEN }}
-          RUNTIME_TAG: ${{ inputs.runtime_tag || 'v0.3.0' }}
+          RUNTIME_TAG: ${{ inputs.runtime_tag || 'v0.3.1' }}
           RULES_TAG: ${{ inputs.rules_tag || 'v2026.12.1' }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -64,53 +64,22 @@ jobs:
           $rulesSha = "$rulesTar.sha256"
           Assert-ShaFile $runtimeZip "$runtimeZip.sha256" $runtimeName
 
-          if (-not [string]::IsNullOrWhiteSpace($env:RULES_TOKEN)) {
-            Write-Host "MODE: downloading real private codebaorg/xzhi-rules $env:RULES_TAG"
-            $prevTok = $env:GH_TOKEN
-            try {
+          Write-Host "MODE: downloading real public codebaorg/xzhi-rules $env:RULES_TAG"
+          $prevTok = $env:GH_TOKEN
+          try {
+            if (-not [string]::IsNullOrWhiteSpace($env:RULES_TOKEN)) {
               $env:GH_TOKEN = $env:RULES_TOKEN
-              gh release download $env:RULES_TAG --repo codebaorg/xzhi-rules --pattern "$rulesName*" --dir $dl
-              if ($LASTEXITCODE -ne 0) { throw "download rules failed: $LASTEXITCODE" }
-            } finally {
-              $env:GH_TOKEN = $prevTok
+            } else {
+              # Public repo download works without a cross-repo PAT; clear repo-scoped token if needed.
+              Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
             }
-            Assert-ShaFile $rulesTar $rulesSha $rulesName
-            Write-Host "PASS: Official runtime & xzhi-rules SHA-256 checksums verified"
-          } else {
-            Write-Host "::warning::secrets.XZHI_RULES_TOKEN not set; building minimal generic rules-pack fixture $rulesVer (real private codebaorg/xzhi-rules NOT downloaded)"
-            $pyFixture = @"
-          import hashlib, json, tarfile
-          from pathlib import Path
-          root = Path(r"$base") / "fixture-src"
-          files = {
-              "pmd/ruleset.xml": '<?xml version="1.0"?><ruleset name="smoke"/>\n',
-              "spotless/eclipse-formatter.xml": '<?xml version="1.0" encoding="UTF-8"?><profiles version="21"><profile kind="CodeFormatterProfile" name="smoke" version="21"><setting id="org.eclipse.jdt.core.formatter.tabulation.char" value="space"/><setting id="org.eclipse.jdt.core.formatter.tabulation.size" value="4"/></profile></profiles>\n',
-              "archunit/default-rules.json": '{"schema_version":1,"rules":[]}\n',
-              "sync/AGENTS.block.md": "## Smoke Policy\nKeep generated code minimal and verified.\n",
-              "mcp/catalog.json": '{"schema_version":1,"servers":[]}\n',
+            gh release download $env:RULES_TAG --repo codebaorg/xzhi-rules --pattern "$rulesName*" --dir $dl
+            if ($LASTEXITCODE -ne 0) { throw "download rules failed: $LASTEXITCODE" }
+          } finally {
+            $env:GH_TOKEN = $prevTok
           }
-          entries = []
-          for rel, body in sorted(files.items()):
-              data = body.encode("utf-8")
-              p = root / rel
-              p.parent.mkdir(parents=True, exist_ok=True)
-              p.write_bytes(data)
-              entries.append({"path": rel, "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)})
-          rm = {"schema_version": 1, "rules_version": "$rulesVer", "min_xzhi_version": "0.2.0", "files": entries}
-          (root / "rules-manifest.json").write_bytes((json.dumps(rm, indent=2) + "\n").encode("utf-8"))
-          out_tar = Path(r"$rulesTar")
-          with tarfile.open(out_tar, "w:gz") as tf:
-              for p in sorted(root.rglob("*")):
-                  if p.is_file():
-                      tf.add(p, arcname=p.relative_to(root).as_posix(), recursive=False)
-          sha = hashlib.sha256(out_tar.read_bytes()).hexdigest()
-          Path(r"$rulesSha").write_bytes((f"{sha}  $rulesName\n").encode("utf-8"))
-          "@
-            python -c $pyFixture
-            if ($LASTEXITCODE -ne 0) { throw "failed building generic fixture rules pack: $LASTEXITCODE" }
-            Assert-ShaFile $rulesTar $rulesSha $rulesName
-            Write-Host "PASS: Official runtime SHA-256 & generic fixture pack verified"
-          }
+          Assert-ShaFile $rulesTar $rulesSha $rulesName
+          Write-Host "PASS: Official runtime & xzhi-rules SHA-256 checksums verified"
 
           # Unpack runtime bundle and rewrite manifest.json paths to smoke dir
           $optDir = Join-Path $base "opt bundle"
@@ -265,16 +234,15 @@ jobs:
           New-Item -ItemType Directory -Path (Split-Path -Parent $messyPath) -Force | Out-Null
           $messySrc = "package com.example.smoke.domain;`nimport java.util.List;`nimport java.util.Map;`npublic class MessySample{public String   hello(String a){return `"hi `"+a;}}`n"
           [System.IO.File]::WriteAllText($messyPath, $messySrc, $utf8NoBom)
-          # Note: v0.3.0 does not yet consume XZHI_MANIFEST inside `xzhi fix` (fixed on main after v0.3.0),
-          # so pass --manifest explicitly when testing published v0.3.0.
-          $fixDryOut = & $launcher fix --repo $repo --manifest $manifestPath --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --dry-run --json
+          # v0.3.1+ consumes XZHI_MANIFEST exported by xzhi-launcher.exe directly inside `fix`.
+          $fixDryOut = & $launcher fix --repo $repo --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --dry-run --json
           if ($LASTEXITCODE -ne 1) { throw "expected fix dry-run rc=1, got $LASTEXITCODE ($fixDryOut)" }
           if ([System.IO.File]::ReadAllText($messyPath, $utf8NoBom) -cne $messySrc) { throw "fix dry-run modified file" }
-          $fixApplyOut = & $launcher fix --repo $repo --manifest $manifestPath --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --apply --json
+          $fixApplyOut = & $launcher fix --repo $repo --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --apply --json
           if ($LASTEXITCODE -ne 0) { throw "fix apply failed: $LASTEXITCODE ($fixApplyOut)" }
           $fixedSrc = [System.IO.File]::ReadAllText($messyPath, $utf8NoBom)
           if ($fixedSrc.Contains("java.util.List") -or $fixedSrc.Contains("java.util.Map")) { throw "fix did not remove unused imports: $fixedSrc" }
-          $fixRecheckOut = & $launcher fix --repo $repo --manifest $manifestPath --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --dry-run --json
+          $fixRecheckOut = & $launcher fix --repo $repo --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --dry-run --json
           if ($LASTEXITCODE -ne 0) { throw "expected fix re-check rc=0, got $LASTEXITCODE ($fixRecheckOut)" }
           Write-Host "PASS: Windows fix (real spotless-cli.jar + JRE 21 + eclipse-formatter.xml)"
 

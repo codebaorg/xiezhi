@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -25,6 +26,10 @@ func TestMain(m *testing.M) {
 		}
 		if len(args) > 0 && args[0] == "print-env" {
 			_, _ = io.WriteString(os.Stdout, os.Getenv("XZHI_MANIFEST"))
+			os.Exit(0)
+		}
+		if len(args) > 0 && args[0] == "print-rules-env" {
+			_, _ = io.WriteString(os.Stdout, os.Getenv("XZHI_RULES_PACK"))
 			os.Exit(0)
 		}
 		if len(args) > 0 && args[0] == "exit-code" && len(args) > 1 {
@@ -329,5 +334,169 @@ func TestSymlinkManifestRejectedUnix(t *testing.T) {
 	rc := resolveAndLaunch(b.launcherPath, []string{"exit-code", "0"}, env, nil, &stdout, &stderr)
 	if rc != 2 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "symlink") {
 		t.Fatalf("symlink manifest: rc=%d stdout=%q stderr=%q", rc, stdout.String(), stderr.String())
+	}
+}
+
+func TestRuntimeAndRulesCurrentSwitching(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("controlled current symlink switching is Unix-only")
+	}
+	b := setupTestBundle(t)
+
+	// Empty XZHI_RUNTIME_CURRENT / XZHI_RULES_PACK / XZHI_RULES_CURRENT must fail closed.
+	for _, kv := range []string{"XZHI_RUNTIME_CURRENT=", "XZHI_RULES_PACK=", "XZHI_RULES_CURRENT="} {
+		var stdout, stderr bytes.Buffer
+		if rc := resolveAndLaunch(b.launcherPath, []string{"exit-code", "0"}, []string{kv}, nil, &stdout, &stderr); rc != 2 || stdout.Len() != 0 {
+			t.Fatalf("%s expected exit 2 + empty stdout, got rc=%d stdout=%q stderr=%q", kv, rc, stdout.String(), stderr.String())
+		}
+	}
+
+	// Build a runtime root with releases/0.3.2 and controlled current symlink.
+	rtRoot := t.TempDir()
+	relDir := filepath.Join(rtRoot, "releases", "0.3.2")
+	relBin := filepath.Join(relDir, "bin")
+	if err := os.MkdirAll(relBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	selfBytes, err := os.ReadFile(b.xzhiPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relXzhi := filepath.Join(relBin, "xzhi")
+	if err := os.WriteFile(relXzhi, selfBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	relManifest := filepath.Join(relDir, "manifest.json")
+	mBytes, err := json.Marshal(map[string]any{
+		"schema_version": 1,
+		"tools": map[string]any{
+			"xzhi": map[string]any{
+				"version": "0.3.2",
+				"path":    relXzhi,
+				"sha256":  sha256File(t, relXzhi),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(relManifest, mBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rtCurrent := filepath.Join(rtRoot, "current")
+	if err := os.Symlink(filepath.Join("releases", "0.3.2"), rtCurrent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build a rules root with releases/2026.12.1 and controlled current symlink.
+	rulesRoot := t.TempDir()
+	rulesRel := filepath.Join(rulesRoot, "releases", "2026.12.1")
+	if err := os.MkdirAll(rulesRel, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rulesCurrent := filepath.Join(rulesRoot, "current")
+	if err := os.Symlink(filepath.Join("releases", "2026.12.1"), rulesCurrent); err != nil {
+		t.Fatal(err)
+	}
+
+	env := []string{
+		"XZHI_LAUNCHER_TEST_HELPER=1",
+		"XZHI_RUNTIME_CURRENT=" + rtCurrent,
+		"XZHI_RULES_CURRENT=" + rulesCurrent,
+	}
+	var stdout, stderr bytes.Buffer
+	if rc := resolveAndLaunch(b.launcherPath, []string{"print-env"}, env, nil, &stdout, &stderr); rc != 0 || stdout.String() != relManifest {
+		t.Fatalf("expected XZHI_MANIFEST=%q, got rc=%d out=%q err=%q", relManifest, rc, stdout.String(), stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if rc := resolveAndLaunch(b.launcherPath, []string{"print-rules-env"}, env, nil, &stdout, &stderr); rc != 0 || stdout.String() != rulesRel {
+		t.Fatalf("expected XZHI_RULES_PACK=%q, got rc=%d out=%q err=%q", rulesRel, rc, stdout.String(), stderr.String())
+	}
+
+	// Conflicting --rules-pack against XZHI_RULES_CURRENT must be rejected.
+	stdout.Reset()
+	stderr.Reset()
+	if rc := resolveAndLaunch(b.launcherPath, []string{"--rules-pack", t.TempDir(), "exit-code", "0"}, env, nil, &stdout, &stderr); rc != 2 || stdout.Len() != 0 {
+		t.Fatalf("conflicting --rules-pack expected exit 2 + empty stdout, got rc=%d out=%q err=%q", rc, stdout.String(), stderr.String())
+	}
+
+	// Escaping and non-current symlinks for XZHI_RUNTIME_CURRENT / XZHI_RULES_CURRENT must fail closed.
+	outside := t.TempDir()
+	badCurrent := filepath.Join(t.TempDir(), "current")
+	if err := os.Symlink(outside, badCurrent); err != nil {
+		t.Fatal(err)
+	}
+	nonCurrent := filepath.Join(rtRoot, "alias")
+	if err := os.Symlink(filepath.Join("releases", "0.3.2"), nonCurrent); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range []string{"XZHI_RUNTIME_CURRENT=" + badCurrent, "XZHI_RUNTIME_CURRENT=" + nonCurrent} {
+		stdout.Reset()
+		stderr.Reset()
+		if rc := resolveAndLaunch(b.launcherPath, []string{"exit-code", "0"}, []string{e}, nil, &stdout, &stderr); rc != 2 || stdout.Len() != 0 {
+			t.Fatalf("%s expected exit 2 + empty stdout, got rc=%d out=%q err=%q", e, rc, stdout.String(), stderr.String())
+		}
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if rc := resolveAndLaunch(b.launcherPath, []string{"exit-code", "0"}, []string{"XZHI_RULES_CURRENT=" + badCurrent}, nil, &stdout, &stderr); rc != 2 || stdout.Len() != 0 {
+		t.Fatalf("escaping XZHI_RULES_CURRENT expected exit 2 + empty stdout, got rc=%d out=%q err=%q", rc, stdout.String(), stderr.String())
+	}
+
+	// Launching a REAL built xzhi-launcher binary via <runtime-root>/current/bin/xzhi-launcher
+	// (and flat <runtime-root>/current/xzhi-launcher) must succeed and bind relManifest (P1-1).
+	builtLauncher := filepath.Join(t.TempDir(), "xzhi-launcher")
+	buildCmd := exec.Command("go", "build", "-trimpath", "-o", builtLauncher, ".")
+	buildCmd.Env = append(os.Environ(), "GOWORK=off")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build xzhi-launcher failed: %v (%s)", err, string(out))
+	}
+	launcherBytes, err := os.ReadFile(builtLauncher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relLauncher := filepath.Join(relBin, "xzhi-launcher")
+	if err := os.WriteFile(relLauncher, launcherBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	flatLauncher := filepath.Join(relDir, "xzhi-launcher")
+	if err := os.WriteFile(flatLauncher, launcherBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, entryPath := range []string{filepath.Join(rtCurrent, "bin", "xzhi-launcher"), filepath.Join(rtCurrent, "xzhi-launcher")} {
+		cmd := exec.Command(entryPath, "print-env")
+		cmd.Env = []string{"XZHI_LAUNCHER_TEST_HELPER=1"}
+		var cmdOut, cmdErr bytes.Buffer
+		cmd.Stdout = &cmdOut
+		cmd.Stderr = &cmdErr
+		if err := cmd.Run(); err != nil || cmdOut.String() != relManifest {
+			t.Fatalf("real launch via %s failed: err=%v out=%q stderr=%q (want %q)", entryPath, err, cmdOut.String(), cmdErr.String(), relManifest)
+		}
+	}
+
+	// Ancestor symlink in XZHI_RULES_CURRENT must be rejected (P1-2).
+	aliasParent := filepath.Join(t.TempDir(), "rules-alias")
+	if err := os.Symlink(rulesRoot, aliasParent); err != nil {
+		t.Fatal(err)
+	}
+	aliasPack := filepath.Join(aliasParent, "releases", "2026.12.1")
+	stdout.Reset()
+	stderr.Reset()
+	if rc := resolveAndLaunch(b.launcherPath, []string{"exit-code", "0"}, []string{"XZHI_RULES_CURRENT=" + aliasPack}, nil, &stdout, &stderr); rc != 2 || stdout.Len() != 0 {
+		t.Fatalf("ancestor symlink XZHI_RULES_CURRENT (plain dir) expected exit 2, got rc=%d out=%q err=%q", rc, stdout.String(), stderr.String())
+	}
+	aliasCurrent := filepath.Join(aliasParent, "current")
+	stdout.Reset()
+	stderr.Reset()
+	if rc := resolveAndLaunch(b.launcherPath, []string{"exit-code", "0"}, []string{"XZHI_RULES_CURRENT=" + aliasCurrent}, nil, &stdout, &stderr); rc != 2 || stdout.Len() != 0 {
+		t.Fatalf("ancestor symlink XZHI_RULES_CURRENT (current link) expected exit 2, got rc=%d out=%q err=%q", rc, stdout.String(), stderr.String())
+	}
+
+	// Explicit empty XZHI_RULES_CURRENT must fail closed even when XZHI_RULES_PACK is non-empty (P2-3).
+	stdout.Reset()
+	stderr.Reset()
+	if rc := resolveAndLaunch(b.launcherPath, []string{"exit-code", "0"}, []string{"XZHI_RULES_PACK=" + rulesRel, "XZHI_RULES_CURRENT="}, nil, &stdout, &stderr); rc != 2 || stdout.Len() != 0 {
+		t.Fatalf("XZHI_RULES_CURRENT=\"\" with non-empty XZHI_RULES_PACK expected exit 2, got rc=%d out=%q err=%q", rc, stdout.String(), stderr.String())
 	}
 }

@@ -99,6 +99,7 @@ jobs:
         shell: sh
         run: |
           ARCHIVE="dist/xzhi-runtime-${{ steps.meta.outputs.version }}-${{ matrix.target_os }}-${{ matrix.target_arch }}.tar.gz"
+          tar -tzf "$ARCHIVE" | grep -q '/bin/xzhi-launcher$' || { echo "missing bin/xzhi-launcher in $ARCHIVE" >&2; exit 1; }
           if command -v sha256sum >/dev/null 2>&1; then
             (cd dist && sha256sum -c "$(basename "$ARCHIVE").sha256")
           else

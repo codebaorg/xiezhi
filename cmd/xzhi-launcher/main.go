@@ -10,6 +10,10 @@
 //   - Verifies EVERY declared tool entry (xzhi mandatory; rule_runner_jdk,
 //     spotless_cli, archunit_runner, etc. when present) is a regular non-reparse
 //     file matching its pinned lowercase SHA-256 digest.
+//   - Supports controlled runtime/rules switching via XZHI_RUNTIME_CURRENT and
+//     XZHI_RULES_CURRENT (reusing rulespack.ResolvePackDir: only a controlled
+//     <root>/current -> releases/<ver> symlink is accepted on Unix; all other
+//     symlinks/reparse points fail closed).
 //   - Forces XZHI_MANIFEST to the verified manifest.json and rejects conflicting
 //     --manifest / --rules-pack CLI overrides.
 //   - Inherits stdin/stdout/stderr and exit code directly (zero-copy, preserving
@@ -28,6 +32,7 @@ import (
 	"runtime"
 	"strings"
 
+	"xiezhi/internal/rulespack"
 	xzruntime "xiezhi/internal/runtime"
 	"xiezhi/internal/safeio"
 )
@@ -53,7 +58,8 @@ func resolveAndLaunch(exePath string, args, env []string, stdin io.Reader, stdou
 	if exePath == "" || !filepath.IsAbs(exePath) {
 		return fail(stderr, "exe_path_invalid")
 	}
-	if err := safeio.ValidateNoSymlinkChain(exePath, false); err != nil {
+	exePath, err := resolveExecutablePath(exePath)
+	if err != nil {
 		return fail(stderr, "exe_symlink_or_invalid")
 	}
 	exeInfo, err := os.Lstat(exePath)
@@ -66,6 +72,13 @@ func resolveAndLaunch(exePath string, args, env []string, stdin io.Reader, stdou
 	binBase := filepath.Base(exeDir)
 	if binBase == "bin" || (runtime.GOOS == "windows" && strings.EqualFold(binBase, "bin")) {
 		bundleDir = filepath.Dir(exeDir)
+	}
+	if rtCurrent, ok := lookupEnv(env, "XZHI_RUNTIME_CURRENT"); ok {
+		resolvedRT, rErr := resolveControlledEnvDir(rtCurrent, "runtime_current")
+		if rErr != nil {
+			return fail(stderr, rErr.Error())
+		}
+		bundleDir = resolvedRT
 	}
 	manifestPath := filepath.Join(bundleDir, "manifest.json")
 
@@ -110,12 +123,29 @@ func resolveAndLaunch(exePath string, args, env []string, stdin io.Reader, stdou
 		}
 	}
 
-	boundRulesPack := lookupEnvValue(env, "XZHI_RULES_PACK")
+	rulesCurrent, hasRulesCurrentEnv := lookupEnv(env, "XZHI_RULES_CURRENT")
+	if hasRulesCurrentEnv && rulesCurrent == "" {
+		return fail(stderr, "rules_current_empty")
+	}
+	boundRulesPack, hasRulesPackEnv := lookupEnv(env, rulespack.EnvRulesPack)
+	if hasRulesPackEnv && boundRulesPack == "" {
+		return fail(stderr, "empty_rules_pack_env")
+	}
+	var envUpdates []string
+	if !hasRulesPackEnv && hasRulesCurrentEnv {
+		resolvedRules, rErr := resolveControlledEnvDir(rulesCurrent, "rules_current")
+		if rErr != nil {
+			return fail(stderr, rErr.Error())
+		}
+		boundRulesPack = resolvedRules
+		envUpdates = append(envUpdates, rulespack.EnvRulesPack+"="+resolvedRules)
+	}
 	if err := validateCLIOverrides(args, manifestPath, boundRulesPack); err != nil {
 		return fail(stderr, err.Error())
 	}
 
-	childEnv := safeio.AppendEnvUnique(env, xzruntime.ManifestEnvVar+"="+manifestPath)
+	envUpdates = append(envUpdates, xzruntime.ManifestEnvVar+"="+manifestPath)
+	childEnv := safeio.AppendEnvUnique(env, envUpdates...)
 
 	cmd := exec.Command(xzhiLocal, args...)
 	cmd.Stdin = stdin
@@ -250,8 +280,9 @@ func validateCLIOverrides(args []string, boundManifest, boundRulesPack string) e
 	return nil
 }
 
-func lookupEnvValue(env []string, key string) string {
+func lookupEnv(env []string, key string) (string, bool) {
 	val := ""
+	found := false
 	for _, entry := range env {
 		k, v, ok := strings.Cut(entry, "=")
 		if !ok {
@@ -260,12 +291,98 @@ func lookupEnvValue(env []string, key string) string {
 		if runtime.GOOS == "windows" {
 			if strings.EqualFold(k, key) {
 				val = v
+				found = true
 			}
 		} else if k == key {
 			val = v
+			found = true
 		}
 	}
-	return val
+	return val, found
+}
+
+// resolveExecutablePath allows a single controlled `<root>/current` symlink
+// segment on Unix (so `<root>/current/bin/xzhi-launcher` remains a stable
+// entry point across runtime switches), while rejecting all other symlinks or
+// reparse points along both `<root>` and the resolved executable chain.
+func resolveExecutablePath(exePath string) (string, error) {
+	cleaned := filepath.Clean(exePath)
+	if err := safeio.ValidateNoSymlinkChain(cleaned, false); err == nil {
+		return cleaned, nil
+	} else if runtime.GOOS == "windows" {
+		return "", err
+	}
+	// Check exact shapes: <root>/current/bin/<exe> or <root>/current/<exe>.
+	exeBase := filepath.Base(cleaned)
+	parent := filepath.Dir(cleaned)
+	var currentDir, tail string
+	if filepath.Base(parent) == "bin" && filepath.Base(filepath.Dir(parent)) == rulespack.CurrentLinkName {
+		currentDir = filepath.Dir(parent)
+		tail = filepath.Join("bin", exeBase)
+	} else if filepath.Base(parent) == rulespack.CurrentLinkName {
+		currentDir = parent
+		tail = exeBase
+	} else {
+		return "", errors.New("exe_symlink_forbidden")
+	}
+	rootDir := filepath.Dir(currentDir)
+	if err := safeio.ValidateNoSymlinkChain(rootDir, false); err != nil {
+		return "", err
+	}
+	resolvedDir, err := rulespack.ResolvePackDir(currentDir)
+	if err != nil {
+		return "", err
+	}
+	resolvedExe := filepath.Join(resolvedDir, tail)
+	if err := safeio.ValidateNoSymlinkChain(resolvedExe, false); err != nil {
+		return "", err
+	}
+	return filepath.Clean(resolvedExe), nil
+}
+
+func resolveControlledEnvDir(raw, label string) (string, error) {
+	if raw == "" {
+		return "", errors.New(label + "_empty")
+	}
+	if runtime.GOOS == "windows" {
+		if err := safeio.ValidateWindowsAbsPath(raw); err != nil {
+			return "", errors.New(label + "_path_invalid")
+		}
+	} else {
+		if !strings.HasPrefix(raw, "/") || strings.ContainsRune(raw, '\\') || strings.ContainsRune(raw, 0) {
+			return "", errors.New(label + "_path_invalid")
+		}
+		for _, r := range raw {
+			if r < 0x20 || r == 0x7f {
+				return "", errors.New(label + "_path_invalid")
+			}
+		}
+		for _, seg := range strings.Split(raw, "/") {
+			if seg == "." || seg == ".." {
+				return "", errors.New(label + "_path_invalid")
+			}
+		}
+	}
+	cleaned := filepath.Clean(raw)
+	if err := safeio.ValidateNoSymlinkChain(filepath.Dir(cleaned), false); err != nil {
+		return "", errors.New(label + "_symlink_forbidden")
+	}
+	resolved, err := rulespack.ResolvePackDir(cleaned)
+	if err != nil {
+		switch {
+		case errors.Is(err, rulespack.ErrSymlinkForbidden):
+			return "", errors.New(label + "_symlink_forbidden")
+		case errors.Is(err, rulespack.ErrVersionNotFound):
+			return "", errors.New(label + "_not_found")
+		default:
+			return "", errors.New(label + "_invalid")
+		}
+	}
+	resolved = filepath.Clean(resolved)
+	if err := safeio.ValidateNoSymlinkChain(resolved, false); err != nil {
+		return "", errors.New(label + "_symlink_forbidden")
+	}
+	return resolved, nil
 }
 
 func pathsEqual(a, b string) bool {
