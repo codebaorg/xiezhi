@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -470,5 +472,115 @@ func TestCLISyncFlagsAndLifecycle(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(repo, "CLAUDE.md")); !os.IsNotExist(err) {
 		t.Fatal("sync uninstall should remove empty CLAUDE.md")
+	}
+}
+
+func TestCLIRulesFlagsAndExitCodes(t *testing.T) {
+	badCases := [][]string{
+		{"rules"},
+		{"rules", "bogus"},
+		{"rules", "verify"},
+		{"rules", "verify", "--pack="},
+		{"rules", "verify", "--pack=/tmp/p", "--unknown"},
+		{"rules", "verify", "--pack=/tmp/p", "extra-pos"},
+		{"rules", "verify", "--pack=/tmp/a", "--pack=/tmp/b"},
+		{"rules", "verify", "--pack=/tmp/p", "--base-dir="},
+		{"rules", "verify", "--pack=/tmp/p", "--json", "--json"},
+		{"rules", "install"},
+		{"rules", "install", "--archive=/tmp/a.tar.gz"},
+		{"rules", "install", "--archive=", "--root=/tmp/r"},
+		{"rules", "install", "--archive=/tmp/a.tar.gz", "--root="},
+		{"rules", "install", "--archive=/tmp/a.tar.gz", "--root=/tmp/r", "--sha256="},
+		{"rules", "install", "--archive=/tmp/a.tar.gz", "--root=/tmp/r", "--sha256=abc", "--sha256-file=/tmp/s"},
+		{"rules", "install", "--archive=/tmp/a.tar.gz", "--root=/tmp/r", "--apply", "--dry-run"},
+		{"rules", "install", "--archive=/tmp/a.tar.gz", "--root=/tmp/r", "--dry-run", "--dry-run"},
+		{"rules", "install", "--archive=/tmp/a.tar.gz", "--root=/tmp/r", "--activate", "--activate"},
+		{"rules", "install", "--archive=/tmp/a.tar.gz", "--root=/tmp/r", "pos"},
+		{"rules", "list"},
+		{"rules", "list", "--root="},
+		{"rules", "list", "--root=/tmp/r", "pos"},
+		{"rules", "list", "--root=/tmp/a", "--root=/tmp/b"},
+		{"rules", "switch"},
+		{"rules", "switch", "--root=/tmp/r"},
+		{"rules", "switch", "--root=/tmp/r", "--version="},
+		{"rules", "switch", "--root=/tmp/r", "--version=v1", "--unknown"},
+		{"rules", "switch", "--root=/tmp/r", "--version=v1", "--dry-run", "--dry-run"},
+		{"rules", "rollback"},
+		{"rules", "rollback", "--root="},
+		{"rules", "rollback", "--root=/tmp/r", "--version="},
+		{"rules", "rollback", "--root=/tmp/r", "pos"},
+		{"rules", "rollback", "--root=/tmp/r", "--dry-run", "--dry-run"},
+		// New CI/fix rules-pack flag boundaries.
+		{"check", "--stage=pre-push", "--rules-pack=/tmp/r"},
+		{"check", "--stage=ci", "--plan=/tmp/none.json", "--rules-pack="},
+		{"check", "--stage=ci", "--plan=/tmp/none.json", "--rules-version="},
+		{"check", "--stage=ci", "--plan=/tmp/none.json", "--rules-sha256="},
+		// P2-8: duplicate rules flags on check --stage=ci must fail with rc=2.
+		{"check", "--stage=ci", "--plan=/tmp/none.json", "--rules-pack=/tmp/a", "--rules-pack=/tmp/b"},
+		{"check", "--stage=ci", "--plan=/tmp/none.json", "--rules-version=1", "--rules-version=2"},
+		{"check", "--stage=ci", "--plan=/tmp/none.json", "--rules-sha256=a", "--rules-sha256=b"},
+		{"fix", "--files=a.java", "--rules-pack="},
+		{"fix", "--files=a.java", "--rules-version="},
+		{"fix", "--files=a.java", "--rules-sha256="},
+	}
+
+	for _, args := range badCases {
+		var out, errBuf bytes.Buffer
+		code := run(args, strings.NewReader(""), &out, &errBuf)
+		if code != 2 {
+			t.Fatalf("args=%v expected rc=2, got %d (out=%q err=%q)", args, code, out.String(), errBuf.String())
+		}
+	}
+
+	// Verify --json error emits valid JSON with status=error.
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"rules", "verify", "--pack=", "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 {
+		t.Fatalf("expected rc=2, got %d", code)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(out.Bytes(), &m); err != nil || m["status"] != "error" {
+		t.Fatalf("expected JSON error payload, got %q err=%v", out.String(), err)
+	}
+
+	// P1-6: XZHI_RULES_PACK env var consumed as default by check --stage=ci and fix.
+	t.Setenv("XZHI_RULES_PACK", "")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"fix", "--files=a.java", "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "empty_rules_pack_env") {
+		t.Fatalf("expected empty_rules_pack_env/2 on fix, got %d: %s", code, out.String())
+	}
+	t.Setenv("XZHI_RULES_PACK", filepath.Join(t.TempDir(), "missing-pack"))
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"fix", "--files=a.java", "--repo=" + t.TempDir(), "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "rules_pack_not_found") {
+		t.Fatalf("expected rules_pack_not_found/2 from XZHI_RULES_PACK on fix, got %d: %s", code, out.String())
+	}
+	planFile := filepath.Join(t.TempDir(), "plan.json")
+	_ = os.WriteFile(planFile, []byte(`{"schema_version":1,"run_id":"r","stage":"ci","subject":{"kind":"commit_range","object_format":"sha1","target_sha":"1111111111111111111111111111111111111111"},"policy_digest":"p","tool_digest":"t","expectations":[{"check_id":"pmd","module":"","required":true,"level":"block","applicable":true,"applicability_reason":"","require_nonzero_executed":true,"allow_defer":false}],"approved_empty_reason":""}`), 0o600)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"check", "--stage=ci", "--repo=" + t.TempDir(), "--plan=" + planFile, "--compile-ok=true"}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "rules_pack_not_found") {
+		t.Fatalf("expected rules_pack_not_found/2 from XZHI_RULES_PACK on check, got %d: %s", code, out.String())
+	}
+
+	// P0-1: rules verify rejects unlisted extra file and root symlink even when listed file matches.
+	packDir := t.TempDir()
+	listedData := []byte("<ruleset/>")
+	listedSum := sha256.Sum256(listedData)
+	_ = os.MkdirAll(filepath.Join(packDir, "pmd"), 0o755)
+	_ = os.WriteFile(filepath.Join(packDir, "pmd", "ruleset.xml"), listedData, 0o644)
+	_ = os.WriteFile(filepath.Join(packDir, "pmd", "extra-unlisted.xml"), []byte("<ruleset/>"), 0o644)
+	_ = os.WriteFile(filepath.Join(packDir, "rules-manifest.json"), []byte(`{"schema_version":1,"rules_version":"2026.12.1","min_xzhi_version":"0.2.0","files":[{"path":"pmd/ruleset.xml","sha256":"`+hex.EncodeToString(listedSum[:])+`","size_bytes":10}]}`), 0o644)
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"rules", "verify", "--pack=" + packDir, "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "unexpected_file") {
+		t.Fatalf("expected rules verify unexpected_file/2, got %d: %s", code, out.String())
+	}
+	_ = os.Remove(filepath.Join(packDir, "pmd", "extra-unlisted.xml"))
+	_ = os.Symlink("/etc/hosts", filepath.Join(packDir, "root-symlink"))
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"rules", "verify", "--pack=" + packDir, "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "rules_symlink_forbidden") {
+		t.Fatalf("expected rules verify rules_symlink_forbidden/2, got %d: %s", code, out.String())
 	}
 }

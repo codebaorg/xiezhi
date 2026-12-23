@@ -209,3 +209,106 @@ func TestAdjudicatePrePushDefer(t *testing.T) {
 		t.Fatalf("allow_merge must be nil outside CI, got %v", *rep.AllowMerge)
 	}
 }
+
+func TestBundleMetricsAndBackwardCompatibility(t *testing.T) {
+	// Legacy bundle without metrics or duration_ms parses cleanly.
+	legacy := `{"schema_version":1,"run_id":"r1","stage":"ci","subject":{"kind":"commit_range","object_format":"sha1","target_sha":"` + testSHA1 + `"},"policy_digest":"p","tool_digest":"t","results":[{"check_id":"pmd","module":"core","status":"PASS","executed_count":5,"skipped_count":0,"reason":"ok","evidence_ref":"ev:1"}]}`
+	b, err := ParseResultBundle(strings.NewReader(legacy))
+	if err != nil {
+		t.Fatalf("legacy bundle without metrics should parse: %v", err)
+	}
+	if b.Metrics != nil {
+		t.Fatalf("expected nil metrics on legacy bundle, got %+v", b.Metrics)
+	}
+
+	// ComputeBundleMetrics percentiles and rates.
+	m := ComputeBundleMetrics([]CheckResult{
+		{CheckID: "a", Status: StatusPass, DurationMs: 10},
+		{CheckID: "b", Status: StatusViolation, DurationMs: 20},
+		{CheckID: "c", Status: StatusUncovered, DurationMs: 30},
+		{CheckID: "d", Status: StatusError, DurationMs: 100},
+	})
+	if m.TotalChecks != 4 || m.PassCount != 1 || m.ViolationCount != 1 ||
+		m.UncoveredCount != 1 || m.ErrorCount != 1 || m.DegradedCount != 2 ||
+		m.UncoveredRate != 0.25 || m.DegradedRate != 0.5 ||
+		m.DurationP50Ms != 20 || m.DurationP95Ms != 100 {
+		t.Fatalf("unexpected computed metrics: %+v", m)
+	}
+
+	// Bundle with valid metrics parses cleanly.
+	withMetrics := `{"schema_version":1,"run_id":"r1","stage":"ci","subject":{"kind":"commit_range","object_format":"sha1","target_sha":"` + testSHA1 + `"},"policy_digest":"p","tool_digest":"t","results":[{"check_id":"pmd","module":"core","status":"PASS","executed_count":5,"skipped_count":0,"reason":"ok","evidence_ref":"ev:1","duration_ms":42}],"metrics":{"total_checks":1,"pass_count":1,"violation_count":0,"uncovered_count":0,"error_count":0,"degraded_count":0,"uncovered_rate":0,"degraded_rate":0,"duration_p50_ms":42,"duration_p95_ms":42}}`
+	bm, err := ParseResultBundle(strings.NewReader(withMetrics))
+	if err != nil || bm.Metrics == nil || bm.Metrics.DurationP95Ms != 42 || bm.Results[0].DurationMs != 42 {
+		t.Fatalf("expected valid metrics bundle, got %+v err=%v", bm, err)
+	}
+
+	// Out-of-range rate rejected.
+	badMetrics := `{"schema_version":1,"run_id":"r1","stage":"ci","subject":{"kind":"commit_range","object_format":"sha1","target_sha":"` + testSHA1 + `"},"policy_digest":"p","tool_digest":"t","results":[],"metrics":{"total_checks":1,"pass_count":0,"violation_count":0,"uncovered_count":1,"error_count":0,"degraded_count":1,"uncovered_rate":1.5,"degraded_rate":0.5,"duration_p50_ms":0,"duration_p95_ms":0}}`
+	if _, err := ParseResultBundle(strings.NewReader(badMetrics)); err == nil {
+		t.Fatal("must reject uncovered_rate > 1")
+	}
+
+	// Negative duration_ms rejected.
+	badDur := `{"schema_version":1,"run_id":"r1","stage":"ci","subject":{"kind":"commit_range","object_format":"sha1","target_sha":"` + testSHA1 + `"},"policy_digest":"p","tool_digest":"t","results":[{"check_id":"pmd","module":"core","status":"PASS","executed_count":1,"skipped_count":0,"reason":"ok","evidence_ref":"ev:1","duration_ms":-1}]}`
+	if _, err := ParseResultBundle(strings.NewReader(badDur)); err == nil {
+		t.Fatal("must reject negative duration_ms")
+	}
+
+	// P2-10: Cross-field consistency mismatch rejected.
+	badTotal := `{"schema_version":1,"run_id":"r1","stage":"ci","subject":{"kind":"commit_range","object_format":"sha1","target_sha":"` + testSHA1 + `"},"policy_digest":"p","tool_digest":"t","results":[{"check_id":"pmd","module":"core","status":"PASS","executed_count":1,"skipped_count":0,"reason":"ok","evidence_ref":"ev:1"}],"metrics":{"total_checks":5,"pass_count":5,"violation_count":0,"uncovered_count":0,"error_count":0,"degraded_count":0,"uncovered_rate":0,"degraded_rate":0,"duration_p50_ms":0,"duration_p95_ms":0}}`
+	if _, err := ParseResultBundle(strings.NewReader(badTotal)); err == nil {
+		t.Fatal("must reject metrics total_checks != len(results)")
+	}
+	badCount := `{"schema_version":1,"run_id":"r1","stage":"ci","subject":{"kind":"commit_range","object_format":"sha1","target_sha":"` + testSHA1 + `"},"policy_digest":"p","tool_digest":"t","results":[{"check_id":"pmd","module":"core","status":"VIOLATION","executed_count":1,"skipped_count":0,"reason":"v","evidence_ref":"ev:1"}],"metrics":{"total_checks":1,"pass_count":1,"violation_count":0,"uncovered_count":0,"error_count":0,"degraded_count":0,"uncovered_rate":0,"degraded_rate":0,"duration_p50_ms":0,"duration_p95_ms":0}}`
+	if _, err := ParseResultBundle(strings.NewReader(badCount)); err == nil {
+		t.Fatal("must reject metrics pass/violation count mismatch")
+	}
+	badRate := `{"schema_version":1,"run_id":"r1","stage":"ci","subject":{"kind":"commit_range","object_format":"sha1","target_sha":"` + testSHA1 + `"},"policy_digest":"p","tool_digest":"t","results":[{"check_id":"pmd","module":"core","status":"UNCOVERED","executed_count":0,"skipped_count":0,"reason":"u","evidence_ref":"ev:1"}],"metrics":{"total_checks":1,"pass_count":0,"violation_count":0,"uncovered_count":1,"error_count":0,"degraded_count":1,"uncovered_rate":0.0,"degraded_rate":1.0,"duration_p50_ms":0,"duration_p95_ms":0}}`
+	if _, err := ParseResultBundle(strings.NewReader(badRate)); err == nil {
+		t.Fatal("must reject metrics uncovered_rate mismatch")
+	}
+}
+
+func TestValidatePolicyUpgrade(t *testing.T) {
+	oldPlan := baseCIPlan()
+
+	// Valid warn -> block promotion + new expectation added.
+	good := baseCIPlan()
+	good.Expectations = append([]CheckExpectation(nil), oldPlan.Expectations...)
+	good.Expectations[1].Required = true
+	good.Expectations[1].Level = "block"
+	good.Expectations = append(good.Expectations, CheckExpectation{
+		CheckID: "spotless", Module: "core", Required: false, Level: "warn", Applicable: true,
+	})
+	if err := ValidatePolicyUpgrade(oldPlan, good); err != nil {
+		t.Fatalf("valid warn->block upgrade must pass: %v", err)
+	}
+
+	// Removing an expectation is forbidden.
+	removed := baseCIPlan()
+	removed.Expectations = []CheckExpectation{oldPlan.Expectations[0]}
+	if err := ValidatePolicyUpgrade(oldPlan, removed); err == nil {
+		t.Fatal("must reject upgrade removing expectation")
+	}
+
+	// Disabling an applicable expectation is forbidden.
+	disabled := baseCIPlan()
+	disabled.Expectations = append([]CheckExpectation(nil), oldPlan.Expectations...)
+	disabled.Expectations[1].Applicable = false
+	disabled.Expectations[1].ApplicabilityReason = "skipped"
+	if err := ValidatePolicyUpgrade(oldPlan, disabled); err == nil {
+		t.Fatal("must reject upgrade disabling applicable expectation")
+	}
+
+	// Downgrading required/level is forbidden.
+	downgraded := baseCIPlan()
+	downgraded.Expectations = []CheckExpectation{
+		{CheckID: "l1.unit", Module: "core", Required: false, Level: "warn", Applicable: true, RequireNonzeroExecuted: true},
+		oldPlan.Expectations[1],
+		oldPlan.Expectations[2],
+		{CheckID: "archunit", Module: "core", Required: true, Level: "block", Applicable: true},
+	}
+	if err := ValidatePolicyUpgrade(oldPlan, downgraded); err == nil {
+		t.Fatal("must reject upgrade downgrading required/level")
+	}
+}

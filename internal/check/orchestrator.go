@@ -52,6 +52,10 @@ type Options struct {
 	AllowContinueSet   bool // True when caller explicitly passed --allow-continue=true/false
 	MaxContinueRetries int
 	ManifestPath       string
+	RulesPackDir       string
+	RulesVersion       string
+	RulesSHA256        string
+	XzhiVersion        string
 	JRE21Home          string
 	PMDBin             string
 	PMDRuleset         string

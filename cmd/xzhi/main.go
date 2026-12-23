@@ -17,11 +17,13 @@ import (
 	"xiezhi/internal/fixcmd"
 	"xiezhi/internal/hooks"
 	"xiezhi/internal/initcmd"
+	"xiezhi/internal/rulespack"
 	"xiezhi/internal/synccmd"
 	"xiezhi/internal/verdict"
 )
 
-const Version = "0.2.0-phase2"
+// Version is overridden at release build time via -ldflags "-X main.Version=<ver>".
+var Version = "0.2.0-phase2"
 
 var stageAllowedFlags = map[string]map[string]bool{
 	"post-tool":  {"stage": true, "client": true, "repo": true, "config": true, "json": true},
@@ -31,7 +33,8 @@ var stageAllowedFlags = map[string]map[string]bool{
 	"pre-push":   {"stage": true, "repo": true, "config": true, "json": true},
 	"ci": {
 		"stage": true, "plan": true, "results-out": true, "repo": true, "config": true, "json": true,
-		"manifest": true, "jre21-home": true, "pmd-bin": true, "pmd-ruleset": true,
+		"manifest": true, "rules-pack": true, "rules-version": true, "rules-sha256": true,
+		"jre21-home": true, "pmd-bin": true, "pmd-ruleset": true,
 		"spotless-jar": true, "formatter-xml": true, "archunit-jar": true,
 		"archunit-config": true, "archunit-baseline": true, "build-bin": true,
 		"build-jdk": true, "maven-repo-local": true, "compile-ok": true,
@@ -44,7 +47,7 @@ func main() {
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|check|adjudicate|init|fix|sync> [flags]")
+		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|check|adjudicate|init|fix|sync|rules> [flags]")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -65,6 +68,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdFix(args[1:], ctx, stdout, stderr)
 	case "sync":
 		return cmdSync(args[1:], ctx, stdout, stderr)
+	case "rules":
+		return cmdRules(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command: %s\n", args[0])
 		return 2
@@ -202,6 +207,10 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 	allowContinue := fs.Bool("allow-continue", false, "enable Stop continuation branch (PoC B only)")
 	maxRetries := fs.Int("stop-max-retries", 0, "max Stop retries when --allow-continue is set")
 	manifestPath := fs.String("manifest", "", "trusted tool manifest JSON path (ci stage)")
+	var rulesPackFlag, rulesVersionFlag, rulesSHA256Flag multiOnceFlag
+	fs.Var(&rulesPackFlag, "rules-pack", "verified enterprise rules pack directory (ci stage)")
+	fs.Var(&rulesVersionFlag, "rules-version", "expected locked rules_version (ci stage, requires --rules-pack)")
+	fs.Var(&rulesSHA256Flag, "rules-sha256", "expected locked rules-manifest.json SHA-256 (ci stage, requires --rules-pack)")
 	jre21Home := fs.String("jre21-home", "", "private trimmed JRE 21 home (ci stage)")
 	pmdBin := fs.String("pmd-bin", "", "PMD 7.7.0 CLI executable path (ci stage)")
 	pmdRuleset := fs.String("pmd-ruleset", "", "PMD ruleset XML path (ci stage)")
@@ -267,7 +276,7 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 			emptyPathFlag = true
 		}
 		switch f.Name {
-		case "repo", "manifest", "jre21-home", "pmd-bin", "pmd-ruleset", "spotless-jar",
+		case "repo", "manifest", "rules-pack", "rules-version", "rules-sha256", "jre21-home", "pmd-bin", "pmd-ruleset", "spotless-jar",
 			"formatter-xml", "archunit-jar", "archunit-config", "archunit-baseline",
 			"build-bin", "build-jdk", "maven-repo-local":
 			if f.Value.String() == "" {
@@ -307,6 +316,16 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		return writeMachineErr(stdout, "stop_max_retries_requires_allow_continue")
 	}
 
+	effectiveRulesPack := rulesPackFlag.val
+	if stageFlag.val == "ci" && !rulesPackFlag.set {
+		if envPack, ok := os.LookupEnv(rulespack.EnvRulesPack); ok {
+			if envPack == "" {
+				return writeMachineErr(stdout, "empty_rules_pack_env")
+			}
+			effectiveRulesPack = envPack
+		}
+	}
+
 	out := check.Run(ctx, check.Options{
 		Stage:              stageFlag.val,
 		Client:             *client,
@@ -325,6 +344,10 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		AllowContinueSet:   allowContinueSet,
 		MaxContinueRetries: *maxRetries,
 		ManifestPath:       *manifestPath,
+		RulesPackDir:       effectiveRulesPack,
+		RulesVersion:       rulesVersionFlag.val,
+		RulesSHA256:        rulesSHA256Flag.val,
+		XzhiVersion:        Version,
 		JRE21Home:          *jre21Home,
 		PMDBin:             *pmdBin,
 		PMDRuleset:         *pmdRuleset,
@@ -413,12 +436,16 @@ func cmdFix(args []string, ctx context.Context, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	var repoFlag, filesFlag, filesFromFlag, manifestFlag multiOnceFlag
+	var rulesPackFlag, rulesVersionFlag, rulesSHA256Flag multiOnceFlag
 	var jre21Flag, spotlessJarFlag, formatterXMLFlag, importOrderFlag multiOnceFlag
 	fs.Var(&repoFlag, "repo", "target repository path (default current directory)")
 	fs.Var(&filesFlag, "files", "comma-separated exact .java paths (relative to repo or absolute inside repo)")
 	fs.Var(&filesFromFlag, "files-from", "path to file containing one exact .java path per line")
 	staged := fs.Bool("staged", false, "format added/modified .java files from git index (never runs git add)")
 	fs.Var(&manifestFlag, "manifest", "trusted manifest.json path (verifies rule_runner_jdk and spotless_cli SHA-256)")
+	fs.Var(&rulesPackFlag, "rules-pack", "verified enterprise rules pack directory (resolves spotless/eclipse-formatter.xml)")
+	fs.Var(&rulesVersionFlag, "rules-version", "expected locked rules_version (requires --rules-pack)")
+	fs.Var(&rulesSHA256Flag, "rules-sha256", "expected locked rules-manifest.json SHA-256 (requires --rules-pack)")
 	fs.Var(&jre21Flag, "jre21-home", "private trimmed JRE 21 home")
 	fs.Var(&spotlessJarFlag, "spotless-jar", "spotless-cli fat JAR path")
 	fs.Var(&formatterXMLFlag, "formatter-xml", "Eclipse formatter XML path")
@@ -457,7 +484,7 @@ func cmdFix(args []string, ctx context.Context, stdout, stderr io.Writer) int {
 	emptyValueFlag := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "repo", "files", "files-from", "manifest", "jre21-home", "spotless-jar", "formatter-xml":
+		case "repo", "files", "files-from", "manifest", "rules-pack", "rules-version", "rules-sha256", "jre21-home", "spotless-jar", "formatter-xml":
 			if f.Value.String() == "" {
 				emptyPathFlag = true
 			}
@@ -489,6 +516,16 @@ func cmdFix(args []string, ctx context.Context, stdout, stderr io.Writer) int {
 		}
 	}
 
+	effectiveFixRulesPack := rulesPackFlag.val
+	if !rulesPackFlag.set {
+		if envPack, ok := os.LookupEnv(rulespack.EnvRulesPack); ok {
+			if envPack == "" {
+				return writeFixErr("empty_rules_pack_env")
+			}
+			effectiveFixRulesPack = envPack
+		}
+	}
+
 	res := fixcmd.Run(ctx, fixcmd.Options{
 		RepoPath:            repoFlag.val,
 		Files:               files,
@@ -497,6 +534,10 @@ func cmdFix(args []string, ctx context.Context, stdout, stderr io.Writer) int {
 		Apply:               *apply,
 		DryRun:              *dryRun,
 		ManifestPath:        manifestFlag.val,
+		RulesPackDir:        effectiveFixRulesPack,
+		RulesVersion:        rulesVersionFlag.val,
+		RulesSHA256:         rulesSHA256Flag.val,
+		XzhiVersion:         Version,
 		JRE21Home:           jre21Flag.val,
 		SpotlessJar:         spotlessJarFlag.val,
 		FormatterXML:        formatterXMLFlag.val,
@@ -738,4 +779,396 @@ func (f *multiOnceFlag) Set(s string) error {
 	f.set = true
 	f.val = s
 	return nil
+}
+
+func detectDuplicateFlags(fs *flag.FlagSet, args []string) bool {
+	seen := make(map[string]bool)
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			break
+		}
+		trimmed := strings.TrimPrefix(a, "--")
+		if len(trimmed) == len(a) {
+			trimmed = strings.TrimPrefix(a, "-")
+		}
+		name, _, hasEq := strings.Cut(trimmed, "=")
+		if seen[name] {
+			return true
+		}
+		seen[name] = true
+		if f := fs.Lookup(name); f != nil {
+			if bf, ok := f.Value.(boolFlag); ok && bf.IsBoolFlag() {
+				continue
+			}
+			if !hasEq && i+1 < len(args) {
+				i++
+			}
+		}
+	}
+	return false
+}
+
+func detectJSONFlag(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--json" || a == "-json" || a == "--json=true" || a == "-json=true" {
+			return true
+		}
+	}
+	return false
+}
+
+func writeRulesErr(stdout, stderr io.Writer, jsonOut bool, sub, code string) int {
+	if jsonOut {
+		_, _ = stdout.Write(rulespack.MarshalJSONBytes(map[string]any{
+			"status":     "error",
+			"subcommand": sub,
+			"reason":     code,
+		}))
+		return 2
+	}
+	fmt.Fprintf(stderr, "error: %s\n", code)
+	return 2
+}
+
+func cmdRules(args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: xzhi rules <verify|install|list|switch|rollback> [flags]")
+		return 2
+	}
+	sub := args[0]
+	subArgs := args[1:]
+	switch sub {
+	case "verify":
+		return cmdRulesVerify(subArgs, stdout, stderr)
+	case "install":
+		return cmdRulesInstall(subArgs, stdout, stderr)
+	case "list":
+		return cmdRulesList(subArgs, stdout, stderr)
+	case "switch":
+		return cmdRulesSwitch(subArgs, stdout, stderr)
+	case "rollback":
+		return cmdRulesRollback(subArgs, stdout, stderr)
+	default:
+		fmt.Fprintf(stderr, "unknown rules subcommand: %s\n", sub)
+		return 2
+	}
+}
+
+func cmdRulesVerify(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("rules verify", flag.ContinueOnError)
+	jsonHint := detectJSONFlag(args)
+	if jsonHint {
+		fs.SetOutput(io.Discard)
+	} else {
+		fs.SetOutput(stderr)
+	}
+	var packFlag, baseDirFlag, xzhiVerFlag, expectedVerFlag, expectedSHAFlag multiOnceFlag
+	fs.Var(&packFlag, "pack", "rules pack directory (required)")
+	fs.Var(&baseDirFlag, "base-dir", "optional containment root directory")
+	fs.Var(&xzhiVerFlag, "xzhi-version", "override current xzhi version for compatibility check")
+	fs.Var(&expectedVerFlag, "expected-version", "optional expected rules_version")
+	fs.Var(&expectedSHAFlag, "expected-sha256", "optional expected rules-manifest.json SHA-256")
+	jsonOut := fs.Bool("json", false, "output JSON")
+
+	if detectDuplicateFlags(fs, args) {
+		return writeRulesErr(stdout, stderr, jsonHint, "verify", "duplicate_flag")
+	}
+	if err := fs.Parse(args); err != nil {
+		return writeRulesErr(stdout, stderr, jsonHint, "verify", "invalid_flags")
+	}
+	if fs.NArg() != 0 {
+		return writeRulesErr(stdout, stderr, *jsonOut, "verify", "unexpected_positional_args")
+	}
+	emptyFlag := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "pack", "base-dir", "xzhi-version", "expected-version", "expected-sha256":
+			if f.Value.String() == "" {
+				emptyFlag = true
+			}
+		}
+	})
+	if emptyFlag {
+		return writeRulesErr(stdout, stderr, *jsonOut, "verify", "empty_flag_value")
+	}
+	if !packFlag.set {
+		return writeRulesErr(stdout, stderr, *jsonOut, "verify", "pack_required")
+	}
+	xzhiVer := Version
+	if xzhiVerFlag.set {
+		xzhiVer = xzhiVerFlag.val
+	}
+	pack, err := rulespack.Verify(rulespack.VerifyOptions{
+		PackDir:            packFlag.val,
+		BaseDir:            baseDirFlag.val,
+		CurrentXzhiVersion: xzhiVer,
+		ExpectedVersion:    expectedVerFlag.val,
+		ExpectedSHA256:     expectedSHAFlag.val,
+	})
+	if err != nil {
+		return writeRulesErr(stdout, stderr, *jsonOut, "verify", err.Error())
+	}
+	if *jsonOut {
+		_, _ = stdout.Write(rulespack.MarshalJSONBytes(map[string]any{
+			"status":           "ok",
+			"rules_version":    pack.Manifest.RulesVersion,
+			"min_xzhi_version": pack.Manifest.MinXzhiVersion,
+			"manifest_sha256":  pack.ManifestSHA256,
+			"file_count":       len(pack.Manifest.Files),
+			"dir":              pack.Dir,
+			"resolved_dir":     pack.ResolvedDir,
+		}))
+		return 0
+	}
+	_, _ = fmt.Fprintf(stdout, "ok: rules_version=%s min_xzhi_version=%s files=%d manifest_sha256=%s\n",
+		pack.Manifest.RulesVersion, pack.Manifest.MinXzhiVersion, len(pack.Manifest.Files), pack.ManifestSHA256)
+	return 0
+}
+
+func cmdRulesInstall(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("rules install", flag.ContinueOnError)
+	jsonHint := detectJSONFlag(args)
+	if jsonHint {
+		fs.SetOutput(io.Discard)
+	} else {
+		fs.SetOutput(stderr)
+	}
+	var archiveFlag, shaFlag, shaFileFlag, rootFlag, xzhiVerFlag multiOnceFlag
+	fs.Var(&archiveFlag, "archive", "rules pack .tar.gz archive path (required)")
+	fs.Var(&shaFlag, "sha256", "expected lowercase hex SHA-256 of archive")
+	fs.Var(&shaFileFlag, "sha256-file", "path to .sha256 checksum file for archive")
+	fs.Var(&rootFlag, "root", "rules root directory holding releases/ and current symlink (required)")
+	fs.Var(&xzhiVerFlag, "xzhi-version", "override current xzhi version for compatibility check")
+	activate := fs.Bool("activate", false, "atomically switch <root>/current to installed version")
+	apply := fs.Bool("apply", false, "install archive into <root>/releases/<version> without activating")
+	dryRun := fs.Bool("dry-run", false, "preview install without writing under <root> (default when neither --apply nor --activate is set)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+
+	if detectDuplicateFlags(fs, args) {
+		return writeRulesErr(stdout, stderr, jsonHint, "install", "duplicate_flag")
+	}
+	if err := fs.Parse(args); err != nil {
+		return writeRulesErr(stdout, stderr, jsonHint, "install", "invalid_flags")
+	}
+	if fs.NArg() != 0 {
+		return writeRulesErr(stdout, stderr, *jsonOut, "install", "unexpected_positional_args")
+	}
+	emptyFlag := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "archive", "sha256", "sha256-file", "root", "xzhi-version":
+			if f.Value.String() == "" {
+				emptyFlag = true
+			}
+		}
+	})
+	if emptyFlag {
+		return writeRulesErr(stdout, stderr, *jsonOut, "install", "empty_flag_value")
+	}
+	if !archiveFlag.set || !rootFlag.set {
+		return writeRulesErr(stdout, stderr, *jsonOut, "install", "archive_and_root_required")
+	}
+	if shaFlag.set && shaFileFlag.set {
+		return writeRulesErr(stdout, stderr, *jsonOut, "install", "conflicting_sha256_flags")
+	}
+	if *dryRun && *apply {
+		return writeRulesErr(stdout, stderr, *jsonOut, "install", "conflicting_modes")
+	}
+	xzhiVer := Version
+	if xzhiVerFlag.set {
+		xzhiVer = xzhiVerFlag.val
+	}
+	res, err := rulespack.Install(rulespack.InstallOptions{
+		ArchivePath:        archiveFlag.val,
+		SHA256:             shaFlag.val,
+		SHA256File:         shaFileFlag.val,
+		Root:               rootFlag.val,
+		CurrentXzhiVersion: xzhiVer,
+		Activate:           *activate,
+		Apply:              *apply,
+		DryRun:             *dryRun,
+	})
+	if err != nil {
+		return writeRulesErr(stdout, stderr, *jsonOut, "install", err.Error())
+	}
+	if *jsonOut {
+		_, _ = stdout.Write(rulespack.MarshalJSONBytes(res))
+		return 0
+	}
+	_, _ = fmt.Fprintf(stdout, "%s: action=%s rules_version=%s dry_run=%t activated=%t release_dir=%s\n",
+		res.Status, res.Action, res.RulesVersion, res.DryRun, res.Activated, res.ReleaseDir)
+	return 0
+}
+
+func cmdRulesList(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("rules list", flag.ContinueOnError)
+	jsonHint := detectJSONFlag(args)
+	if jsonHint {
+		fs.SetOutput(io.Discard)
+	} else {
+		fs.SetOutput(stderr)
+	}
+	var rootFlag multiOnceFlag
+	fs.Var(&rootFlag, "root", "rules root directory (required)")
+	jsonOut := fs.Bool("json", false, "output JSON")
+
+	if detectDuplicateFlags(fs, args) {
+		return writeRulesErr(stdout, stderr, jsonHint, "list", "duplicate_flag")
+	}
+	if err := fs.Parse(args); err != nil {
+		return writeRulesErr(stdout, stderr, jsonHint, "list", "invalid_flags")
+	}
+	if fs.NArg() != 0 {
+		return writeRulesErr(stdout, stderr, *jsonOut, "list", "unexpected_positional_args")
+	}
+	if !rootFlag.set || rootFlag.val == "" {
+		return writeRulesErr(stdout, stderr, *jsonOut, "list", "root_required")
+	}
+	res, err := rulespack.List(rulespack.ListOptions{Root: rootFlag.val})
+	if err != nil {
+		return writeRulesErr(stdout, stderr, *jsonOut, "list", err.Error())
+	}
+	if *jsonOut {
+		_, _ = stdout.Write(rulespack.MarshalJSONBytes(res))
+		return 0
+	}
+	_, _ = fmt.Fprintf(stdout, "current=%s previous=%s\n", res.CurrentVersion, res.PreviousVersion)
+	for _, v := range res.Versions {
+		mark := " "
+		if v == res.CurrentVersion {
+			mark = "*"
+		}
+		_, _ = fmt.Fprintf(stdout, "%s %s\n", mark, v)
+	}
+	return 0
+}
+
+func cmdRulesSwitch(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("rules switch", flag.ContinueOnError)
+	jsonHint := detectJSONFlag(args)
+	if jsonHint {
+		fs.SetOutput(io.Discard)
+	} else {
+		fs.SetOutput(stderr)
+	}
+	var rootFlag, verFlag, xzhiVerFlag multiOnceFlag
+	fs.Var(&rootFlag, "root", "rules root directory (required)")
+	fs.Var(&verFlag, "version", "target installed rules_version (required)")
+	fs.Var(&xzhiVerFlag, "xzhi-version", "override current xzhi version for compatibility check")
+	dryRun := fs.Bool("dry-run", false, "preview switch without modifying current symlink")
+	jsonOut := fs.Bool("json", false, "output JSON")
+
+	if detectDuplicateFlags(fs, args) {
+		return writeRulesErr(stdout, stderr, jsonHint, "switch", "duplicate_flag")
+	}
+	if err := fs.Parse(args); err != nil {
+		return writeRulesErr(stdout, stderr, jsonHint, "switch", "invalid_flags")
+	}
+	if fs.NArg() != 0 {
+		return writeRulesErr(stdout, stderr, *jsonOut, "switch", "unexpected_positional_args")
+	}
+	emptyFlag := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "root", "version", "xzhi-version":
+			if f.Value.String() == "" {
+				emptyFlag = true
+			}
+		}
+	})
+	if emptyFlag {
+		return writeRulesErr(stdout, stderr, *jsonOut, "switch", "empty_flag_value")
+	}
+	if !rootFlag.set || !verFlag.set {
+		return writeRulesErr(stdout, stderr, *jsonOut, "switch", "root_and_version_required")
+	}
+	xzhiVer := Version
+	if xzhiVerFlag.set {
+		xzhiVer = xzhiVerFlag.val
+	}
+	res, err := rulespack.Switch(rulespack.SwitchOptions{
+		Root:               rootFlag.val,
+		Version:            verFlag.val,
+		CurrentXzhiVersion: xzhiVer,
+		DryRun:             *dryRun,
+	})
+	if err != nil {
+		return writeRulesErr(stdout, stderr, *jsonOut, "switch", err.Error())
+	}
+	if *jsonOut {
+		_, _ = stdout.Write(rulespack.MarshalJSONBytes(res))
+		return 0
+	}
+	_, _ = fmt.Fprintf(stdout, "%s: action=%s version=%s previous=%s dry_run=%t\n",
+		res.Status, res.Action, res.Version, res.PreviousVersion, res.DryRun)
+	return 0
+}
+
+func cmdRulesRollback(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("rules rollback", flag.ContinueOnError)
+	jsonHint := detectJSONFlag(args)
+	if jsonHint {
+		fs.SetOutput(io.Discard)
+	} else {
+		fs.SetOutput(stderr)
+	}
+	var rootFlag, verFlag, xzhiVerFlag multiOnceFlag
+	fs.Var(&rootFlag, "root", "rules root directory (required)")
+	fs.Var(&verFlag, "version", "optional explicit version to roll back to (default previous)")
+	fs.Var(&xzhiVerFlag, "xzhi-version", "override current xzhi version for compatibility check")
+	dryRun := fs.Bool("dry-run", false, "preview rollback without modifying current symlink")
+	jsonOut := fs.Bool("json", false, "output JSON")
+
+	if detectDuplicateFlags(fs, args) {
+		return writeRulesErr(stdout, stderr, jsonHint, "rollback", "duplicate_flag")
+	}
+	if err := fs.Parse(args); err != nil {
+		return writeRulesErr(stdout, stderr, jsonHint, "rollback", "invalid_flags")
+	}
+	if fs.NArg() != 0 {
+		return writeRulesErr(stdout, stderr, *jsonOut, "rollback", "unexpected_positional_args")
+	}
+	emptyFlag := false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "root", "version", "xzhi-version":
+			if f.Value.String() == "" {
+				emptyFlag = true
+			}
+		}
+	})
+	if emptyFlag {
+		return writeRulesErr(stdout, stderr, *jsonOut, "rollback", "empty_flag_value")
+	}
+	if !rootFlag.set {
+		return writeRulesErr(stdout, stderr, *jsonOut, "rollback", "root_required")
+	}
+	xzhiVer := Version
+	if xzhiVerFlag.set {
+		xzhiVer = xzhiVerFlag.val
+	}
+	res, err := rulespack.Rollback(rulespack.RollbackOptions{
+		Root:               rootFlag.val,
+		Version:            verFlag.val,
+		CurrentXzhiVersion: xzhiVer,
+		DryRun:             *dryRun,
+	})
+	if err != nil {
+		return writeRulesErr(stdout, stderr, *jsonOut, "rollback", err.Error())
+	}
+	if *jsonOut {
+		_, _ = stdout.Write(rulespack.MarshalJSONBytes(res))
+		return 0
+	}
+	_, _ = fmt.Fprintf(stdout, "%s: action=%s version=%s previous=%s dry_run=%t\n",
+		res.Status, res.Action, res.Version, res.PreviousVersion, res.DryRun)
+	return 0
 }

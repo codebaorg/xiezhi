@@ -97,17 +97,35 @@ type CheckResult struct {
 	SkippedCount  int64  `json:"skipped_count"`
 	Reason        string `json:"reason"`
 	EvidenceRef   string `json:"evidence_ref"`
+	DurationMs    int64  `json:"duration_ms,omitempty"`
+}
+
+// BundleMetrics summarizes non-sensitive run metrics used to evaluate
+// warn -> block promotion thresholds (latency percentiles, uncovered/degraded rates).
+// It must never contain source text or environment variable values.
+type BundleMetrics struct {
+	TotalChecks    int     `json:"total_checks"`
+	PassCount      int     `json:"pass_count"`
+	ViolationCount int     `json:"violation_count"`
+	UncoveredCount int     `json:"uncovered_count"`
+	ErrorCount     int     `json:"error_count"`
+	DegradedCount  int     `json:"degraded_count"`
+	UncoveredRate  float64 `json:"uncovered_rate"`
+	DegradedRate   float64 `json:"degraded_rate"`
+	DurationP50Ms  int64   `json:"duration_p50_ms"`
+	DurationP95Ms  int64   `json:"duration_p95_ms"`
 }
 
 // ResultBundle wraps check results with the exact plan identity header.
 type ResultBundle struct {
-	SchemaVersion int           `json:"schema_version"`
-	RunID         string        `json:"run_id"`
-	Stage         string        `json:"stage"`
-	Subject       Subject       `json:"subject"`
-	PolicyDigest  string        `json:"policy_digest"`
-	ToolDigest    string        `json:"tool_digest"`
-	Results       []CheckResult `json:"results"`
+	SchemaVersion int            `json:"schema_version"`
+	RunID         string         `json:"run_id"`
+	Stage         string         `json:"stage"`
+	Subject       Subject        `json:"subject"`
+	PolicyDigest  string         `json:"policy_digest"`
+	ToolDigest    string         `json:"tool_digest"`
+	Results       []CheckResult  `json:"results"`
+	Metrics       *BundleMetrics `json:"metrics,omitempty"`
 }
 
 // ReportItem is the adjudicated state of an applicable expectation.
@@ -159,6 +177,7 @@ type AdjudicationReport struct {
 	ExtraResults  []ExtraResult  `json:"extra_results"`
 	Warnings      []string       `json:"warnings"`
 	Errors        []string       `json:"errors"`
+	Metrics       *BundleMetrics `json:"metrics,omitempty"`
 }
 
 // ExitCode maps gate_status into the canonical CLI exit code truth table.

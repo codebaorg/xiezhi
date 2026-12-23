@@ -38,6 +38,7 @@ import (
 
 	"xiezhi/internal/executil"
 	"xiezhi/internal/gitstate"
+	"xiezhi/internal/rulespack"
 	xzruntime "xiezhi/internal/runtime"
 	"xiezhi/internal/strictjson"
 	"xiezhi/internal/verdict"
@@ -88,6 +89,10 @@ type Options struct {
 	Apply               bool
 	DryRun              bool
 	ManifestPath        string
+	RulesPackDir        string
+	RulesVersion        string
+	RulesSHA256         string
+	XzhiVersion         string
 	JRE21Home           string
 	SpotlessJar         string
 	FormatterXML        string
@@ -260,6 +265,48 @@ func Run(ctx context.Context, opts Options) Result {
 		spotlessJarRaw = manifestJar
 	}
 
+	// Verify rules pack (when provided) BEFORE tool discovery so tampered or
+	// missing rules packs always fail closed with ERROR/2 (not UNCOVERED/3).
+	formatterXMLRaw := opts.FormatterXML
+	if opts.RulesPackDir == "" {
+		if opts.RulesVersion != "" || opts.RulesSHA256 != "" {
+			return errResult(mode, "rules_lock_requires_rules_pack")
+		}
+	} else {
+		xzhiVer := opts.XzhiVersion
+		if xzhiVer == "" {
+			xzhiVer = "0.2.0-phase2"
+		}
+		packAbs, pErr := resolveAbsInputPath(opts.RulesPackDir)
+		if pErr != nil {
+			return errResult(mode, "rules_pack_"+pErr.Error())
+		}
+		pack, vErr := rulespack.Verify(rulespack.VerifyOptions{
+			PackDir:            packAbs,
+			CurrentXzhiVersion: xzhiVer,
+			ExpectedVersion:    opts.RulesVersion,
+			ExpectedSHA256:     opts.RulesSHA256,
+		})
+		if vErr != nil {
+			return errResult(mode, rulesPackErrorCode(vErr))
+		}
+		lockedResolved, ok := pack.FilePath(rulespack.RelFormatterXML)
+		if !ok {
+			return errResult(mode, "rules_pack_formatter_missing")
+		}
+		lockedOrig := filepath.Join(pack.Dir, filepath.FromSlash(rulespack.RelFormatterXML))
+		if formatterXMLRaw != "" {
+			absOverride, oErr := resolveAbsInputPath(formatterXMLRaw)
+			if oErr != nil {
+				return errResult(mode, "spotless_formatter_"+oErr.Error())
+			}
+			if absOverride != lockedResolved && absOverride != lockedOrig {
+				return errResult(mode, "rules_pack_override_forbidden")
+			}
+		}
+		formatterXMLRaw = lockedResolved
+	}
+
 	jre, failRes := resolveJRE21(mode, jreHomeRaw)
 	if failRes != nil {
 		failRes.RepoRoot = repoRoot
@@ -272,7 +319,7 @@ func Run(ctx context.Context, opts Options) Result {
 		return *failRes
 	}
 
-	formatterXML, failRes := resolveToolFile(mode, opts.FormatterXML, "spotless_formatter_xml_missing", "spotless_formatter_")
+	formatterXML, failRes := resolveToolFile(mode, formatterXMLRaw, "spotless_formatter_xml_missing", "spotless_formatter_")
 	if failRes != nil {
 		failRes.RepoRoot = repoRoot
 		return *failRes
@@ -1302,4 +1349,25 @@ func sanitizeReportReason(reason, fallback string) string {
 		}
 	}
 	return reason
+}
+
+func rulesPackErrorCode(err error) string {
+	switch {
+	case errors.Is(err, rulespack.ErrVersionIncompatible):
+		return "rules_version_incompatible"
+	case errors.Is(err, rulespack.ErrDigestMismatch):
+		return "rules_sha256_mismatch"
+	case errors.Is(err, rulespack.ErrSymlinkForbidden):
+		return "rules_symlink_forbidden"
+	case errors.Is(err, rulespack.ErrUnsafePath):
+		return "rules_unsafe_path"
+	case errors.Is(err, rulespack.ErrManifestMissing):
+		return "rules_manifest_missing"
+	case errors.Is(err, rulespack.ErrVersionNotFound):
+		return "rules_pack_not_found"
+	case errors.Is(err, rulespack.ErrPackInvalid) && strings.Contains(err.Error(), "version_mismatch"):
+		return "rules_version_mismatch"
+	default:
+		return "rules_pack_verify_failed"
+	}
 }

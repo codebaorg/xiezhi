@@ -10,18 +10,27 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"xiezhi/internal/config"
 	"xiezhi/internal/javacheck"
+	"xiezhi/internal/rulespack"
 	xzruntime "xiezhi/internal/runtime"
 	"xiezhi/internal/verdict"
 )
 
 const (
+	defaultXzhiVersion      = "0.2.0-phase2"
 	maxDiscoveredSourceDirs = 512
 	maxDiscoveredClasses    = 1024
 	maxDiscoveredJavaFiles  = 20000
 )
+
+type ciCacheKey struct {
+	kind   string
+	module string // "" for whole-repo aggregate (always "" for archunit/enforcer)
+}
 
 var (
 	errManifestToolVerify = errors.New("manifest_tool_verify_failed")
@@ -133,6 +142,136 @@ func applyCIManifest(path string, tools *ciTools) error {
 		}
 	}
 	return nil
+}
+
+func applyCIRulesPack(opts Options, tools *ciTools) error {
+	if opts.RulesPackDir == "" {
+		if opts.RulesVersion != "" || opts.RulesSHA256 != "" {
+			return errors.New("rules_lock_requires_rules_pack")
+		}
+		return nil
+	}
+	xzhiVer := opts.XzhiVersion
+	if xzhiVer == "" {
+		xzhiVer = defaultXzhiVersion
+	}
+	pack, err := rulespack.Verify(rulespack.VerifyOptions{
+		PackDir:            normalizeCLIPath(opts.RulesPackDir),
+		CurrentXzhiVersion: xzhiVer,
+		ExpectedVersion:    opts.RulesVersion,
+		ExpectedSHA256:     opts.RulesSHA256,
+	})
+	if err != nil {
+		return errors.New(rulesPackErrorReason(err))
+	}
+	if err := lockRuleAsset(&tools.pmdRuleset, pack, rulespack.RelPMDRuleset); err != nil {
+		return err
+	}
+	if err := lockRuleAsset(&tools.formatterXML, pack, rulespack.RelFormatterXML); err != nil {
+		return err
+	}
+	if err := lockRuleAsset(&tools.archunitConfig, pack, rulespack.RelArchUnitConfig); err != nil {
+		return err
+	}
+	return nil
+}
+
+func lockRuleAsset(target *string, pack rulespack.Pack, rel string) error {
+	lockedResolved, ok := pack.FilePath(rel)
+	if !ok {
+		// Fail closed if caller tries to supply an explicit rule path for an
+		// asset not locked inside the active --rules-pack.
+		if *target != "" {
+			return errors.New("rules_pack_override_forbidden")
+		}
+		return nil
+	}
+	lockedOrig := filepath.Join(pack.Dir, filepath.FromSlash(rel))
+	if *target != "" {
+		cleanRaw := *target
+		if strings.ContainsRune(cleanRaw, '\\') || strings.ContainsRune(cleanRaw, 0) {
+			return errors.New("rules_pack_override_forbidden")
+		}
+		for _, seg := range strings.Split(cleanRaw, "/") {
+			if seg == "." || seg == ".." {
+				return errors.New("rules_pack_override_forbidden")
+			}
+		}
+		if cleanRaw != lockedResolved && cleanRaw != lockedOrig {
+			return errors.New("rules_pack_override_forbidden")
+		}
+	}
+	*target = lockedResolved
+	return nil
+}
+
+func rulesPackErrorReason(err error) string {
+	switch {
+	case errors.Is(err, rulespack.ErrVersionIncompatible):
+		return "rules_version_incompatible"
+	case errors.Is(err, rulespack.ErrDigestMismatch):
+		return "rules_sha256_mismatch"
+	case errors.Is(err, rulespack.ErrSymlinkForbidden):
+		return "rules_symlink_forbidden"
+	case errors.Is(err, rulespack.ErrUnsafePath):
+		return "rules_unsafe_path"
+	case errors.Is(err, rulespack.ErrManifestMissing):
+		return "rules_manifest_missing"
+	case errors.Is(err, rulespack.ErrVersionNotFound):
+		return "rules_pack_not_found"
+	case errors.Is(err, rulespack.ErrPackInvalid) && strings.Contains(err.Error(), "version_mismatch"):
+		return "rules_version_mismatch"
+	default:
+		return "rules_pack_verify_failed"
+	}
+}
+
+type moduleSlice struct {
+	abs      string
+	rel      string
+	concrete bool
+	missing  bool
+}
+
+func resolveConcreteModule(repoRoot, module string) (moduleSlice, error) {
+	if module == "" || module == "*" || module == "." || module == "all" {
+		return moduleSlice{}, nil
+	}
+	if !utf8.ValidString(module) || strings.ContainsRune(module, 0) ||
+		strings.ContainsRune(module, '\\') || strings.HasPrefix(module, "/") {
+		return moduleSlice{}, errors.New("invalid_module_path")
+	}
+	for _, r := range module {
+		if r < 0x20 || r == 0x7f {
+			return moduleSlice{}, errors.New("invalid_module_path")
+		}
+	}
+	parts := strings.Split(module, "/")
+	for _, p := range parts {
+		if p == "" || p == "." || p == ".." {
+			return moduleSlice{}, errors.New("invalid_module_path")
+		}
+	}
+	cur := repoRoot
+	for _, p := range parts {
+		cur = filepath.Join(cur, p)
+		fi, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				// Concrete module directory is absent: report explicitly as missing
+				// instead of silently falling back to a whole-repo aggregate.
+				return moduleSlice{rel: module, missing: true}, nil
+			}
+			return moduleSlice{}, errors.New("invalid_module_path")
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return moduleSlice{}, errors.New("module_symlink_forbidden")
+		}
+		if !fi.IsDir() {
+			return moduleSlice{}, errors.New("invalid_module_path")
+		}
+	}
+	return moduleSlice{abs: cur, rel: module, concrete: true}, nil
 }
 
 func ciCheckKind(checkID string) string {
@@ -412,6 +551,9 @@ func runCI(ctx context.Context, opts Options) Outcome {
 		}
 		return statusOutcome(verdict.StatusError, "ci", reason, nil)
 	}
+	if err := applyCIRulesPack(opts, &tools); err != nil {
+		return statusOutcome(verdict.StatusError, "ci", err.Error(), nil)
+	}
 	archConfig, err := defaultArchUnitConfig(repoRoot, tools.archunitConfig)
 	if err != nil {
 		return statusOutcome(verdict.StatusError, "ci", xiezhiDirErrorReason(err), nil)
@@ -419,6 +561,26 @@ func runCI(ctx context.Context, opts Options) Outcome {
 	archBaseline, err := defaultArchUnitBaseline(repoRoot, tools.archunitBaseline)
 	if err != nil {
 		return statusOutcome(verdict.StatusError, "ci", xiezhiDirErrorReason(err), nil)
+	}
+
+	// Validate concrete module path specs upfront before executing any subprocess.
+	moduleSlices := make(map[string]moduleSlice, len(plan.Expectations))
+	for _, exp := range plan.Expectations {
+		if !exp.Applicable {
+			continue
+		}
+		kind := ciCheckKind(exp.CheckID)
+		if kind != "pmd" && kind != "spotless" {
+			continue
+		}
+		if _, seen := moduleSlices[exp.Module]; seen {
+			continue
+		}
+		ms, mErr := resolveConcreteModule(repoRoot, exp.Module)
+		if mErr != nil {
+			return statusOutcome(verdict.StatusError, "ci", mErr.Error(), nil)
+		}
+		moduleSlices[exp.Module] = ms
 	}
 
 	compileStatus := javacheck.CompileUnspecified
@@ -445,13 +607,27 @@ func runCI(ctx context.Context, opts Options) Outcome {
 		sourceDirs = []string{repoRoot}
 	}
 	classesDirs := discoverClassesDirs(repoRoot)
-	javaFiles, javaSkipped, javaTooMany, javaWalkErr := discoverJavaFiles(repoRoot)
+	var (
+		javaFiles       []string
+		javaSkipped     int64
+		javaTooMany     bool
+		javaWalkErr     error
+		javaFilesLoaded bool
+	)
+	loadWholeRepoJavaFiles := func() {
+		if javaFilesLoaded {
+			return
+		}
+		javaFiles, javaSkipped, javaTooMany, javaWalkErr = discoverJavaFiles(repoRoot)
+		javaFilesLoaded = true
+	}
 
 	results := make([]verdict.CheckResult, 0, len(plan.Expectations))
-	// M4 executes each Java rule once at repository aggregate granularity and
-	// reuses that result across expectations of the same kind; later iterations
-	// may extend this cache to per-module slices.
-	cache := make(map[string]javacheck.Result)
+	// Cache PMD and Spotless by (kind, concrete-module) so per-module findings
+	// and UNCOVERED states are never masked by a whole-repo aggregate run.
+	// ArchUnit ALWAYS runs on the full-repo classesDirs closure (module="") so
+	// cross-module dependency cycles can never be missed.
+	cache := make(map[ciCacheKey]javacheck.Result)
 
 	for _, exp := range plan.Expectations {
 		if !exp.Applicable {
@@ -482,13 +658,42 @@ func runCI(ctx context.Context, opts Options) Outcome {
 			})
 			continue
 		}
-		if cached, ok := cache[kind]; ok {
+
+		ms := moduleSlices[exp.Module]
+		if (kind == "pmd" || kind == "spotless") && ms.missing {
+			results = append(results, verdict.CheckResult{
+				CheckID:       exp.CheckID,
+				Module:        exp.Module,
+				Status:        verdict.StatusUncovered,
+				ExecutedCount: 0,
+				SkippedCount:  0,
+				Reason:        "module_missing",
+				EvidenceRef:   verdict.MakeEvidenceRef("javacheck", exp.CheckID, exp.Module),
+			})
+			continue
+		}
+		ck := ciCacheKey{kind: kind}
+		if (kind == "pmd" || kind == "spotless") && ms.concrete {
+			ck.module = ms.rel
+		}
+		if cached, ok := cache[ck]; ok {
 			results = append(results, cloneResultForExpectation(cached, exp))
 			continue
 		}
+
+		start := time.Now()
 		var res javacheck.Result
 		switch kind {
 		case "pmd":
+			pmdSources := sourceDirs
+			if ms.concrete {
+				modSources := discoverSourceDirs(ms.abs)
+				if len(modSources) == 0 {
+					modSources = []string{ms.abs}
+				}
+				pmdSources = modSources
+			}
+			// Keep full classesDirs as AuxClasspath so cross-module types resolve.
 			res = javacheck.RunPMD(ctx, javacheck.PMDOptions{
 				Common:        javacheck.Common{Runner: opts.Runner, JRE21Home: tools.jre21},
 				RepoRoot:      repoRoot,
@@ -496,13 +701,32 @@ func runCI(ctx context.Context, opts Options) Outcome {
 				CheckID:       exp.CheckID,
 				PMDBin:        tools.pmdBin,
 				RulesetPath:   tools.pmdRuleset,
-				SourcePaths:   sourceDirs,
+				SourcePaths:   pmdSources,
 				AuxClasspath:  classesDirs,
 				CompileStatus: compileStatus,
 			})
 		case "spotless":
+			var (
+				sFiles   []string
+				sSkipped int64
+				sTooMany bool
+				sWalkErr error
+			)
+			if ms.concrete {
+				modFiles, mSkipped, mTooMany, mWalkErr := discoverJavaFiles(ms.abs)
+				sSkipped, sTooMany, sWalkErr = mSkipped, mTooMany, mWalkErr
+				if mWalkErr == nil && !mTooMany {
+					sFiles = make([]string, 0, len(modFiles))
+					for _, mf := range modFiles {
+						sFiles = append(sFiles, ms.rel+"/"+mf)
+					}
+				}
+			} else {
+				loadWholeRepoJavaFiles()
+				sFiles, sSkipped, sTooMany, sWalkErr = javaFiles, javaSkipped, javaTooMany, javaWalkErr
+			}
 			switch {
-			case javaWalkErr != nil:
+			case sWalkErr != nil:
 				res = javacheck.Result{CheckResult: verdict.CheckResult{
 					CheckID:     exp.CheckID,
 					Module:      exp.Module,
@@ -510,12 +734,12 @@ func runCI(ctx context.Context, opts Options) Outcome {
 					Reason:      "spotless_scan_failed",
 					EvidenceRef: verdict.MakeEvidenceRef("javacheck", exp.CheckID, exp.Module),
 				}}
-			case javaTooMany:
+			case sTooMany:
 				res = javacheck.Result{CheckResult: verdict.CheckResult{
 					CheckID:      exp.CheckID,
 					Module:       exp.Module,
 					Status:       verdict.StatusUncovered,
-					SkippedCount: javaSkipped,
+					SkippedCount: sSkipped,
 					Reason:       "spotless_too_many_java_files",
 					EvidenceRef:  verdict.MakeEvidenceRef("javacheck", exp.CheckID, exp.Module),
 				}}
@@ -527,15 +751,17 @@ func runCI(ctx context.Context, opts Options) Outcome {
 					CheckID:      exp.CheckID,
 					JarPath:      tools.spotlessJar,
 					FormatterXML: tools.formatterXML,
-					Files:        javaFiles,
+					Files:        sFiles,
 				})
-				res.SkippedCount = javaSkipped
-				if javaSkipped > 0 && res.Status == verdict.StatusPass {
+				res.SkippedCount = sSkipped
+				if sSkipped > 0 && res.Status == verdict.StatusPass {
 					res.Status = verdict.StatusUncovered
 					res.Reason = "spotless_symlink_files_skipped"
 				}
 			}
 		case "archunit":
+			// Cross-module dependency cycle detection strictly requires the
+			// full-repository classes graph closure (never sliced by module).
 			res = javacheck.RunArchUnit(ctx, javacheck.ArchUnitOptions{
 				Common:        javacheck.Common{Runner: opts.Runner, JRE21Home: tools.jre21},
 				RepoRoot:      repoRoot,
@@ -559,7 +785,8 @@ func runCI(ctx context.Context, opts Options) Outcome {
 				Offline:        true,
 			})
 		}
-		cache[kind] = res
+		res.DurationMs = time.Since(start).Milliseconds()
+		cache[ck] = res
 		results = append(results, cloneResultForExpectation(res, exp))
 	}
 
@@ -571,6 +798,7 @@ func runCI(ctx context.Context, opts Options) Outcome {
 		PolicyDigest:  plan.PolicyDigest,
 		ToolDigest:    plan.ToolDigest,
 		Results:       results,
+		Metrics:       verdict.ComputeBundleMetrics(results),
 	}
 	bundleBytes, _ := json.MarshalIndent(bundle, "", "  ")
 	bundleBytes = append(bundleBytes, '\n')

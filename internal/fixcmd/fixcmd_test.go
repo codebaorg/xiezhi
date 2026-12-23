@@ -862,3 +862,124 @@ func TestJRE21VersionStrictAndStagedSubdirRejected(t *testing.T) {
 		t.Fatalf("expected staged_requires_repo_root ERROR/2, got %+v", res)
 	}
 }
+
+func TestFixRulesPackResolveAndOverrideFailClosed(t *testing.T) {
+	fx := newFixture(t)
+	rel := "src/main/java/com/example/App.java"
+	target := filepath.Join(fx.repo, rel)
+	if err := os.WriteFile(target, []byte("class App {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	packDir := filepath.Join(fx.root, "rules-pack")
+	fmtRel := "spotless/eclipse-formatter.xml"
+	fmtData := []byte("<profiles version=\"21\"/>\n")
+	if err := os.MkdirAll(filepath.Join(packDir, "spotless"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packDir, fmtRel), fmtData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(fmtData)
+	manifestBytes, _ := json.Marshal(map[string]any{
+		"schema_version":   1,
+		"rules_version":    "2026.12.1",
+		"min_xzhi_version": "0.2.0",
+		"files": []map[string]any{
+			{"path": fmtRel, "sha256": hex.EncodeToString(sum[:]), "size_bytes": len(fmtData)},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(packDir, "rules-manifest.json"), manifestBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Happy path: formatter XML automatically resolved from verified rules pack.
+	r := &fakeRunner{fn: func(ctx context.Context, spec executil.Spec) (executil.Result, error) {
+		want := "--formatter-xml=" + filepath.Join(packDir, fmtRel)
+		found := false
+		for _, a := range spec.Args {
+			if a == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected spotless arg %q, got %v", want, spec.Args)
+		}
+		for _, a := range spec.Args {
+			if strings.HasPrefix(a, "--report=") {
+				rp := strings.TrimPrefix(a, "--report=")
+				_ = os.WriteFile(rp, []byte(`{"schema_version":1,"tool":"spotless-cli","status":"PASS","executed_count":1,"violation_files":[],"error_files":[],"reason":"all_files_formatted"}`), 0o600)
+			}
+		}
+		return executil.Result{ExitCode: 0}, nil
+	}}
+	res := Run(context.Background(), Options{
+		Runner:       r,
+		RepoPath:     fx.repo,
+		Files:        []string{rel},
+		ManifestPath: fx.manifestPath,
+		RulesPackDir: packDir,
+		XzhiVersion:  "0.2.0-phase2",
+	})
+	if res.Status != verdict.StatusPass || res.ExitCode != 0 {
+		t.Fatalf("expected PASS/0 with rules pack, got %+v", res)
+	}
+
+	// Override --formatter-xml with a different path must fail closed with zero subprocesses.
+	noRun := &fakeRunner{}
+	resBad := Run(context.Background(), Options{
+		Runner:       noRun,
+		RepoPath:     fx.repo,
+		Files:        []string{rel},
+		ManifestPath: fx.manifestPath,
+		RulesPackDir: packDir,
+		FormatterXML: fx.formatterXML,
+		XzhiVersion:  "0.2.0-phase2",
+	})
+	if resBad.Status != verdict.StatusError || resBad.ExitCode != 2 || resBad.Reason != "rules_pack_override_forbidden" || len(noRun.calls) != 0 {
+		t.Fatalf("expected rules_pack_override_forbidden/2 with zero calls, got %+v (calls=%d)", resBad, len(noRun.calls))
+	}
+
+	// Tampered rules pack file fails closed with zero subprocesses.
+	if err := os.WriteFile(filepath.Join(packDir, fmtRel), []byte("<tampered/>"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resTamper := Run(context.Background(), Options{
+		Runner:       noRun,
+		RepoPath:     fx.repo,
+		Files:        []string{rel},
+		ManifestPath: fx.manifestPath,
+		RulesPackDir: packDir,
+		XzhiVersion:  "0.2.0-phase2",
+	})
+	if resTamper.Status != verdict.StatusError || resTamper.ExitCode != 2 || resTamper.Reason != "rules_sha256_mismatch" || len(noRun.calls) != 0 {
+		t.Fatalf("expected rules_sha256_mismatch/2 with zero calls, got %+v (calls=%d)", resTamper, len(noRun.calls))
+	}
+
+	// P0-1: Extra unlisted file and root-level symlink fail closed with zero subprocesses.
+	extraPack := filepath.Join(fx.root, "rules-extra")
+	_ = os.MkdirAll(filepath.Join(extraPack, "spotless"), 0o755)
+	_ = os.MkdirAll(filepath.Join(extraPack, "pmd"), 0o755)
+	_ = os.WriteFile(filepath.Join(extraPack, fmtRel), fmtData, 0o644)
+	_ = os.WriteFile(filepath.Join(extraPack, "pmd", "extra-unlisted.xml"), []byte("<ruleset/>"), 0o644)
+	_ = os.WriteFile(filepath.Join(extraPack, "rules-manifest.json"), manifestBytes, 0o644)
+	resExtra := Run(context.Background(), Options{
+		Runner: noRun, RepoPath: fx.repo, Files: []string{rel},
+		ManifestPath: fx.manifestPath, RulesPackDir: extraPack, XzhiVersion: "0.2.0-phase2",
+	})
+	if resExtra.Status != verdict.StatusError || resExtra.ExitCode != 2 || len(noRun.calls) != 0 {
+		t.Fatalf("expected ERROR/2 for extra unlisted file, got %+v (calls=%d)", resExtra, len(noRun.calls))
+	}
+	symPack := filepath.Join(fx.root, "rules-sym")
+	_ = os.MkdirAll(filepath.Join(symPack, "spotless"), 0o755)
+	_ = os.WriteFile(filepath.Join(symPack, fmtRel), fmtData, 0o644)
+	_ = os.WriteFile(filepath.Join(symPack, "rules-manifest.json"), manifestBytes, 0o644)
+	_ = os.Symlink("/etc/hosts", filepath.Join(symPack, "root-symlink"))
+	resSym := Run(context.Background(), Options{
+		Runner: noRun, RepoPath: fx.repo, Files: []string{rel},
+		ManifestPath: fx.manifestPath, RulesPackDir: symPack, XzhiVersion: "0.2.0-phase2",
+	})
+	if resSym.Status != verdict.StatusError || resSym.ExitCode != 2 || resSym.Reason != "rules_symlink_forbidden" || len(noRun.calls) != 0 {
+		t.Fatalf("expected rules_symlink_forbidden/2 for root symlink, got %+v (calls=%d)", resSym, len(noRun.calls))
+	}
+}

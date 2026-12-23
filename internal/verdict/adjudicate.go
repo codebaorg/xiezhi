@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"strings"
 
@@ -218,7 +219,85 @@ func Adjudicate(mode string, plan CheckPlan, bundle *ResultBundle) AdjudicationR
 	})
 
 	finalizeReport(&report, structuralErr)
+	if bundle != nil && bundle.Metrics != nil {
+		m := *bundle.Metrics
+		report.Metrics = &m
+	} else if len(report.Items) > 0 {
+		report.Metrics = computeMetricsFromItems(report.Items, bundle)
+	}
 	return report
+}
+
+// ComputeBundleMetrics computes deterministic, non-sensitive summary metrics
+// (counts, rates, nearest-rank P50/P95 duration) for a set of check results.
+func ComputeBundleMetrics(results []CheckResult) *BundleMetrics {
+	m := &BundleMetrics{TotalChecks: len(results)}
+	if len(results) == 0 {
+		return m
+	}
+	durations := make([]int64, 0, len(results))
+	for _, r := range results {
+		switch r.Status {
+		case StatusPass:
+			m.PassCount++
+		case StatusViolation:
+			m.ViolationCount++
+		case StatusUncovered:
+			m.UncoveredCount++
+			m.DegradedCount++
+		case StatusError:
+			m.ErrorCount++
+			m.DegradedCount++
+		}
+		if r.DurationMs >= 0 {
+			durations = append(durations, r.DurationMs)
+		}
+	}
+	total := float64(m.TotalChecks)
+	m.UncoveredRate = float64(m.UncoveredCount) / total
+	m.DegradedRate = float64(m.DegradedCount) / total
+	m.DurationP50Ms = percentileInt64(durations, 50)
+	m.DurationP95Ms = percentileInt64(durations, 95)
+	return m
+}
+
+func computeMetricsFromItems(items []ReportItem, bundle *ResultBundle) *BundleMetrics {
+	durByKey := make(map[checkKey]int64)
+	if bundle != nil {
+		for _, r := range bundle.Results {
+			if r.DurationMs >= 0 {
+				durByKey[checkKey{checkID: r.CheckID, module: r.Module}] = r.DurationMs
+			}
+		}
+	}
+	results := make([]CheckResult, 0, len(items))
+	for _, it := range items {
+		results = append(results, CheckResult{
+			CheckID:    it.CheckID,
+			Module:     it.Module,
+			Status:     it.Status,
+			DurationMs: durByKey[checkKey{checkID: it.CheckID, module: it.Module}],
+		})
+	}
+	return ComputeBundleMetrics(results)
+}
+
+func percentileInt64(vals []int64, pct int) int64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	cp := make([]int64, len(vals))
+	copy(cp, vals)
+	sort.Slice(cp, func(i, j int) bool { return cp[i] < cp[j] })
+	// Nearest-rank percentile: ceil(pct/100 * N), 1-indexed.
+	idx := (pct*len(cp) + 99) / 100
+	if idx < 1 {
+		idx = 1
+	}
+	if idx > len(cp) {
+		idx = len(cp)
+	}
+	return cp[idx-1]
 }
 
 func finalizeReport(report *AdjudicationReport, structuralErr bool) {
@@ -308,6 +387,52 @@ func ValidatePlan(plan CheckPlan) error {
 	if plan.Stage == "ci" && (len(plan.Expectations) == 0 || applicableRequired == 0) {
 		if strings.TrimSpace(plan.ApprovedEmptyReason) == "" {
 			return fmt.Errorf("empty_ci_plan_without_approval")
+		}
+	}
+	return nil
+}
+
+// ValidatePolicyUpgrade verifies that upgrading a CheckPlan (for example promoting
+// rules from warn -> block) never shrinks the expected check set or weakens any
+// existing expectation (cannot delete entries, switch applicable true -> false,
+// switch required true -> false, or downgrade level block -> warn/off or warn -> off).
+func ValidatePolicyUpgrade(oldPlan, newPlan CheckPlan) error {
+	if err := ValidatePlan(oldPlan); err != nil {
+		return fmt.Errorf("invalid_old_plan: %w", err)
+	}
+	if err := ValidatePlan(newPlan); err != nil {
+		return fmt.Errorf("invalid_new_plan: %w", err)
+	}
+	levelRank := func(lvl string) int {
+		switch lvl {
+		case "block":
+			return 2
+		case "warn":
+			return 1
+		case "off":
+			return 0
+		default:
+			return -1
+		}
+	}
+	newByKey := make(map[checkKey]CheckExpectation, len(newPlan.Expectations))
+	for _, exp := range newPlan.Expectations {
+		newByKey[checkKey{checkID: exp.CheckID, module: exp.Module}] = exp
+	}
+	for _, oldExp := range oldPlan.Expectations {
+		k := checkKey{checkID: oldExp.CheckID, module: oldExp.Module}
+		newExp, exists := newByKey[k]
+		if !exists {
+			return fmt.Errorf("policy_upgrade_removed_expectation")
+		}
+		if oldExp.Applicable && !newExp.Applicable {
+			return fmt.Errorf("policy_upgrade_disabled_expectation")
+		}
+		if oldExp.Required && !newExp.Required {
+			return fmt.Errorf("policy_upgrade_downgraded_required")
+		}
+		if levelRank(newExp.Level) < levelRank(oldExp.Level) {
+			return fmt.Errorf("policy_upgrade_downgraded_level")
 		}
 	}
 	return nil
@@ -410,7 +535,7 @@ func validateResultShape(r CheckResult) error {
 	if !r.Status.Valid() {
 		return fmt.Errorf("invalid_status")
 	}
-	if r.ExecutedCount < 0 || r.SkippedCount < 0 {
+	if r.ExecutedCount < 0 || r.SkippedCount < 0 || r.DurationMs < 0 {
 		return fmt.Errorf("negative_counts")
 	}
 	if len(r.Reason) > MaxReasonLen {
@@ -504,13 +629,27 @@ type checkExpectationWire struct {
 }
 
 type resultBundleWire struct {
-	SchemaVersion *int              `json:"schema_version"`
-	RunID         *string           `json:"run_id"`
-	Stage         *string           `json:"stage"`
-	Subject       *subjectWire      `json:"subject"`
-	PolicyDigest  *string           `json:"policy_digest"`
-	ToolDigest    *string           `json:"tool_digest"`
-	Results       []checkResultWire `json:"results"`
+	SchemaVersion *int               `json:"schema_version"`
+	RunID         *string            `json:"run_id"`
+	Stage         *string            `json:"stage"`
+	Subject       *subjectWire       `json:"subject"`
+	PolicyDigest  *string            `json:"policy_digest"`
+	ToolDigest    *string            `json:"tool_digest"`
+	Results       []checkResultWire  `json:"results"`
+	Metrics       *bundleMetricsWire `json:"metrics,omitempty"`
+}
+
+type bundleMetricsWire struct {
+	TotalChecks    *int     `json:"total_checks"`
+	PassCount      *int     `json:"pass_count"`
+	ViolationCount *int     `json:"violation_count"`
+	UncoveredCount *int     `json:"uncovered_count"`
+	ErrorCount     *int     `json:"error_count"`
+	DegradedCount  *int     `json:"degraded_count"`
+	UncoveredRate  *float64 `json:"uncovered_rate"`
+	DegradedRate   *float64 `json:"degraded_rate"`
+	DurationP50Ms  *int64   `json:"duration_p50_ms"`
+	DurationP95Ms  *int64   `json:"duration_p95_ms"`
 }
 
 type checkResultWire struct {
@@ -521,6 +660,7 @@ type checkResultWire struct {
 	SkippedCount  *int64  `json:"skipped_count"`
 	Reason        *string `json:"reason"`
 	EvidenceRef   *string `json:"evidence_ref"`
+	DurationMs    *int64  `json:"duration_ms,omitempty"`
 }
 
 func (w checkPlanWire) toPlan() (CheckPlan, error) {
@@ -595,6 +735,10 @@ func (w resultBundleWire) toBundle() (ResultBundle, error) {
 			rw.Reason == nil || rw.EvidenceRef == nil {
 			return ResultBundle{}, fmt.Errorf("missing_required_result_field")
 		}
+		var dur int64
+		if rw.DurationMs != nil {
+			dur = *rw.DurationMs
+		}
 		cr := CheckResult{
 			CheckID:       *rw.CheckID,
 			Module:        *rw.Module,
@@ -603,11 +747,23 @@ func (w resultBundleWire) toBundle() (ResultBundle, error) {
 			SkippedCount:  *rw.SkippedCount,
 			Reason:        *rw.Reason,
 			EvidenceRef:   *rw.EvidenceRef,
+			DurationMs:    dur,
 		}
 		if err := validateResultShape(cr); err != nil {
 			return ResultBundle{}, err
 		}
 		results = append(results, cr)
+	}
+	var metrics *BundleMetrics
+	if w.Metrics != nil {
+		m, mErr := w.Metrics.toMetrics()
+		if mErr != nil {
+			return ResultBundle{}, mErr
+		}
+		if err := validateMetricsConsistency(*m, results); err != nil {
+			return ResultBundle{}, err
+		}
+		metrics = m
 	}
 	return ResultBundle{
 		SchemaVersion: *w.SchemaVersion,
@@ -617,7 +773,77 @@ func (w resultBundleWire) toBundle() (ResultBundle, error) {
 		PolicyDigest:  *w.PolicyDigest,
 		ToolDigest:    *w.ToolDigest,
 		Results:       results,
+		Metrics:       metrics,
 	}, nil
+}
+
+func (mw bundleMetricsWire) toMetrics() (*BundleMetrics, error) {
+	if mw.TotalChecks == nil || mw.PassCount == nil || mw.ViolationCount == nil ||
+		mw.UncoveredCount == nil || mw.ErrorCount == nil || mw.DegradedCount == nil ||
+		mw.UncoveredRate == nil || mw.DegradedRate == nil ||
+		mw.DurationP50Ms == nil || mw.DurationP95Ms == nil {
+		return nil, fmt.Errorf("missing_required_metrics_field")
+	}
+	if *mw.TotalChecks < 0 || *mw.PassCount < 0 || *mw.ViolationCount < 0 ||
+		*mw.UncoveredCount < 0 || *mw.ErrorCount < 0 || *mw.DegradedCount < 0 ||
+		*mw.DurationP50Ms < 0 || *mw.DurationP95Ms < 0 {
+		return nil, fmt.Errorf("invalid_metrics_negative_value")
+	}
+	if math.IsNaN(*mw.UncoveredRate) || math.IsInf(*mw.UncoveredRate, 0) || *mw.UncoveredRate < 0 || *mw.UncoveredRate > 1 ||
+		math.IsNaN(*mw.DegradedRate) || math.IsInf(*mw.DegradedRate, 0) || *mw.DegradedRate < 0 || *mw.DegradedRate > 1 {
+		return nil, fmt.Errorf("invalid_metrics_rate")
+	}
+	return &BundleMetrics{
+		TotalChecks:    *mw.TotalChecks,
+		PassCount:      *mw.PassCount,
+		ViolationCount: *mw.ViolationCount,
+		UncoveredCount: *mw.UncoveredCount,
+		ErrorCount:     *mw.ErrorCount,
+		DegradedCount:  *mw.DegradedCount,
+		UncoveredRate:  *mw.UncoveredRate,
+		DegradedRate:   *mw.DegradedRate,
+		DurationP50Ms:  *mw.DurationP50Ms,
+		DurationP95Ms:  *mw.DurationP95Ms,
+	}, nil
+}
+
+func validateMetricsConsistency(m BundleMetrics, results []CheckResult) error {
+	if m.TotalChecks != len(results) {
+		return fmt.Errorf("invalid_metrics_total_mismatch")
+	}
+	var pass, viol, uncov, errCnt int
+	for _, r := range results {
+		switch r.Status {
+		case StatusPass:
+			pass++
+		case StatusViolation:
+			viol++
+		case StatusUncovered:
+			uncov++
+		case StatusError:
+			errCnt++
+		}
+	}
+	degraded := uncov + errCnt
+	if m.PassCount != pass || m.ViolationCount != viol ||
+		m.UncoveredCount != uncov || m.ErrorCount != errCnt ||
+		m.DegradedCount != degraded {
+		return fmt.Errorf("invalid_metrics_count_mismatch")
+	}
+	if m.PassCount+m.ViolationCount+m.UncoveredCount+m.ErrorCount != m.TotalChecks {
+		return fmt.Errorf("invalid_metrics_count_mismatch")
+	}
+	var wantUncovRate, wantDegRate float64
+	if m.TotalChecks > 0 {
+		total := float64(m.TotalChecks)
+		wantUncovRate = float64(uncov) / total
+		wantDegRate = float64(degraded) / total
+	}
+	const eps = 1e-9
+	if math.Abs(m.UncoveredRate-wantUncovRate) > eps || math.Abs(m.DegradedRate-wantDegRate) > eps {
+		return fmt.Errorf("invalid_metrics_rate_mismatch")
+	}
+	return nil
 }
 
 func (s subjectWire) toSubject() (Subject, error) {
