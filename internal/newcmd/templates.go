@@ -11,10 +11,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
 	"xiezhi/internal/config"
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 )
 
@@ -210,9 +210,9 @@ func loadExternalTemplate(dir string) (templateMeta, error) {
 				walkErr = errors.New("template_too_many_files")
 				return
 			}
-			f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+			f, err := safeio.RootOpenNoFollowRead(root, rel)
 			if err != nil {
-				if errors.Is(err, syscall.ELOOP) {
+				if safeio.IsSymlinkError(err) {
 					walkErr = errors.New("template_symlink_forbidden")
 					return
 				}

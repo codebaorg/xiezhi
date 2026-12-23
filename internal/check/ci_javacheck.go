@@ -162,7 +162,7 @@ func applyCIRulesPack(opts Options, tools *ciTools) error {
 		ExpectedSHA256:     opts.RulesSHA256,
 	})
 	if err != nil {
-		return errors.New(rulesPackErrorReason(err))
+		return errors.New(rulespack.ErrorReason(err))
 	}
 	if err := lockRuleAsset(&tools.pmdRuleset, pack, rulespack.RelPMDRuleset); err != nil {
 		return err
@@ -203,27 +203,6 @@ func lockRuleAsset(target *string, pack rulespack.Pack, rel string) error {
 	}
 	*target = lockedResolved
 	return nil
-}
-
-func rulesPackErrorReason(err error) string {
-	switch {
-	case errors.Is(err, rulespack.ErrVersionIncompatible):
-		return "rules_version_incompatible"
-	case errors.Is(err, rulespack.ErrDigestMismatch):
-		return "rules_sha256_mismatch"
-	case errors.Is(err, rulespack.ErrSymlinkForbidden):
-		return "rules_symlink_forbidden"
-	case errors.Is(err, rulespack.ErrUnsafePath):
-		return "rules_unsafe_path"
-	case errors.Is(err, rulespack.ErrManifestMissing):
-		return "rules_manifest_missing"
-	case errors.Is(err, rulespack.ErrVersionNotFound):
-		return "rules_pack_not_found"
-	case errors.Is(err, rulespack.ErrPackInvalid) && strings.Contains(err.Error(), "version_mismatch"):
-		return "rules_version_mismatch"
-	default:
-		return "rules_pack_verify_failed"
-	}
 }
 
 type moduleSlice struct {

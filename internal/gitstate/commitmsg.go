@@ -8,8 +8,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"unicode/utf8"
+
+	"xiezhi/internal/safeio"
 )
 
 const (
@@ -62,7 +63,7 @@ func ValidateCommitMsgFile(callerCWD, repoRoot, gitDir, msgArg string) error {
 		if oErr != nil {
 			continue
 		}
-		f, fErr := root.OpenFile(rel, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		f, fErr := safeio.RootOpenReadNonBlock(root, rel)
 		_ = root.Close()
 		if fErr != nil {
 			continue

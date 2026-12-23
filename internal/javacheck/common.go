@@ -16,12 +16,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"xiezhi/internal/executil"
 	xzruntime "xiezhi/internal/runtime"
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/verdict"
 )
 
@@ -289,12 +289,12 @@ func VerifyFile(path string, requireExec bool) error {
 	if lfi.Size() < 0 || lfi.Size() > MaxToolFileBytes {
 		return ErrFileTooLarge
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowReadNonBlock(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ErrFileMissing
 		}
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return ErrSymlink
 		}
 		return ErrFileUnreadable
@@ -334,12 +334,12 @@ func VerifyDir(path string) error {
 	if !lfi.IsDir() {
 		return ErrNotDirectory
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowDir(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ErrFileMissing
 		}
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return ErrSymlink
 		}
 		return ErrFileUnreadable
@@ -363,12 +363,12 @@ func readFileBounded(path string, maxBytes int64) ([]byte, error) {
 	if err := VerifyFile(path, false); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowReadNonBlock(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrFileMissing
 		}
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return nil, ErrSymlink
 		}
 		return nil, ErrFileUnreadable
@@ -762,9 +762,9 @@ func countJavaFiles(paths []string, limit int) (int64, error) {
 }
 
 func dirHasEntries(path string) (bool, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowDir(path)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return false, ErrSymlink
 		}
 		if errors.Is(err, os.ErrNotExist) {

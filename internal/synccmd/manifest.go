@@ -3,9 +3,8 @@ package synccmd
 import (
 	"crypto/subtle"
 	"os"
-	"strconv"
-	"strings"
 
+	"xiezhi/internal/rulespack"
 	"xiezhi/internal/strictjson"
 )
 
@@ -84,7 +83,7 @@ func loadAndVerifyManifest(sourceRoot *os.Root, currentVersion string) (loadedMa
 		if !validVersionToken(*wire.MinXzhiVersion) {
 			return loadedManifest{}, "manifest_min_version_invalid"
 		}
-		if currentVersion != "" && !isVersionCompatible(currentVersion, *wire.MinXzhiVersion) {
+		if currentVersion != "" && !rulespack.IsVersionCompatible(currentVersion, *wire.MinXzhiVersion) {
 			return loadedManifest{}, "rules_version_incompatible"
 		}
 	}
@@ -163,45 +162,4 @@ func validVersionToken(v string) bool {
 		prevDot = c == '.'
 	}
 	return true
-}
-
-func parseSemverCore(v string) (major, minor, patch int, ok bool) {
-	v = strings.TrimPrefix(v, "v")
-	if idx := strings.IndexAny(v, "-+"); idx >= 0 {
-		v = v[:idx]
-	}
-	if v == "" {
-		return 0, 0, 0, false
-	}
-	parts := strings.Split(v, ".")
-	if len(parts) < 1 || len(parts) > 3 {
-		return 0, 0, 0, false
-	}
-	vals := [3]int{}
-	for i, p := range parts {
-		if p == "" {
-			return 0, 0, 0, false
-		}
-		n, err := strconv.Atoi(p)
-		if err != nil || n < 0 {
-			return 0, 0, 0, false
-		}
-		vals[i] = n
-	}
-	return vals[0], vals[1], vals[2], true
-}
-
-func isVersionCompatible(current, minRequired string) bool {
-	cmaj, cmin, cpat, ok1 := parseSemverCore(current)
-	mmaj, mmin, mpat, ok2 := parseSemverCore(minRequired)
-	if !ok1 || !ok2 {
-		return false
-	}
-	if cmaj != mmaj {
-		return cmaj > mmaj
-	}
-	if cmin != mmin {
-		return cmin > mmin
-	}
-	return cpat >= mpat
 }

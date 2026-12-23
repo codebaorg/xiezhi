@@ -13,11 +13,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 	"time"
 
 	"xiezhi/internal/executil"
 	"xiezhi/internal/gitstate"
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 	"xiezhi/internal/verdict"
 )
@@ -403,7 +403,7 @@ func verifyRegularFileExists(path string) error {
 }
 
 func fileSHA256Bounded(path string, maxBytes int64) (string, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenReadNonBlock(path)
 	if err != nil {
 		return "", err
 	}

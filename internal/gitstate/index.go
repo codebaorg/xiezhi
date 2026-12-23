@@ -13,11 +13,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"xiezhi/internal/executil"
+	"xiezhi/internal/safeio"
 )
 
 var (
@@ -89,7 +89,7 @@ type fileFingerprint struct {
 	SHA256    string
 	Size      int64
 	ModTimeNS int64
-	Inode     uint64
+	ID        fileID
 }
 
 // IndexSnapshot holds an immutable frozen copy of the effective Git index and parsed diff.
@@ -159,7 +159,7 @@ func (m *MaterializedResult) ReadFile(relPath string, maxBytes int64, expectedSi
 		return nil, errors.New("open_materialized_dir_failed")
 	}
 	defer root.Close()
-	f, err := root.OpenFile(relPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := safeio.RootOpenReadNonBlock(root, relPath)
 	if err != nil {
 		return nil, errors.New("open_exported_blob_failed")
 	}
@@ -574,7 +574,7 @@ func (s *IndexSnapshot) MaterializeIndexBlobs(ctx context.Context, runner execut
 			out.Cleanup()
 			return nil, errors.New("mkdir_exported_blob_failed")
 		}
-		f, err := root.OpenFile(c.relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		f, err := safeio.RootOpenExclusiveCreate(root, c.relPath, 0o600)
 		if err != nil {
 			out.Cleanup()
 			return nil, errors.New("create_exported_blob_failed")
@@ -813,7 +813,7 @@ func resolveHeadState(ctx context.Context, runner executil.Runner, gitBin, repoR
 }
 
 func readFileFingerprinted(path string, maxBytes int64) ([]byte, fileFingerprint, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenReadNonBlock(path)
 	if err != nil {
 		return nil, fileFingerprint{}, errors.New("index_open_failed")
 	}
@@ -832,15 +832,15 @@ func readFileFingerprinted(path string, maxBytes int64) ([]byte, fileFingerprint
 	if int64(len(data)) > maxBytes {
 		return nil, fileFingerprint{}, ErrLimitExceeded
 	}
-	var inode uint64
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		inode = st.Ino
+	id, err := fileIdentityFromFile(f, fi)
+	if err != nil {
+		return nil, fileFingerprint{}, errors.New("index_identity_failed")
 	}
 	return data, fileFingerprint{
 		SHA256:    sha256Hex(data),
 		Size:      fi.Size(),
 		ModTimeNS: fi.ModTime().UnixNano(),
-		Inode:     inode,
+		ID:        id,
 	}, nil
 }
 

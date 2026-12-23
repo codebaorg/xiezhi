@@ -33,11 +33,11 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"xiezhi/internal/config"
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/verdict"
 )
 
@@ -592,9 +592,9 @@ func readRegularBounded(root *os.Root, rel string, maxBytes int64) ([]byte, os.F
 		return nil, 0, errors.New("config_too_large")
 	}
 
-	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.RootOpenNoFollowRead(root, rel)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return nil, 0, errors.New("config_symlink_rejected")
 		}
 		return nil, 0, errors.New("config_open_failed")
@@ -855,7 +855,7 @@ func writeBackupAtomic(backupRootDir, backupDirRel, baseName string, data []byte
 		if n > 0 {
 			candidate = fmt.Sprintf("%s.%d", base, n)
 		}
-		f, openErr := bRoot.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm)
+		f, openErr := safeio.RootOpenExclusiveCreate(bRoot, candidate, perm)
 		if openErr != nil {
 			if errors.Is(openErr, os.ErrExist) {
 				continue
@@ -957,7 +957,7 @@ func atomicWriteConfig(root *os.Root, rel string, data []byte, perm os.FileMode)
 			tmpRel = dir + "/" + name
 		}
 		var oErr error
-		f, oErr = root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm)
+		f, oErr = safeio.RootOpenExclusiveCreate(root, tmpRel, perm)
 		if oErr == nil {
 			break
 		}

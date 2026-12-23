@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"xiezhi/internal/config"
@@ -23,6 +22,7 @@ import (
 	"xiezhi/internal/gitleaks"
 	"xiezhi/internal/gitstate"
 	"xiezhi/internal/hooks"
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/verdict"
 )
 
@@ -959,7 +959,7 @@ func readRegularFileBounded(repoRoot, relPath string, perFileMax, remainingBudge
 		return nil, 0, readError
 	}
 	defer root.Close()
-	f, err := root.OpenFile(relPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	f, err := safeio.RootOpenReadNonBlock(root, relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, 0, readNotExist

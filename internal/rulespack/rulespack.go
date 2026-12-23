@@ -34,10 +34,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
 	"xiezhi/internal/config"
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 )
 
@@ -972,9 +972,9 @@ func ruleLevelRank(lvl string) (int, bool) {
 // --- Safe archive extraction ---
 
 func extractTarGzSafe(archivePath, dstDir string) error {
-	f, err := os.OpenFile(archivePath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowReadNonBlock(archivePath)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return ErrSymlinkForbidden
 		}
 		return ErrArchiveInvalid
@@ -1191,7 +1191,7 @@ func mkdirAllNoSymlink(root, relPOSIX string) error {
 }
 
 func writeExtractedFile(dstPath string, r io.Reader, expectedSize int64) error {
-	f, err := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, 0o644)
+	f, err := safeio.OpenExclusiveCreate(dstPath, 0o644)
 	if err != nil {
 		return ErrArchiveInvalid
 	}
@@ -1467,9 +1467,9 @@ func readRegularFileBounded(path string, maxBytes int64) ([]byte, error) {
 	if lfi.Size() < 0 || lfi.Size() > maxBytes {
 		return nil, ErrPackInvalid
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowReadNonBlock(path)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return nil, ErrSymlinkForbidden
 		}
 		return nil, err
@@ -1503,9 +1503,9 @@ func hashRegularFileBounded(path string, maxBytes int64) (string, int64, error) 
 	if lfi.Size() < 0 || lfi.Size() > maxBytes {
 		return "", 0, ErrPackInvalid
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowReadNonBlock(path)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return "", 0, ErrSymlinkForbidden
 		}
 		return "", 0, ErrPackInvalid
@@ -1670,6 +1670,28 @@ func parseSemverCore(v string) (major, minor, patch int, ok bool) {
 		vals[i] = n
 	}
 	return vals[0], vals[1], vals[2], true
+}
+
+// ErrorReason maps rulespack sentinel errors to stable CLI/report reason codes.
+func ErrorReason(err error) string {
+	switch {
+	case errors.Is(err, ErrVersionIncompatible):
+		return "rules_version_incompatible"
+	case errors.Is(err, ErrDigestMismatch):
+		return "rules_sha256_mismatch"
+	case errors.Is(err, ErrSymlinkForbidden):
+		return "rules_symlink_forbidden"
+	case errors.Is(err, ErrUnsafePath):
+		return "rules_unsafe_path"
+	case errors.Is(err, ErrManifestMissing):
+		return "rules_manifest_missing"
+	case errors.Is(err, ErrVersionNotFound):
+		return "rules_pack_not_found"
+	case errors.Is(err, ErrPackInvalid) && strings.Contains(err.Error(), "version_mismatch"):
+		return "rules_version_mismatch"
+	default:
+		return "rules_pack_verify_failed"
+	}
 }
 
 // MarshalJSONBytes returns indented JSON ending with LF for CLI output.

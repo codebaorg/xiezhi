@@ -32,7 +32,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -40,6 +39,7 @@ import (
 	"xiezhi/internal/gitstate"
 	"xiezhi/internal/rulespack"
 	xzruntime "xiezhi/internal/runtime"
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 	"xiezhi/internal/verdict"
 )
@@ -288,7 +288,7 @@ func Run(ctx context.Context, opts Options) Result {
 			ExpectedSHA256:     opts.RulesSHA256,
 		})
 		if vErr != nil {
-			return errResult(mode, rulesPackErrorCode(vErr))
+			return errResult(mode, rulespack.ErrorReason(vErr))
 		}
 		lockedResolved, ok := pack.FilePath(rulespack.RelFormatterXML)
 		if !ok {
@@ -1102,12 +1102,12 @@ func verifyDir(abs string) error {
 	if !lfi.IsDir() {
 		return errNotDirectory
 	}
-	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowDir(abs)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return errFileMissing
 		}
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return errSymlink
 		}
 		return errUnreadable
@@ -1144,12 +1144,12 @@ func verifyFile(abs string, requireExec bool, maxBytes int64) error {
 	if lfi.Size() < 0 || (maxBytes > 0 && lfi.Size() > maxBytes) {
 		return errFileTooLarge
 	}
-	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowReadNonBlock(abs)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return errFileMissing
 		}
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return errSymlink
 		}
 		return errUnreadable
@@ -1188,12 +1188,12 @@ func readRegularFileBounded(abs string, maxBytes int64) ([]byte, error) {
 	if lfi.Size() < 0 || lfi.Size() > maxBytes {
 		return nil, errFileTooLarge
 	}
-	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowReadNonBlock(abs)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, errFileMissing
 		}
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return nil, errSymlink
 		}
 		return nil, errUnreadable
@@ -1236,12 +1236,12 @@ func hashRegularFile(abs string, maxBytes int64) (string, error) {
 	if lfi.Size() < 0 || lfi.Size() > maxBytes {
 		return "", errFileTooLarge
 	}
-	f, err := os.OpenFile(abs, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowReadNonBlock(abs)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", errFileMissing
 		}
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return "", errSymlink
 		}
 		return "", errUnreadable
@@ -1349,25 +1349,4 @@ func sanitizeReportReason(reason, fallback string) string {
 		}
 	}
 	return reason
-}
-
-func rulesPackErrorCode(err error) string {
-	switch {
-	case errors.Is(err, rulespack.ErrVersionIncompatible):
-		return "rules_version_incompatible"
-	case errors.Is(err, rulespack.ErrDigestMismatch):
-		return "rules_sha256_mismatch"
-	case errors.Is(err, rulespack.ErrSymlinkForbidden):
-		return "rules_symlink_forbidden"
-	case errors.Is(err, rulespack.ErrUnsafePath):
-		return "rules_unsafe_path"
-	case errors.Is(err, rulespack.ErrManifestMissing):
-		return "rules_manifest_missing"
-	case errors.Is(err, rulespack.ErrVersionNotFound):
-		return "rules_pack_not_found"
-	case errors.Is(err, rulespack.ErrPackInvalid) && strings.Contains(err.Error(), "version_mismatch"):
-		return "rules_version_mismatch"
-	default:
-		return "rules_pack_verify_failed"
-	}
 }

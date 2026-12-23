@@ -10,9 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 )
 
@@ -89,7 +89,7 @@ func LoadManifest(path string) (Manifest, error) {
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return Manifest{}, fmt.Errorf("manifest_not_regular_file")
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowReadNonBlock(path)
 	if err != nil {
 		return Manifest{}, fmt.Errorf("manifest_open_failed")
 	}
@@ -257,12 +257,12 @@ func VerifyTool(entry ToolEntry) error {
 	if lfi.Size() < 0 || lfi.Size() > MaxToolFileBytes {
 		return ErrToolTooLarge
 	}
-	f, err := os.OpenFile(entry.Path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowReadNonBlock(entry.Path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ErrToolNotFound
 		}
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return ErrToolSymlink
 		}
 		return ErrToolReadFailed

@@ -14,9 +14,9 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 )
 
@@ -215,8 +215,8 @@ func NewLedger(dir, repoRoot string) (*Ledger, error) {
 		if !lfi.IsDir() {
 			return nil, errors.New("ledger_dir_not_directory")
 		}
-		if lfi.Mode().Perm()&0o077 != 0 {
-			return nil, errors.New("ledger_dir_not_private")
+		if err := checkPrivateDirPerm(lfi); err != nil {
+			return nil, err
 		}
 		existed = true
 	} else if !errors.Is(lErr, os.ErrNotExist) {
@@ -796,7 +796,7 @@ func (l *Ledger) SweepExpired() (int, error) {
 }
 
 func (l *Ledger) acquireLockInRootCtx(ctx context.Context, root *os.Root, lockName string) (func(), error) {
-	f, err := root.OpenFile(lockName, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	f, err := openLockFile(l.Dir, root, lockName)
 	if err != nil {
 		return nil, err
 	}
@@ -813,14 +813,14 @@ func (l *Ledger) acquireLockInRootCtx(ctx context.Context, root *os.Root, lockNa
 			_ = f.Close()
 			return nil, ctx.Err()
 		}
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err = tryLockExclusive(f)
 		if err == nil {
 			return func() {
-				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+				_ = unlockFile(f)
 				_ = f.Close()
 			}, nil
 		}
-		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+		if !errors.Is(err, errWouldBlock) {
 			_ = f.Close()
 			return nil, err
 		}
@@ -833,7 +833,7 @@ func (l *Ledger) acquireLockInRootCtx(ctx context.Context, root *os.Root, lockNa
 }
 
 func readRegularInRoot(root *os.Root, name string, maxBytes int64) ([]byte, error) {
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.RootOpenNoFollowRead(root, name)
 	if err != nil {
 		return nil, err
 	}

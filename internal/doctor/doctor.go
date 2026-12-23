@@ -10,12 +10,12 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"xiezhi/internal/executil"
 	xzruntime "xiezhi/internal/runtime"
+	"xiezhi/internal/safeio"
 )
 
 // Options configures `xzhi doctor` discovery and verification.
@@ -224,10 +224,10 @@ func probeManifest(explicitPath string) (ToolCheck, *xzruntime.Manifest) {
 		tc.Note = "manifest_not_regular_file"
 		return tc, nil
 	}
-	f, err := os.OpenFile(absPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowReadNonBlock(absPath)
 	if err != nil {
 		tc.Status = "UNAVAILABLE"
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			tc.Note = "manifest_not_regular_file"
 		} else {
 			tc.Note = "manifest_open_failed"

@@ -1,0 +1,34 @@
+name: windows-ci
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  windows-primitives:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: false
+      - name: Check C toolchain for race detector
+        shell: pwsh
+        run: |
+          if (Get-Command gcc -ErrorAction SilentlyContinue) {
+            gcc --print-file-name libsynchronization.a
+          } else {
+            Write-Host "gcc not installed on runner; running native tests without -race"
+          }
+      - name: Go vet (windows/amd64)
+        run: go vet ./...
+      - name: Native Windows primitive tests
+        run: go test -count=1 -v ./internal/safeio ./internal/executil ./internal/hooks ./internal/gitstate

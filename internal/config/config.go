@@ -9,9 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 )
 
@@ -153,9 +153,9 @@ func LoadConfigFile(path string) (Config, error) {
 }
 
 func openRegularConfigFile(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.OpenNoFollowReadNonBlock(path)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			return nil, fmt.Errorf("config_symlink_rejected")
 		}
 		return nil, fmt.Errorf("config_open_failed")

@@ -11,9 +11,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"unicode/utf8"
 
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 )
 
@@ -808,9 +808,9 @@ func walkTargetSkillDirRec(root *os.Root, baseRel, subRel string, hashes map[str
 		if !fi.Mode().IsRegular() {
 			return "skill_non_regular_file"
 		}
-		f, oErr := root.OpenFile(childRel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		f, oErr := safeio.RootOpenNoFollowRead(root, childRel)
 		if oErr != nil {
-			if errors.Is(oErr, syscall.ELOOP) {
+			if safeio.IsSymlinkError(oErr) {
 				return "skill_symlink_rejected"
 			}
 			return "skill_file_read_failed"

@@ -9,8 +9,9 @@ import (
 	"os"
 	"path"
 	"strings"
-	"syscall"
 	"time"
+
+	"xiezhi/internal/safeio"
 )
 
 const defaultConfigYAML = `# xzhi 最小安全默认配置（schema_version: 1；已存在时 xzhi init 保留不覆盖）
@@ -213,9 +214,9 @@ func (p *planner) inspectTarget(rel string, maxBytes int64) (targetInspect, erro
 		return out, nil
 	}
 
-	f, err := p.root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.RootOpenNoFollowRead(p.root, rel)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			out.conflict = "symlink_target_rejected"
 			return out, nil
 		}
@@ -454,7 +455,7 @@ func atomicWrite(root *os.Root, rel string, data []byte, perm os.FileMode) error
 			tmpRel = dir + "/" + name
 		}
 		var openErr error
-		f, openErr = root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm)
+		f, openErr = safeio.RootOpenExclusiveCreate(root, tmpRel, perm)
 		if openErr == nil {
 			break
 		}

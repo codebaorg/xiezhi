@@ -23,10 +23,11 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
+	"xiezhi/internal/rulespack"
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 )
 
@@ -993,9 +994,9 @@ func inspectTarget(root *os.Root, rel string, maxBytes int64) (targetInspect, er
 		return out, nil
 	}
 
-	f, err := root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := safeio.RootOpenNoFollowRead(root, rel)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if safeio.IsSymlinkError(err) {
 			out.conflict = "symlink_target_rejected"
 			return out, nil
 		}
@@ -1231,7 +1232,7 @@ func atomicWrite(root *os.Root, rel string, data []byte, perm os.FileMode) error
 			tmpRel = dir + "/" + name
 		}
 		var openErr error
-		f, openErr = root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm)
+		f, openErr = safeio.RootOpenExclusiveCreate(root, tmpRel, perm)
 		if openErr == nil {
 			break
 		}
@@ -1318,19 +1319,7 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func validSHA256(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') {
-			continue
-		}
-		return false
-	}
-	return true
-}
+func validSHA256(s string) bool { return rulespack.ValidSHA256(s) }
 
 func randomHex(n int) (string, error) {
 	b := make([]byte, n)

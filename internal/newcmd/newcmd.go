@@ -28,11 +28,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"xiezhi/internal/executil"
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/verdict"
 )
 
@@ -738,7 +738,7 @@ func atomicWriteFile(root *os.Root, rel string, data []byte, perm os.FileMode) e
 			tmpRel = dir + "/" + name
 		}
 		var oErr error
-		f, oErr = root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, perm)
+		f, oErr = safeio.RootOpenExclusiveCreate(root, tmpRel, perm)
 		if oErr == nil {
 			break
 		}
