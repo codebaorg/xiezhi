@@ -328,3 +328,4 @@ jobs:
           }
           Write-Host "PASS: Windows java.exe CJK TEMP reported java_non_ascii_path_unsupported"
           Write-Host "ALL WINDOWS END-TO-END XZHI-RULES SMOKE CHECKS PASSED!"
+          exit 0
