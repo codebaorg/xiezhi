@@ -24,10 +24,12 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RULES_TOKEN: ${{ secrets.XZHI_RULES_TOKEN }}
           RUNTIME_TAG: ${{ inputs.runtime_tag || 'v0.3.0' }}
           RULES_TAG: ${{ inputs.rules_tag || 'v2026.12.1' }}
         run: |
           $ErrorActionPreference = "Stop"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           $runtimeVer = $env:RUNTIME_TAG.TrimStart("v")
           $rulesVer = $env:RULES_TAG.TrimStart("v")
           $base = Join-Path $env:RUNNER_TEMP "xzhi 规则烟测"
@@ -41,8 +43,6 @@ jobs:
           $rulesName = "xzhi-rules-$rulesVer.tar.gz"
           gh release download $env:RUNTIME_TAG --repo codebaorg/xiezhi --pattern "$runtimeName*" --dir $dl
           if ($LASTEXITCODE -ne 0) { throw "download runtime failed: $LASTEXITCODE" }
-          gh release download $env:RULES_TAG --repo codebaorg/xzhi-rules --pattern "$rulesName*" --dir $dl
-          if ($LASTEXITCODE -ne 0) { throw "download rules failed: $LASTEXITCODE" }
 
           function Assert-ShaFile([string]$ArchivePath, [string]$ShaPath, [string]$ExpectedName) {
             $bytes = [System.IO.File]::ReadAllBytes($ShaPath)
@@ -60,8 +60,54 @@ jobs:
           $rulesTar = Join-Path $dl $rulesName
           $rulesSha = "$rulesTar.sha256"
           Assert-ShaFile $runtimeZip "$runtimeZip.sha256" $runtimeName
-          Assert-ShaFile $rulesTar $rulesSha $rulesName
-          Write-Host "PASS: Official SHA-256 checksums verified"
+
+          if (-not [string]::IsNullOrWhiteSpace($env:RULES_TOKEN)) {
+            Write-Host "MODE: downloading real private codebaorg/xzhi-rules $env:RULES_TAG"
+            $prevTok = $env:GH_TOKEN
+            try {
+              $env:GH_TOKEN = $env:RULES_TOKEN
+              gh release download $env:RULES_TAG --repo codebaorg/xzhi-rules --pattern "$rulesName*" --dir $dl
+              if ($LASTEXITCODE -ne 0) { throw "download rules failed: $LASTEXITCODE" }
+            } finally {
+              $env:GH_TOKEN = $prevTok
+            }
+            Assert-ShaFile $rulesTar $rulesSha $rulesName
+            Write-Host "PASS: Official runtime & xzhi-rules SHA-256 checksums verified"
+          } else {
+            Write-Host "::warning::secrets.XZHI_RULES_TOKEN not set; building minimal generic rules-pack fixture $rulesVer (real private codebaorg/xzhi-rules NOT downloaded)"
+            $pyFixture = @"
+          import hashlib, json, tarfile
+          from pathlib import Path
+          root = Path(r"$base") / "fixture-src"
+          files = {
+              "pmd/ruleset.xml": '<?xml version="1.0"?><ruleset name="smoke"/>\n',
+              "spotless/eclipse-formatter.xml": '<?xml version="1.0" encoding="UTF-8"?><profiles version="21"><profile kind="CodeFormatterProfile" name="smoke" version="21"><setting id="org.eclipse.jdt.core.formatter.tabulation.char" value="space"/><setting id="org.eclipse.jdt.core.formatter.tabulation.size" value="4"/></profile></profiles>\n',
+              "archunit/default-rules.json": '{"schema_version":1,"rules":[]}\n',
+              "sync/AGENTS.block.md": "## Smoke Policy\nKeep generated code minimal and verified.\n",
+              "mcp/catalog.json": '{"schema_version":1,"servers":[]}\n',
+          }
+          entries = []
+          for rel, body in sorted(files.items()):
+              data = body.encode("utf-8")
+              p = root / rel
+              p.parent.mkdir(parents=True, exist_ok=True)
+              p.write_bytes(data)
+              entries.append({"path": rel, "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)})
+          rm = {"schema_version": 1, "rules_version": "$rulesVer", "min_xzhi_version": "0.2.0", "files": entries}
+          (root / "rules-manifest.json").write_bytes((json.dumps(rm, indent=2) + "\n").encode("utf-8"))
+          out_tar = Path(r"$rulesTar")
+          with tarfile.open(out_tar, "w:gz") as tf:
+              for p in sorted(root.rglob("*")):
+                  if p.is_file():
+                      tf.add(p, arcname=p.relative_to(root).as_posix(), recursive=False)
+          sha = hashlib.sha256(out_tar.read_bytes()).hexdigest()
+          Path(r"$rulesSha").write_bytes((f"{sha}  $rulesName\n").encode("utf-8"))
+          "@
+            python -c $pyFixture
+            if ($LASTEXITCODE -ne 0) { throw "failed building generic fixture rules pack: $LASTEXITCODE" }
+            Assert-ShaFile $rulesTar $rulesSha $rulesName
+            Write-Host "PASS: Official runtime SHA-256 & generic fixture pack verified"
+          }
 
           # Unpack runtime bundle and rewrite manifest.json paths to smoke dir
           $optDir = Join-Path $base "opt 烟测"
@@ -71,7 +117,6 @@ jobs:
           $xzhi = Join-Path $bundleDir "bin\xzhi.exe"
           $launcher = Join-Path $bundleDir "bin\xzhi-launcher.exe"
           $manifestPath = Join-Path $bundleDir "manifest.json"
-          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
           $rawM = [System.IO.File]::ReadAllText($manifestPath, $utf8NoBom)
           $mObj = $rawM | ConvertFrom-Json
@@ -124,6 +169,8 @@ jobs:
           with tarfile.open(src_tar, "r:gz") as tf:
               tf.extractall(out_dir, filter="data")
           vdir = out_dir / "xzhi-rules-$rulesVer"
+          if not (vdir / "rules-manifest.json").is_file():
+              vdir = out_dir
           rm_p = vdir / "rules-manifest.json"
           rm = json.loads(rm_p.read_text(encoding="utf-8"))
           rm["rules_version"] = "2026.12.2"
@@ -189,8 +236,11 @@ jobs:
           $syncedText = [System.IO.File]::ReadAllText($agentsPath, $utf8NoBom)
           $lines = $syncedText -split "`n"
           $drifted = $false
+          $inBlock = $false
           for ($i = 0; $i -lt $lines.Count; $i++) {
-            if ($i -gt 4 -and $lines[$i].Trim() -ne "" -and $lines[$i] -notmatch "<!--|xzhi:begin|xzhi:end") {
+            if ($lines[$i] -match "xzhi:begin") { $inBlock = $true; continue }
+            if ($lines[$i] -match "xzhi:end") { $inBlock = $false; continue }
+            if ($inBlock -and $lines[$i].Trim() -ne "" -and $lines[$i] -notmatch "<!--") {
               $lines[$i] = $lines[$i] + " [drift]"
               $drifted = $true
               break
