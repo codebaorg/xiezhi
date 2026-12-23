@@ -34,6 +34,6 @@ jobs:
             $env:CGO_ENABLED = "1"
             go test -race -count=1 ./...
           } else {
-            Write-Host "libsynchronization.a unavailable ($libSync); running go test -count=1 ./... without -race"
+            Write-Host "::warning::libsynchronization.a unavailable ($libSync); running go test -count=1 ./... without -race"
             go test -count=1 ./...
           }

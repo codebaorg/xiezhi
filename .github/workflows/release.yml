@@ -25,6 +25,9 @@ jobs:
           - runner: macos-latest
             target_os: darwin
             target_arch: arm64
+          - runner: windows-latest
+            target_os: windows
+            target_arch: amd64
 
     steps:
       - name: Checkout repository
@@ -44,7 +47,7 @@ jobs:
 
       - name: Derive release version
         id: meta
-        shell: sh
+        shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           case "$VERSION" in
@@ -55,7 +58,9 @@ jobs:
           esac
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Verify Go vet and tests
+      # --- Unix build/package/verify ---
+      - name: Verify Go vet and tests (Unix)
+        if: runner.os != 'Windows'
         env:
           GOTOOLCHAIN: local
           GOPROXY: "off"
@@ -64,14 +69,16 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
 
-      - name: Build trimmed JRE 21
+      - name: Build trimmed JRE 21 (Unix)
+        if: runner.os != 'Windows'
         shell: sh
         run: |
           ./scripts/build-jre21.sh \
             --jdk-home "${JAVA_HOME}" \
             --out "${RUNNER_TEMP}/jre-21"
 
-      - name: Package offline runtime bundle
+      - name: Package offline runtime bundle (Unix)
+        if: runner.os != 'Windows'
         env:
           GOPROXY: "off"
           GOWORK: "off"
@@ -87,7 +94,8 @@ jobs:
             --build-java-tools \
             --out dist
 
-      - name: Verify bundle SHA-256 checksum
+      - name: Verify bundle SHA-256 checksum (Unix)
+        if: runner.os != 'Windows'
         shell: sh
         run: |
           ARCHIVE="dist/xzhi-runtime-${{ steps.meta.outputs.version }}-${{ matrix.target_os }}-${{ matrix.target_arch }}.tar.gz"
@@ -97,6 +105,204 @@ jobs:
             (cd dist && shasum -a 256 -c "$(basename "$ARCHIVE").sha256")
           fi
 
+      # --- Windows build/package/verify/smoke ---
+      - name: Verify Go vet and tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GOTOOLCHAIN: local
+          GOPROXY: "off"
+          GOWORK: "off"
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $libSync = ""
+          if (Get-Command gcc -ErrorAction SilentlyContinue) {
+            $libSync = (gcc --print-file-name libsynchronization.a).Trim()
+          }
+          if ($libSync -and $libSync -ne "libsynchronization.a" -and (Test-Path $libSync)) {
+            Write-Host "Found $libSync; running CGO_ENABLED=1 go test -race -count=1 ./..."
+            $env:CGO_ENABLED = "1"
+            go test -race -count=1 ./...
+          } else {
+            Write-Host "::warning::libsynchronization.a unavailable ($libSync); running go test -count=1 ./... without -race"
+            go test -count=1 ./...
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package offline runtime bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          GOPROXY: "off"
+          GOWORK: "off"
+          GOTOOLCHAIN: local
+          GOCACHE: "${{ runner.temp }}/go-cache"
+        run: |
+          ./scripts/package-bundle.ps1 `
+            -Version "${{ steps.meta.outputs.version }}" `
+            -JdkHome $env:JAVA_HOME `
+            -BuildJavaTools `
+            -OutDir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify bundle SHA-256 checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "xzhi-runtime-${{ steps.meta.outputs.version }}-windows-amd64.zip"
+          $zipPath = Join-Path "dist" $name
+          $shaPath = "$zipPath.sha256"
+          $bytes = [System.IO.File]::ReadAllBytes($shaPath)
+          if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+            throw "checksum file must not contain UTF-8 BOM"
+          }
+          $text = [System.Text.Encoding]::UTF8.GetString($bytes)
+          if ($text.Contains("`r")) {
+            throw "checksum file must use LF line endings only"
+          }
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          $expected = "$actual  $name`n"
+          if ($text -cne $expected) {
+            throw "checksum mismatch or bad format: got '$text' want '$expected'"
+          }
+          Write-Host "verified $shaPath ($actual)"
+
+      - name: Blocking smoke test in path with spaces and CJK (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $zipPath = Join-Path "dist" "xzhi-runtime-$ver-windows-amd64.zip"
+          $smokeRoot = Join-Path $env:RUNNER_TEMP "xzhi 烟测"
+          if (Test-Path -LiteralPath $smokeRoot) {
+            Remove-Item -LiteralPath $smokeRoot -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $smokeRoot -Force
+
+          $bundleDir = Join-Path $smokeRoot "xzhi-runtime-$ver-windows-amd64"
+          $xzhiExe = Join-Path $bundleDir "bin\xzhi.exe"
+          $launcherExe = Join-Path $bundleDir "bin\xzhi-launcher.exe"
+          $manifestPath = Join-Path $bundleDir "manifest.json"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          # Verify raw packaged manifest.json has no UTF-8 BOM and uses LF only.
+          $rawManifestBytes = [System.IO.File]::ReadAllBytes($manifestPath)
+          if ($rawManifestBytes.Length -ge 3 -and $rawManifestBytes[0] -eq 0xEF -and $rawManifestBytes[1] -eq 0xBB -and $rawManifestBytes[2] -eq 0xBF) {
+            throw "packaged manifest.json must not contain UTF-8 BOM"
+          }
+          $rawManifestText = [System.Text.Encoding]::UTF8.GetString($rawManifestBytes)
+          if ($rawManifestText.Contains("`r")) {
+            throw "packaged manifest.json must use LF line endings only"
+          }
+
+          # Helper: verify launcher fails closed with exact exit 2, 0-byte stdout, non-empty stderr.
+          function Assert-LauncherRejected([string[]]$ArgList, [string]$Label) {
+            $outFile = Join-Path $smokeRoot "reject.out"
+            $errFile = Join-Path $smokeRoot "reject.err"
+            Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+            $p = Start-Process -FilePath $launcherExe -ArgumentList $ArgList -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            $outLen = (Get-Item -LiteralPath $outFile).Length
+            $errLen = (Get-Item -LiteralPath $errFile).Length
+            if ($p.ExitCode -ne 2 -or $outLen -ne 0 -or $errLen -eq 0) {
+              $errText = [System.IO.File]::ReadAllText($errFile)
+              throw "${Label}: expected exit 2, 0-byte stdout, non-empty stderr; got rc=$($p.ExitCode) outLen=$outLen errLen=$errLen err='$errText'"
+            }
+          }
+
+          # Rewrite manifest to point directly at unpacked smoke dir while keeping digests intact.
+          $origManifest = $rawManifestText | ConvertFrom-Json
+          $newTools = [ordered]@{}
+          foreach ($prop in $origManifest.tools.PSObject.Properties) {
+            $k = $prop.Name
+            $v = $prop.Value
+            $rel = ($v.path -replace '^.*\\releases\\[^\\]+\\', '')
+            $localPath = Join-Path $bundleDir $rel
+            $newTools[$k] = [ordered]@{
+              version = $v.version
+              path = $localPath
+              sha256 = $v.sha256
+            }
+          }
+          $rewritten = ([ordered]@{ schema_version = 1; tools = $newTools } | ConvertTo-Json -Depth 5).Replace("`r`n", "`n") + "`n"
+          [System.IO.File]::WriteAllText($manifestPath, $rewritten, $utf8NoBom)
+
+          # 1. version checks (case-sensitive)
+          $v1 = (& $xzhiExe version) -join "`n"
+          if ($LASTEXITCODE -ne 0) { throw "xzhi.exe version failed: $LASTEXITCODE" }
+          $v2 = (& $launcherExe version) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $v1 -cne $v2) { throw "xzhi-launcher.exe version mismatch: rc=$LASTEXITCODE v1='$v1' v2='$v2'" }
+
+          # 2. doctor --manifest --json strict status checks (also proves forced XZHI_MANIFEST override)
+          $prevEnvManifest = $env:XZHI_MANIFEST
+          try {
+            $env:XZHI_MANIFEST = "C:\nonexistent\evil-manifest.json"
+            $docRaw = & $launcherExe doctor --manifest $manifestPath --json
+            if ($LASTEXITCODE -ne 0) { throw "xzhi-launcher.exe doctor --manifest --json failed: $LASTEXITCODE" }
+          } finally {
+            $env:XZHI_MANIFEST = $prevEnvManifest
+          }
+          $doc = $docRaw | ConvertFrom-Json
+          if (-not $doc.manifest -or $doc.manifest.status -cne "OK") {
+            throw "expected manifest.status=OK, got '$($doc.manifest | ConvertTo-Json -Compress)'"
+          }
+          $jreTool = $doc.tools | Where-Object { $_.name -ceq "jre21" }
+          if (-not $jreTool -or $jreTool.status -cne "OK") {
+            throw "expected tools[jre21].status=OK, got '$($jreTool | ConvertTo-Json -Compress)'"
+          }
+
+          # 3. conflicting --manifest override rejected (exit 2, 0-byte stdout)
+          Assert-LauncherRejected @("--manifest", "C:\nonexistent\other.json", "version") "conflicting --manifest"
+
+          # 4. duplicate-key manifest rejected (exit 2, 0-byte stdout)
+          $dupJson = "{`"schema_version`":1,`"schema_version`":1,`"tools`":{}}`n"
+          [System.IO.File]::WriteAllText($manifestPath, $dupJson, $utf8NoBom)
+          Assert-LauncherRejected @("version") "duplicate-key manifest"
+
+          # 5. tampered xzhi.exe / spotless_cli / rule_runner_jdk SHA-256 rejected (exit 2, 0-byte stdout)
+          foreach ($tamperKey in @("xzhi", "spotless_cli", "rule_runner_jdk")) {
+            $badTools = [ordered]@{}
+            foreach ($k in $newTools.Keys) {
+              $sha = $newTools[$k].sha256
+              if ($k -ceq $tamperKey) { $sha = "0" * 64 }
+              $badTools[$k] = [ordered]@{ version = $newTools[$k].version; path = $newTools[$k].path; sha256 = $sha }
+            }
+            $badManifest = ([ordered]@{ schema_version = 1; tools = $badTools } | ConvertTo-Json -Depth 5).Replace("`r`n", "`n") + "`n"
+            [System.IO.File]::WriteAllText($manifestPath, $badManifest, $utf8NoBom)
+            Assert-LauncherRejected @("version") "tampered $tamperKey digest"
+          }
+
+          # Restore valid manifest
+          [System.IO.File]::WriteAllText($manifestPath, $rewritten, $utf8NoBom)
+
+          # 6. new --apply + init --apply idempotency + migrate --apply idempotency in space/CJK dir
+          # (Note: rules install/switch/rollback, sync, fix, full CI fixture, and real Git push hook
+          # require the separate xzhi-rules pack and are tracked outside this self-contained bundle smoke.)
+          $sampleDir = Join-Path $smokeRoot "sample-app"
+          & $xzhiExe new --apply --out $sampleDir --name sample-app --group-id com.example.sample
+          if ($LASTEXITCODE -ne 0) { throw "xzhi.exe new --apply failed: $LASTEXITCODE" }
+          if (-not (Test-Path -LiteralPath (Join-Path $sampleDir "pom.xml"))) { throw "pom.xml missing after new --apply" }
+
+          git init $sampleDir | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "git init failed: $LASTEXITCODE" }
+          & $xzhiExe init --repo $sampleDir --apply --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "first xzhi.exe init --apply failed: $LASTEXITCODE" }
+          $init2Raw = & $xzhiExe init --repo $sampleDir --apply --json
+          if ($LASTEXITCODE -ne 0) { throw "second xzhi.exe init --apply failed: $LASTEXITCODE" }
+          $init2 = $init2Raw | ConvertFrom-Json
+          if ($init2.changed -ne $false) { throw "second init --apply was not idempotent: $init2Raw" }
+
+          & $xzhiExe migrate --repo $sampleDir --apply --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "first xzhi.exe migrate --apply failed: $LASTEXITCODE" }
+          $mig2Raw = & $xzhiExe migrate --repo $sampleDir --apply --json
+          if ($LASTEXITCODE -ne 0) { throw "second xzhi.exe migrate --apply failed: $LASTEXITCODE" }
+          $mig2 = $mig2Raw | ConvertFrom-Json
+          if ($mig2.changed -ne $false) { throw "second migrate --apply was not idempotent: $mig2Raw" }
+
+          Write-Host "Windows smoke test passed in $smokeRoot"
+
       - name: Upload bundle artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -105,6 +311,8 @@ jobs:
           path: |
             dist/xzhi-runtime-*.tar.gz
             dist/xzhi-runtime-*.tar.gz.sha256
+            dist/xzhi-runtime-*.zip
+            dist/xzhi-runtime-*.zip.sha256
 
   release:
     name: Publish GitHub Release
@@ -119,13 +327,25 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Verify all checksums before publishing
-        shell: sh
+      - name: Verify all 4 archives and checksums before publishing
+        shell: bash
         run: |
+          set -eu
+          VERSION="${GITHUB_REF_NAME#v}"
           cd dist
-          for f in *.sha256; do
-            sha256sum -c "$f"
+          count=0
+          for f in \
+            "xzhi-runtime-${VERSION}-linux-amd64.tar.gz" \
+            "xzhi-runtime-${VERSION}-linux-arm64.tar.gz" \
+            "xzhi-runtime-${VERSION}-darwin-arm64.tar.gz" \
+            "xzhi-runtime-${VERSION}-windows-amd64.zip"; do
+            [ -f "$f" ] || { echo "missing archive: $f" >&2; exit 1; }
+            [ -f "${f}.sha256" ] || { echo "missing checksum: ${f}.sha256" >&2; exit 1; }
+            sha256sum -c "${f}.sha256"
+            count=$((count + 2))
           done
+          actual="$(find . -maxdepth 1 -mindepth 1 | wc -l | tr -d ' ')"
+          [ "$actual" -eq "$count" ] || { echo "expected exactly $count files in dist, found $actual" >&2; ls -la; exit 1; }
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -133,5 +353,7 @@ jobs:
           files: |
             dist/xzhi-runtime-*.tar.gz
             dist/xzhi-runtime-*.tar.gz.sha256
+            dist/xzhi-runtime-*.zip
+            dist/xzhi-runtime-*.zip.sha256
           fail_on_unmatched_files: true
           generate_release_notes: true
