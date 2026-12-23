@@ -73,10 +73,12 @@ func TestReplaceRefIgnoredAndTypeTransitionExported(t *testing.T) {
 	badBlob := runGit(t, repo, nil, "rev-parse", ":d.json")
 	runGit(t, repo, nil, "replace", badBlob, goodBlob)
 
-	// Also change symlink a.json -> regular broken file (T transition).
+	// Also change symlink a.json -> regular broken file (T transition, explicit 100644 so core.symlinks=false on Windows still transitions).
 	_ = os.Remove(filepath.Join(repo, "a.json"))
-	_ = os.WriteFile(filepath.Join(repo, "a.json"), []byte("{bad_type_change"), 0o644)
-	runGit(t, repo, nil, "add", "a.json")
+	aPath := filepath.Join(repo, "a.json")
+	_ = os.WriteFile(aPath, []byte("{bad_type_change"), 0o644)
+	aOID := runGit(t, repo, nil, "hash-object", "-w", aPath)
+	runGit(t, repo, nil, "update-index", "--add", "--cacheinfo", "100644,"+aOID+",a.json")
 
 	snap, err := CaptureIndexSnapshot(context.Background(), executil.SystemRunner{}, gb, repo, repo, "")
 	if err != nil {

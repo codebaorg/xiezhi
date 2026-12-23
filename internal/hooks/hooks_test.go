@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -211,11 +212,13 @@ func TestLedgerSemanticValidationAndContinuation(t *testing.T) {
 		t.Fatalf("expected scope state deleted by ClearWithParent")
 	}
 
-	// Reject existing non-private 0755 dir.
-	publicDir := filepath.Join(t.TempDir(), "pub")
-	_ = os.Mkdir(publicDir, 0o755)
-	if _, err := NewLedger(publicDir, repo); err == nil {
-		t.Fatal("expected existing 0755 ledger dir rejected")
+	// Reject existing non-private 0755 dir (POSIX mode check; Windows DACL check lands in W2).
+	if runtime.GOOS != "windows" {
+		publicDir := filepath.Join(t.TempDir(), "pub")
+		_ = os.Mkdir(publicDir, 0o755)
+		if _, err := NewLedger(publicDir, repo); err == nil {
+			t.Fatal("expected existing 0755 ledger dir rejected")
+		}
 	}
 
 	// Reject case-insensitive alias inside repo (macOS APFS).
@@ -572,19 +575,28 @@ func TestLedgerVerifyCleanAndWhitespaceParentAndDotDotCWD(t *testing.T) {
 	_ = os.MkdirAll(extChild, 0o700)
 	_ = os.MkdirAll(filepath.Join(repo, ".git"), 0o700)
 	_ = os.Symlink(extChild, filepath.Join(repo, ".git", "link"))
+	repoJSONBytes, err := json.Marshal(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoJSON := string(repoJSONBytes)
 	for name, badCWD := range map[string]string{
 		"missing_dotdot":  filepath.Join(repo, "never") + "/..",
 		"abs_link_dotdot": filepath.Join(repo, ".git", "link") + "/..",
 		"rel_link_dotdot": ".git/link/..",
 	} {
-		payload := `{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1","cwd":"` + badCWD + `"}`
+		cwdJSON, err := json.Marshal(badCWD)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := `{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1","cwd":` + string(cwdJSON) + `}`
 		ev, err := ParseEvent(strings.NewReader(payload), "claude", "stop", repo)
 		if err != nil || ev.AttributionCertain || ev.UncertainReason != "cwd_contains_parent_ref" {
 			t.Fatalf("P1 %s: expected uncertain (cwd_contains_parent_ref), got %+v err=%v", name, ev, err)
 		}
 	}
 	// P2 in parse.go: whitespace-only parent_turn_id marks AttributionCertain=false.
-	evWS, err := ParseEvent(strings.NewReader(`{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1","parent_turn_id":"   ","cwd":"`+repo+`"}`), "claude", "stop", repo)
+	evWS, err := ParseEvent(strings.NewReader(`{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1","parent_turn_id":"   ","cwd":`+repoJSON+`}`), "claude", "stop", repo)
 	if err != nil || evWS.AttributionCertain || evWS.UncertainReason != "missing_parent_turn_id" {
 		t.Fatalf("P2: expected uncertain (missing_parent_turn_id), got %+v err=%v", evWS, err)
 	}
