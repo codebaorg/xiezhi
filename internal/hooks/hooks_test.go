@@ -723,6 +723,9 @@ func TestPostToolUseCWDValidationBothClients(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(extChild, filepath.Join(repo, ".git", "link")); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("symlink creation unavailable on Windows: %v", err)
+		}
 		t.Fatal(err)
 	}
 

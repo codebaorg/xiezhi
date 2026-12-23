@@ -5,6 +5,7 @@ package hooks
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -81,5 +82,41 @@ func TestWindowsNewLedgerSecondStartAllowed(t *testing.T) {
 	}
 	if _, err := NewLedger(ledgerDir, repo); err != nil {
 		t.Fatalf("second NewLedger must not falsely fail ledger_dir_not_private: %v", err)
+	}
+}
+
+func TestWindowsNewLedgerRejectsPublicACL(t *testing.T) {
+	repo := t.TempDir()
+	pubDir := filepath.Join(t.TempDir(), "public-ledger")
+	if err := os.MkdirAll(pubDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Grant Everyone (S-1-1-0) modify rights; NewLedger must reject it.
+	cmd := exec.Command("icacls", pubDir, "/grant", "*S-1-1-0:(OI)(CI)M")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("icacls failed: %v (%s)", err, string(out))
+	}
+	if _, err := NewLedger(pubDir, repo); err == nil || err.Error() != "ledger_dir_not_private" {
+		t.Fatalf("expected ledger_dir_not_private for Everyone-writable dir, got %v", err)
+	}
+}
+
+func TestWindowsNewLedgerRejectsPublicParentACL(t *testing.T) {
+	repo := t.TempDir()
+	parent := filepath.Join(t.TempDir(), "public-parent")
+	child := filepath.Join(parent, "private-ledger")
+	if err := os.MkdirAll(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Make parent modifiable by Everyone while child drops inherited ACEs so
+	// only the parent check can catch rename/delete replacement risk.
+	if out, err := exec.Command("icacls", parent, "/grant", "*S-1-1-0:(OI)(CI)M").CombinedOutput(); err != nil {
+		t.Fatalf("icacls parent failed: %v (%s)", err, string(out))
+	}
+	if out, err := exec.Command("icacls", child, "/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F").CombinedOutput(); err != nil {
+		t.Fatalf("icacls child failed: %v (%s)", err, string(out))
+	}
+	if _, err := NewLedger(child, repo); err == nil || err.Error() != "ledger_dir_not_private" {
+		t.Fatalf("expected ledger_dir_not_private for Everyone-writable parent dir, got %v", err)
 	}
 }

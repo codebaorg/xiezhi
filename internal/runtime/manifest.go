@@ -86,7 +86,7 @@ func LoadManifest(path string) (Manifest, error) {
 		}
 		return Manifest{}, fmt.Errorf("manifest_open_failed")
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+	if safeio.IsReparsePoint(fi) || !fi.Mode().IsRegular() {
 		return Manifest{}, fmt.Errorf("manifest_not_regular_file")
 	}
 	f, err := safeio.OpenNoFollowReadNonBlock(path)
@@ -275,7 +275,7 @@ func VerifyTool(entry ToolEntry) error {
 	if !fi.Mode().IsRegular() {
 		return ErrToolNotRegular
 	}
-	if fi.Mode().Perm()&0o111 == 0 && !strings.EqualFold(filepath.Ext(entry.Path), ".jar") {
+	if !safeio.IsExecutableFile(entry.Path, fi) && !strings.EqualFold(filepath.Ext(entry.Path), ".jar") {
 		return ErrToolNotExecutable
 	}
 	if fi.Size() < 0 || fi.Size() > MaxToolFileBytes {
@@ -335,20 +335,21 @@ func DefaultManifestPath() string {
 	return filepath.Join(share, "xiezhi", "manifest.json")
 }
 
-// JRE21JavaPath returns the expected bin/java path under a discovered JRE home.
+// JRE21JavaPath returns the expected bin/java (or bin/java.exe on Windows) path under a discovered JRE home.
 func JRE21JavaPath(home string) string {
-	return filepath.Join(home, "bin", "java")
+	return safeio.JavaBinPath(home)
 }
 
 func isExecutableJRE21Home(home string) bool {
 	if home == "" || !utf8.ValidString(home) || strings.ContainsRune(home, 0) || !filepath.IsAbs(home) {
 		return false
 	}
-	fi, err := os.Stat(JRE21JavaPath(home))
+	javaPath := JRE21JavaPath(home)
+	fi, err := os.Stat(javaPath)
 	if err != nil {
 		return false
 	}
-	return fi.Mode().IsRegular() && fi.Mode().Perm()&0o111 != 0
+	return safeio.IsExecutableFile(javaPath, fi)
 }
 
 func userLocalShareDir() string {

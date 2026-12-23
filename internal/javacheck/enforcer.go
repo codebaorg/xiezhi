@@ -5,12 +5,13 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
 	"xiezhi/internal/executil"
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/verdict"
 )
 
@@ -70,6 +71,9 @@ func RunEnforcer(ctx context.Context, opts EnforcerOptions) Result {
 	if opts.BuildBin == "" {
 		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, ReasonEnforcerToolMissing, 0, 0)
 	}
+	if runtime.GOOS == "windows" && isMvndBinary(opts.BuildBin) {
+		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, "mvnd_windows_unsupported", 0, 0)
+	}
 	if err := VerifyFile(opts.BuildBin, true); err != nil {
 		if errors.Is(err, ErrFileMissing) || errors.Is(err, ErrNotExecutable) {
 			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, ReasonEnforcerToolMissing, 0, 0)
@@ -87,7 +91,7 @@ func RunEnforcer(ctx context.Context, opts EnforcerOptions) Result {
 		}
 		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "enforcer_build_jdk_"+pathReason(err), 0, 0)
 	}
-	if err := VerifyFile(filepath.Join(buildJDK, "bin", "java"), true); err != nil {
+	if err := VerifyFile(safeio.JavaBinPath(buildJDK), true); err != nil {
 		if errors.Is(err, ErrFileMissing) || errors.Is(err, ErrNotExecutable) {
 			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, ReasonEnforcerJDKMissing, 0, 0)
 		}
@@ -136,6 +140,11 @@ func RunEnforcer(ctx context.Context, opts EnforcerOptions) Result {
 		"org.apache.maven.plugins:maven-enforcer-plugin:3.5.0:enforce",
 		"-Drules="+rules,
 	)
+	if safeio.IsBatchScript(opts.BuildBin) {
+		if err := safeio.ValidateBatchArgs(append([]string{opts.BuildBin, root, tempDir}, args...)); err != nil {
+			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "batch_arg_injection_rejected", 0, 0)
+		}
+	}
 	env := buildToolEnv(buildJDK, tempDir)
 	if isMvndBinary(opts.BuildBin) {
 		// Keep any mvnd daemon/registry state inside this run's private home so it

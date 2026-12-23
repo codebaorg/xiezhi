@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -577,11 +578,15 @@ func TestCLIRulesFlagsAndExitCodes(t *testing.T) {
 		t.Fatalf("expected rules verify unexpected_file/2, got %d: %s", code, out.String())
 	}
 	_ = os.Remove(filepath.Join(packDir, "pmd", "extra-unlisted.xml"))
-	_ = os.Symlink("/etc/hosts", filepath.Join(packDir, "root-symlink"))
-	out.Reset()
-	errBuf.Reset()
-	if code := run([]string{"rules", "verify", "--pack=" + packDir, "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "rules_symlink_forbidden") {
-		t.Fatalf("expected rules verify rules_symlink_forbidden/2, got %d: %s", code, out.String())
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink("/etc/hosts", filepath.Join(packDir, "root-symlink")); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		errBuf.Reset()
+		if code := run([]string{"rules", "verify", "--pack=" + packDir, "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "rules_symlink_forbidden") {
+			t.Fatalf("expected rules verify rules_symlink_forbidden/2, got %d: %s", code, out.String())
+		}
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -502,6 +503,9 @@ func TestLoadConfigFileDefaultsAndJSONCompatibility(t *testing.T) {
 }
 
 func TestLoadRejectsSymlinkJSON(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privilege on Windows")
+	}
 	dir := t.TempDir()
 	realJSON := filepath.Join(dir, "real.json")
 	if err := os.WriteFile(realJSON, []byte(`{"schema_version":1}`), 0o600); err != nil {

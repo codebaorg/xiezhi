@@ -5,10 +5,11 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"runtime"
 	"time"
 
 	"xiezhi/internal/executil"
+	"xiezhi/internal/safeio"
 )
 
 // CompileOptions configures the optional upstream compile step used by the CI
@@ -46,6 +47,9 @@ func RunCompile(ctx context.Context, opts CompileOptions) CompileResult {
 	if err != nil {
 		return CompileResult{Status: CompileFailed, Reason: ReasonCompileFailed}
 	}
+	if runtime.GOOS == "windows" && isMvndBinary(opts.BuildBin) {
+		return CompileResult{Status: CompileFailed, Reason: "mvnd_windows_unsupported"}
+	}
 	if err := VerifyFile(opts.BuildBin, true); err != nil {
 		if errors.Is(err, ErrFileMissing) || errors.Is(err, ErrNotExecutable) {
 			return CompileResult{Status: CompileFailed, Reason: ReasonCompileToolMissing}
@@ -60,7 +64,7 @@ func RunCompile(ctx context.Context, opts CompileOptions) CompileResult {
 		}
 		return CompileResult{Status: CompileFailed, Reason: ReasonCompileFailed}
 	}
-	if err := VerifyFile(filepath.Join(buildJDK, "bin", "java"), true); err != nil {
+	if err := VerifyFile(safeio.JavaBinPath(buildJDK), true); err != nil {
 		if errors.Is(err, ErrFileMissing) || errors.Is(err, ErrNotExecutable) {
 			return CompileResult{Status: CompileFailed, Reason: ReasonCompileToolMissing}
 		}
@@ -90,6 +94,11 @@ func RunCompile(ctx context.Context, opts CompileOptions) CompileResult {
 		args = append(args, "-Dmaven.repo.local="+repoLocal)
 	}
 	args = append(args, "-DskipTests", "compile")
+	if safeio.IsBatchScript(opts.BuildBin) {
+		if err := safeio.ValidateBatchArgs(append([]string{opts.BuildBin, root, tempDir}, args...)); err != nil {
+			return CompileResult{Status: CompileFailed, Reason: "batch_arg_injection_rejected"}
+		}
+	}
 	env := buildToolEnv(buildJDK, tempDir)
 	if isMvndBinary(opts.BuildBin) {
 		env = append(env, "MVND_OPTS=-Duser.home="+tempDir)

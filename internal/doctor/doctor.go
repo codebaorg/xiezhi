@@ -107,7 +107,7 @@ func probeTool(ctx context.Context, runner executil.Runner, s probeSpec) ToolChe
 	}
 	tc.Found = true
 	tc.DiscoveredPath = path
-	if s.discoverOnly {
+	if s.discoverOnly || safeio.IsBatchScript(path) {
 		tc.Status = "UNVERIFIED"
 		tc.Note = "仅发现路径，未执行未知来源程序；执行前需通过受信任清单与摘要核验"
 		return tc
@@ -120,6 +120,7 @@ func probeTool(ctx context.Context, runner executil.Runner, s probeSpec) ToolChe
 	if h := os.Getenv("HOME"); h != "" {
 		env = append(env, "HOME="+h)
 	}
+	env = safeio.AppendEnvUnique(env, safeio.WindowsSystemEnv()...)
 	res, runErr := runner.Run(ctx, executil.Spec{
 		Path:           path,
 		Args:           s.versionArgs,
@@ -147,9 +148,16 @@ func probeTool(ctx context.Context, runner executil.Runner, s probeSpec) ToolChe
 }
 
 // validateRawPath rejects empty/control/backslash/dot-traversal segments BEFORE any Clean/Abs.
+// On Windows, canonical drive-letter paths (C:\...) are accepted while UNC/device prefixes are rejected.
 func validateRawPath(p string) bool {
 	if p == "" || len(p) > xzruntime.MaxToolPathLen || !utf8.ValidString(p) || strings.ContainsRune(p, 0) {
 		return false
+	}
+	if runtime.GOOS == "windows" {
+		if filepath.IsAbs(p) {
+			return safeio.ValidateWindowsAbsPath(p) == nil
+		}
+		return safeio.ValidateStrictRelSlashPath(p) == nil
 	}
 	if strings.ContainsRune(p, '\\') {
 		return false
@@ -219,7 +227,7 @@ func probeManifest(explicitPath string) (ToolCheck, *xzruntime.Manifest) {
 	}
 	tc.Found = true
 	tc.DiscoveredPath = absPath
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+	if safeio.IsReparsePoint(fi) || !fi.Mode().IsRegular() {
 		tc.Status = "UNAVAILABLE"
 		tc.Note = "manifest_not_regular_file"
 		return tc, nil
@@ -265,7 +273,12 @@ func probeManifest(explicitPath string) (ToolCheck, *xzruntime.Manifest) {
 
 func verifyManifestJREEntry(tc ToolCheck, entry xzruntime.ToolEntry) ToolCheck {
 	tc.DiscoveredPath = entry.Path
-	if !validateRawPath(entry.Path) || filepath.Base(entry.Path) != "java" || filepath.Base(filepath.Dir(entry.Path)) != "bin" {
+	binBase := filepath.Base(filepath.Dir(entry.Path))
+	binOK := binBase == "bin"
+	if runtime.GOOS == "windows" {
+		binOK = strings.EqualFold(binBase, "bin")
+	}
+	if !validateRawPath(entry.Path) || !safeio.IsJavaExecutableBase(filepath.Base(entry.Path)) || !binOK {
 		tc.Found = true
 		tc.Status = "UNVERIFIED"
 		tc.Note = "manifest rule_runner_jdk 路径不是有效的 bin/java"

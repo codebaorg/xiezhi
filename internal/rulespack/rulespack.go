@@ -20,7 +20,6 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -31,9 +30,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"xiezhi/internal/config"
@@ -46,10 +47,13 @@ const (
 	ManifestFileName = "rules-manifest.json"
 	CurrentLinkName  = "current"
 	ReleasesDirName  = "releases"
-	PreviousFileName = ".previous"
-	EnvRulesPack     = "XZHI_RULES_PACK"
+	PreviousFileName  = ".previous"
+	StateFileName     = "state.json"
+	StateLockFileName = ".state.lock"
+	EnvRulesPack      = "XZHI_RULES_PACK"
 
 	MaxManifestBytes  int64 = 1 << 20   // 1 MiB
+	MaxStateBytes     int64 = 4096      // 4 KiB
 	MaxFileBytes      int64 = 16 << 20  // 16 MiB per rule file
 	MaxArchiveBytes   int64 = 128 << 20 // 128 MiB compressed tar.gz
 	MaxExtractedBytes int64 = 128 << 20 // 128 MiB total uncompressed
@@ -117,6 +121,85 @@ type fileEntryWire struct {
 	Path      *string `json:"path"`
 	SHA256    *string `json:"sha256"`
 	SizeBytes *int64  `json:"size_bytes"`
+}
+
+// stateFile is the strict bounded Windows version-pointer state file (<root>/state.json).
+type stateFile struct {
+	SchemaVersion int    `json:"schema_version"`
+	Current       string `json:"current"`
+	Previous      string `json:"previous,omitempty"`
+}
+
+type stateFileWire struct {
+	SchemaVersion *int    `json:"schema_version"`
+	Current       *string `json:"current"`
+	Previous      *string `json:"previous"`
+}
+
+func parseStateJSON(data []byte) (stateFile, error) {
+	if len(data) == 0 || int64(len(data)) > MaxStateBytes {
+		return stateFile{}, ErrPackInvalid
+	}
+	if err := strictjson.RejectNullKeys(data, nil); err != nil {
+		return stateFile{}, ErrPackInvalid
+	}
+	var w stateFileWire
+	if err := strictjson.UnmarshalStrict(data, strictjson.Options{
+		MaxBytes: MaxStateBytes, MaxDepth: 4, MaxElements: 16,
+	}, &w); err != nil {
+		return stateFile{}, ErrPackInvalid
+	}
+	if w.SchemaVersion == nil || *w.SchemaVersion != SchemaVersion || w.Current == nil {
+		return stateFile{}, ErrPackInvalid
+	}
+	if !ValidVersion(*w.Current) {
+		return stateFile{}, ErrPackInvalid
+	}
+	prev := ""
+	if w.Previous != nil && *w.Previous != "" {
+		if !ValidVersion(*w.Previous) || *w.Previous == *w.Current {
+			return stateFile{}, ErrPackInvalid
+		}
+		prev = *w.Previous
+	}
+	return stateFile{
+		SchemaVersion: *w.SchemaVersion,
+		Current:       *w.Current,
+		Previous:      prev,
+	}, nil
+}
+
+// nextStateOnSwitch computes the next state.json transition. Switching to the
+// same active version preserves Previous so rollback still targets the prior release.
+func nextStateOnSwitch(cur stateFile, targetVer string) (stateFile, error) {
+	if !ValidVersion(targetVer) {
+		return stateFile{}, ErrPackInvalid
+	}
+	prev := cur.Previous
+	if cur.Current != "" && cur.Current != targetVer {
+		prev = cur.Current
+	}
+	return stateFile{
+		SchemaVersion: SchemaVersion,
+		Current:       targetVer,
+		Previous:      prev,
+	}, nil
+}
+
+func marshalStateJSON(s stateFile) ([]byte, error) {
+	if s.SchemaVersion != SchemaVersion || !ValidVersion(s.Current) {
+		return nil, ErrPackInvalid
+	}
+	if s.Previous != "" && !ValidVersion(s.Previous) {
+		return nil, ErrPackInvalid
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // Pack is a verified, immutable snapshot handle for a rules pack on disk.
@@ -285,7 +368,7 @@ func Verify(opts VerifyOptions) (Pack, error) {
 			return Pack{}, err
 		}
 		bfi, bErr := os.Lstat(baseAbs)
-		if bErr != nil || bfi.Mode()&os.ModeSymlink != 0 || !bfi.IsDir() {
+		if bErr != nil || safeio.IsReparsePoint(bfi) || !bfi.IsDir() {
 			return Pack{}, ErrSymlinkForbidden
 		}
 		if !isWithinRoot(baseAbs, origDir) {
@@ -441,6 +524,7 @@ func ParseManifest(data []byte) (Manifest, error) {
 	}
 	files := make([]FileEntry, 0, len(*w.Files))
 	seen := make(map[string]struct{}, len(*w.Files))
+	seenDirs := make(map[string]struct{})
 	for _, fw := range *w.Files {
 		if fw.Path == nil || fw.SHA256 == nil || fw.SizeBytes == nil {
 			return Manifest{}, ErrManifestInvalid
@@ -449,10 +533,9 @@ func ParseManifest(data []byte) (Manifest, error) {
 		if !ValidRelPath(rel) || rel == ManifestFileName {
 			return Manifest{}, ErrUnsafePath
 		}
-		if _, dup := seen[rel]; dup {
+		if err := recordFoldedPath(seen, seenDirs, rel, false); err != nil {
 			return Manifest{}, ErrManifestInvalid
 		}
-		seen[rel] = struct{}{}
 		sha := *fw.SHA256
 		if !ValidSHA256(sha) {
 			return Manifest{}, ErrDigestMismatch
@@ -529,7 +612,7 @@ func Install(opts InstallOptions) (InstallResult, error) {
 
 	// Validate root path safety (if it already exists).
 	if lfi, lErr := os.Lstat(rootDir); lErr == nil {
-		if lfi.Mode()&os.ModeSymlink != 0 {
+		if safeio.IsReparsePoint(lfi) {
 			return InstallResult{}, ErrSymlinkForbidden
 		}
 		if !lfi.IsDir() {
@@ -541,7 +624,7 @@ func Install(opts InstallOptions) (InstallResult, error) {
 
 	releasesDir := filepath.Join(rootDir, ReleasesDirName)
 	if lfi, lErr := os.Lstat(releasesDir); lErr == nil {
-		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+		if safeio.IsReparsePoint(lfi) || !lfi.IsDir() {
 			return InstallResult{}, ErrSymlinkForbidden
 		}
 	} else if !errors.Is(lErr, os.ErrNotExist) {
@@ -602,10 +685,20 @@ func Install(opts InstallOptions) (InstallResult, error) {
 		ReleaseDir:     targetDir,
 	}
 
+	var unlock func()
+	if !dryRun {
+		var lockErr error
+		unlock, lockErr = acquireStateLock(rootDir)
+		if lockErr != nil {
+			return InstallResult{}, lockErr
+		}
+		defer unlock()
+	}
+
 	// Check if target version already exists.
 	alreadyInstalled := false
 	if lfi, lErr := os.Lstat(targetDir); lErr == nil {
-		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+		if safeio.IsReparsePoint(lfi) || !lfi.IsDir() {
 			return InstallResult{}, ErrSymlinkForbidden
 		}
 		existingPack, vErr := Verify(VerifyOptions{
@@ -653,12 +746,12 @@ func Install(opts InstallOptions) (InstallResult, error) {
 	}
 
 	if opts.Activate {
-		sw, sErr := Switch(SwitchOptions{
+		sw, sErr := switchVersionLocked(SwitchOptions{
 			Root:               rootDir,
 			Version:            ver,
 			CurrentXzhiVersion: opts.CurrentXzhiVersion,
 			DryRun:             false,
-		})
+		}, "switch")
 		if sErr != nil {
 			return InstallResult{}, sErr
 		}
@@ -684,7 +777,7 @@ func List(opts ListOptions) (ListResult, error) {
 		}
 		return ListResult{}, ErrPackInvalid
 	}
-	if rfi.Mode()&os.ModeSymlink != 0 || !rfi.IsDir() {
+	if safeio.IsReparsePoint(rfi) || !rfi.IsDir() {
 		return ListResult{}, ErrSymlinkForbidden
 	}
 
@@ -700,7 +793,7 @@ func List(opts ListOptions) (ListResult, error) {
 	versions := []string{}
 	releasesDir := filepath.Join(rootDir, ReleasesDirName)
 	if lfi, lErr := os.Lstat(releasesDir); lErr == nil {
-		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+		if safeio.IsReparsePoint(lfi) || !lfi.IsDir() {
 			return ListResult{}, ErrSymlinkForbidden
 		}
 		entries, rErr := os.ReadDir(releasesDir)
@@ -753,6 +846,33 @@ func Rollback(opts RollbackOptions) (SwitchResult, error) {
 	if err != nil {
 		return SwitchResult{}, err
 	}
+	if !opts.DryRun {
+		unlock, lockErr := acquireStateLock(rootDir)
+		if lockErr != nil {
+			return SwitchResult{}, lockErr
+		}
+		defer unlock()
+		targetVer := opts.Version
+		if targetVer == "" {
+			prev, pErr := readPreviousVersion(rootDir)
+			if pErr != nil {
+				if errors.Is(pErr, os.ErrNotExist) {
+					return SwitchResult{}, ErrPreviousMissing
+				}
+				return SwitchResult{}, pErr
+			}
+			if prev == "" {
+				return SwitchResult{}, ErrPreviousMissing
+			}
+			targetVer = prev
+		}
+		return switchVersionLocked(SwitchOptions{
+			Root:               rootDir,
+			Version:            targetVer,
+			CurrentXzhiVersion: opts.CurrentXzhiVersion,
+			DryRun:             false,
+		}, "rollback")
+	}
 	targetVer := opts.Version
 	if targetVer == "" {
 		prev, pErr := readPreviousVersion(rootDir)
@@ -767,15 +887,78 @@ func Rollback(opts RollbackOptions) (SwitchResult, error) {
 		}
 		targetVer = prev
 	}
-	return switchVersion(SwitchOptions{
+	return switchVersionLocked(SwitchOptions{
 		Root:               rootDir,
 		Version:            targetVer,
 		CurrentXzhiVersion: opts.CurrentXzhiVersion,
-		DryRun:             opts.DryRun,
+		DryRun:             true,
 	}, "rollback")
 }
 
+func acquireStateLock(rootDir string) (func(), error) {
+	rfi, err := os.Lstat(rootDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrVersionNotFound
+		}
+		return nil, ErrPackInvalid
+	}
+	if safeio.IsReparsePoint(rfi) || !rfi.IsDir() {
+		return nil, ErrSymlinkForbidden
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, ErrPackInvalid
+	}
+	f, err := safeio.OpenLockFile(rootDir, root, StateLockFileName)
+	_ = root.Close()
+	if err != nil {
+		if safeio.IsSymlinkError(err) {
+			return nil, ErrSymlinkForbidden
+		}
+		return nil, ErrPackInvalid
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := safeio.TryLockExclusive(f)
+		if err == nil {
+			return func() {
+				_ = safeio.UnlockFile(f)
+				_ = f.Close()
+			}, nil
+		}
+		if !errors.Is(err, safeio.ErrWouldBlock) {
+			_ = f.Close()
+			return nil, ErrPackInvalid
+		}
+		if !time.Now().Before(deadline) {
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: state_lock_timeout", ErrPackInvalid)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func switchVersion(opts SwitchOptions, kind string) (SwitchResult, error) {
+	if opts.Root == "" || !ValidVersion(opts.Version) {
+		return SwitchResult{}, ErrPackInvalid
+	}
+	rootDir, err := validateAbsOrRelCleanDirPath(opts.Root)
+	if err != nil {
+		return SwitchResult{}, err
+	}
+	if !opts.DryRun {
+		unlock, lockErr := acquireStateLock(rootDir)
+		if lockErr != nil {
+			return SwitchResult{}, lockErr
+		}
+		defer unlock()
+	}
+	opts.Root = rootDir
+	return switchVersionLocked(opts, kind)
+}
+
+func switchVersionLocked(opts SwitchOptions, kind string) (SwitchResult, error) {
 	if opts.Root == "" || !ValidVersion(opts.Version) {
 		return SwitchResult{}, ErrPackInvalid
 	}
@@ -787,7 +970,7 @@ func switchVersion(opts SwitchOptions, kind string) (SwitchResult, error) {
 	if err != nil {
 		return SwitchResult{}, ErrVersionNotFound
 	}
-	if rfi.Mode()&os.ModeSymlink != 0 || !rfi.IsDir() {
+	if safeio.IsReparsePoint(rfi) || !rfi.IsDir() {
 		return SwitchResult{}, ErrSymlinkForbidden
 	}
 
@@ -796,7 +979,7 @@ func switchVersion(opts SwitchOptions, kind string) (SwitchResult, error) {
 	if err != nil {
 		return SwitchResult{}, ErrVersionNotFound
 	}
-	if lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+	if safeio.IsReparsePoint(lfi) || !lfi.IsDir() {
 		return SwitchResult{}, ErrSymlinkForbidden
 	}
 
@@ -808,7 +991,7 @@ func switchVersion(opts SwitchOptions, kind string) (SwitchResult, error) {
 		}
 		return SwitchResult{}, ErrPackInvalid
 	}
-	if tfi.Mode()&os.ModeSymlink != 0 || !tfi.IsDir() {
+	if safeio.IsReparsePoint(tfi) || !tfi.IsDir() {
 		return SwitchResult{}, ErrSymlinkForbidden
 	}
 
@@ -823,7 +1006,7 @@ func switchVersion(opts SwitchOptions, kind string) (SwitchResult, error) {
 		return SwitchResult{}, err
 	}
 
-	currentLink := filepath.Join(rootDir, CurrentLinkName)
+	currentLink := currentPointerPath(rootDir)
 	prevVer, err := readCurrentVersion(rootDir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return SwitchResult{}, err
@@ -844,35 +1027,8 @@ func switchVersion(opts SwitchOptions, kind string) (SwitchResult, error) {
 		}, nil
 	}
 
-	// Refuse if <root>/current exists as a non-symlink file/dir.
-	if cfi, cErr := os.Lstat(currentLink); cErr == nil {
-		if cfi.Mode()&os.ModeSymlink == 0 {
-			return SwitchResult{}, ErrSymlinkForbidden
-		}
-	} else if !errors.Is(cErr, os.ErrNotExist) {
-		return SwitchResult{}, ErrPackInvalid
-	}
-
-	// Record previous version only when moving to a different version so repeated
-	// switch(X -> X) does not erase the real rollback target.
-	if prevVer != "" && prevVer != opts.Version {
-		if err := writePreviousVersion(rootDir, prevVer); err != nil {
-			return SwitchResult{}, err
-		}
-	}
-
-	// Atomically swap <root>/current using a relative symlink target inside <root>.
-	relTarget := filepath.Join(ReleasesDirName, opts.Version)
-	tmpLink, err := tempLinkName(rootDir)
-	if err != nil {
-		return SwitchResult{}, ErrPackInvalid
-	}
-	if err := os.Symlink(relTarget, tmpLink); err != nil {
-		return SwitchResult{}, ErrPackInvalid
-	}
-	if err := os.Rename(tmpLink, currentLink); err != nil {
-		_ = os.Remove(tmpLink)
-		return SwitchResult{}, ErrPackInvalid
+	if err := commitSwitchState(rootDir, opts.Version, prevVer); err != nil {
+		return SwitchResult{}, err
 	}
 
 	return SwitchResult{
@@ -1079,10 +1235,12 @@ func extractTarGzSafe(archivePath, dstDir string) error {
 		}
 
 		if hdr.Typeflag == tar.TypeDir {
-			if _, dup := seenDirs[rel]; dup {
-				continue
+			if err := recordFoldedPath(seenFiles, seenDirs, rel, true); err != nil {
+				if errors.Is(err, errDuplicateDir) {
+					continue
+				}
+				return fmt.Errorf("%w: duplicate_tar_entry", ErrArchiveInvalid)
 			}
-			seenDirs[rel] = struct{}{}
 			if err := mkdirAllNoSymlink(dstDir, rel); err != nil {
 				return err
 			}
@@ -1090,10 +1248,9 @@ func extractTarGzSafe(archivePath, dstDir string) error {
 		}
 
 		// Regular file.
-		if _, dup := seenFiles[rel]; dup {
+		if err := recordFoldedPath(seenFiles, seenDirs, rel, false); err != nil {
 			return fmt.Errorf("%w: duplicate_tar_entry", ErrArchiveInvalid)
 		}
-		seenFiles[rel] = struct{}{}
 		fileCount++
 		if fileCount > MaxFiles {
 			return ErrArchiveTooLarge
@@ -1154,10 +1311,8 @@ func sanitizeTarEntryName(raw string, isDir bool) (string, error) {
 		}
 		return "", ErrUnsafePath
 	}
-	for _, seg := range strings.Split(s, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return "", ErrUnsafePath
-		}
+	if err := safeio.ValidateStrictRelSlashPath(s); err != nil {
+		return "", ErrUnsafePath
 	}
 	return s, nil
 }
@@ -1170,7 +1325,7 @@ func mkdirAllNoSymlink(root, relPOSIX string) error {
 		}
 		cur = filepath.Join(cur, part)
 		if fi, err := os.Lstat(cur); err == nil {
-			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			if safeio.IsReparsePoint(fi) || !fi.IsDir() {
 				return ErrSymlinkForbidden
 			}
 			continue
@@ -1182,7 +1337,7 @@ func mkdirAllNoSymlink(root, relPOSIX string) error {
 				return ErrPackInvalid
 			}
 			fi, lErr := os.Lstat(cur)
-			if lErr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			if lErr != nil || safeio.IsReparsePoint(fi) || !fi.IsDir() {
 				return ErrSymlinkForbidden
 			}
 		}
@@ -1207,159 +1362,9 @@ func writeExtractedFile(dstPath string, r io.Reader, expectedSize int64) error {
 	return nil
 }
 
-// --- Path, version, symlink, and hash helpers ---
-
-func resolvePackDir(origDir, baseAbs string) (string, error) {
-	lfi, err := os.Lstat(origDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", ErrVersionNotFound
-		}
-		return "", ErrPackInvalid
-	}
-	if lfi.Mode()&os.ModeSymlink == 0 {
-		if !lfi.IsDir() {
-			return "", ErrPackInvalid
-		}
-		return origDir, nil
-	}
-
-	// Only a controlled `<root>/current` symlink pointing into `<root>/releases/<ver>`
-	// is allowed to be resolved as the pack directory.
-	if filepath.Base(origDir) != CurrentLinkName {
-		return "", ErrSymlinkForbidden
-	}
-	rootDir := filepath.Dir(origDir)
-	if baseAbs != "" && !isWithinRoot(baseAbs, rootDir) {
-		return "", ErrUnsafePath
-	}
-	resolved, err := resolveControlledCurrentLink(rootDir)
-	if err != nil {
-		return "", err
-	}
-	return resolved, nil
-}
-
-func resolveControlledCurrentLink(rootDir string) (string, error) {
-	linkPath := filepath.Join(rootDir, CurrentLinkName)
-	target, err := os.Readlink(linkPath)
-	if err != nil {
-		return "", ErrPackInvalid
-	}
-	if target == "" || strings.ContainsRune(target, 0) || strings.ContainsRune(target, '\\') {
-		return "", ErrUnsafePath
-	}
-	var candidate string
-	if filepath.IsAbs(target) {
-		for _, seg := range strings.Split(target, "/") {
-			if seg == "." || seg == ".." {
-				return "", ErrUnsafePath
-			}
-		}
-		candidate = filepath.Clean(target)
-	} else {
-		for _, seg := range strings.Split(target, "/") {
-			if seg == "" || seg == "." || seg == ".." {
-				return "", ErrUnsafePath
-			}
-		}
-		candidate = filepath.Join(rootDir, filepath.FromSlash(target))
-	}
-	releasesDir := filepath.Join(rootDir, ReleasesDirName)
-	if !isWithinRoot(releasesDir, candidate) || candidate == releasesDir {
-		return "", ErrSymlinkForbidden
-	}
-	rel, err := filepath.Rel(releasesDir, candidate)
-	if err != nil || strings.ContainsRune(rel, os.PathSeparator) || !ValidVersion(rel) {
-		return "", ErrSymlinkForbidden
-	}
-	rfi, err := os.Lstat(releasesDir)
-	if err != nil || rfi.Mode()&os.ModeSymlink != 0 || !rfi.IsDir() {
-		return "", ErrSymlinkForbidden
-	}
-	tfi, err := os.Lstat(candidate)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", ErrVersionNotFound
-		}
-		return "", ErrPackInvalid
-	}
-	if tfi.Mode()&os.ModeSymlink != 0 || !tfi.IsDir() {
-		return "", ErrSymlinkForbidden
-	}
-	return candidate, nil
-}
-
-func readCurrentVersion(rootDir string) (string, error) {
-	linkPath := filepath.Join(rootDir, CurrentLinkName)
-	lfi, err := os.Lstat(linkPath)
-	if err != nil {
-		return "", err
-	}
-	if lfi.Mode()&os.ModeSymlink == 0 {
-		return "", ErrSymlinkForbidden
-	}
-	resolved, err := resolveControlledCurrentLink(rootDir)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Base(resolved), nil
-}
-
-func readPreviousVersion(rootDir string) (string, error) {
-	p := filepath.Join(rootDir, PreviousFileName)
-	data, err := readRegularFileBounded(p, 256)
-	if err != nil {
-		return "", err
-	}
-	ver := strings.TrimSpace(string(data))
-	if !ValidVersion(ver) {
-		return "", ErrPackInvalid
-	}
-	return ver, nil
-}
-
-func writePreviousVersion(rootDir, version string) error {
-	if !ValidVersion(version) {
-		return ErrPackInvalid
-	}
-	p := filepath.Join(rootDir, PreviousFileName)
-	if lfi, err := os.Lstat(p); err == nil {
-		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.Mode().IsRegular() {
-			return ErrSymlinkForbidden
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return ErrPackInvalid
-	}
-	tmp, err := os.CreateTemp(rootDir, ".previous-tmp-*")
-	if err != nil {
-		return ErrPackInvalid
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.WriteString(version + "\n"); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return ErrPackInvalid
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return ErrPackInvalid
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return ErrPackInvalid
-	}
-	if err := os.Rename(tmpName, p); err != nil {
-		_ = os.Remove(tmpName)
-		return ErrPackInvalid
-	}
-	return nil
-}
-
 func ensureRealDir(dir string, perm os.FileMode) error {
 	if lfi, err := os.Lstat(dir); err == nil {
-		if lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+		if safeio.IsReparsePoint(lfi) || !lfi.IsDir() {
 			return ErrSymlinkForbidden
 		}
 		return nil
@@ -1370,18 +1375,10 @@ func ensureRealDir(dir string, perm os.FileMode) error {
 		return ErrPackInvalid
 	}
 	lfi, err := os.Lstat(dir)
-	if err != nil || lfi.Mode()&os.ModeSymlink != 0 || !lfi.IsDir() {
+	if err != nil || safeio.IsReparsePoint(lfi) || !lfi.IsDir() {
 		return ErrSymlinkForbidden
 	}
 	return nil
-}
-
-func tempLinkName(dir string) (string, error) {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, ".current-tmp-"+hex.EncodeToString(b[:])), nil
 }
 
 func validateAbsOrRelCleanDirPath(raw string) (string, error) {
@@ -1395,6 +1392,22 @@ func validateAbsOrRelCleanFilePath(raw string) (string, error) {
 func validateRawPathToAbs(raw string) (string, error) {
 	if raw == "" || len(raw) > 4096 || !utf8.ValidString(raw) || strings.ContainsRune(raw, 0) {
 		return "", ErrUnsafePath
+	}
+	if runtime.GOOS == "windows" {
+		if filepath.IsAbs(raw) {
+			if err := safeio.ValidateWindowsAbsPath(raw); err != nil {
+				return "", ErrUnsafePath
+			}
+			return filepath.Clean(raw), nil
+		}
+		if err := safeio.ValidateStrictRelSlashPath(raw); err != nil {
+			return "", ErrUnsafePath
+		}
+		abs, err := filepath.Abs(raw)
+		if err != nil {
+			return "", ErrUnsafePath
+		}
+		return filepath.Clean(abs), nil
 	}
 	if strings.ContainsRune(raw, '\\') {
 		return "", ErrUnsafePath
@@ -1431,7 +1444,7 @@ func joinAndCheckNoSymlink(root, relPOSIX string, wantDir bool) (string, error) 
 			}
 			return "", ErrPackInvalid
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if safeio.IsReparsePoint(fi) {
 			return "", ErrSymlinkForbidden
 		}
 		if i < len(parts)-1 {
@@ -1458,7 +1471,7 @@ func readRegularFileBounded(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if lfi.Mode()&os.ModeSymlink != 0 {
+	if safeio.IsReparsePoint(lfi) {
 		return nil, ErrSymlinkForbidden
 	}
 	if !lfi.Mode().IsRegular() {
@@ -1494,7 +1507,7 @@ func hashRegularFileBounded(path string, maxBytes int64) (string, int64, error) 
 		}
 		return "", 0, ErrPackInvalid
 	}
-	if lfi.Mode()&os.ModeSymlink != 0 {
+	if safeio.IsReparsePoint(lfi) {
 		return "", 0, ErrSymlinkForbidden
 	}
 	if !lfi.Mode().IsRegular() {
@@ -1554,13 +1567,7 @@ func equalFileMaps(a, b map[string]FileEntry) bool {
 }
 
 func isWithinRoot(root, abs string) bool {
-	if root == abs {
-		return true
-	}
-	if root == string(os.PathSeparator) {
-		return strings.HasPrefix(abs, root)
-	}
-	return strings.HasPrefix(abs, root+string(os.PathSeparator))
+	return safeio.IsWithinRoot(root, abs)
 }
 
 func sha256Hex(data []byte) string {
@@ -1583,12 +1590,54 @@ func ValidSHA256(s string) bool {
 	return true
 }
 
+var errDuplicateDir = errors.New("duplicate_dir")
+
+// recordFoldedPath detects case-folded duplicate entries and file/directory
+// prefix collisions across relative slash-separated paths.
+func recordFoldedPath(seenFiles, seenDirs map[string]struct{}, rel string, isDir bool) error {
+	key := safeio.FoldPathKey(rel)
+	// Every strict ancestor must not already be registered as a file.
+	for i := strings.IndexByte(key, '/'); i >= 0; {
+		parent := key[:i]
+		if _, isFile := seenFiles[parent]; isFile {
+			return errors.New("path_prefix_conflict")
+		}
+		seenDirs[parent] = struct{}{}
+		next := strings.IndexByte(key[i+1:], '/')
+		if next < 0 {
+			break
+		}
+		i += 1 + next
+	}
+	if isDir {
+		if _, isFile := seenFiles[key]; isFile {
+			return errors.New("path_prefix_conflict")
+		}
+		if _, dup := seenDirs[key]; dup {
+			return errDuplicateDir
+		}
+		seenDirs[key] = struct{}{}
+		return nil
+	}
+	if _, isDirExist := seenDirs[key]; isDirExist {
+		return errors.New("path_prefix_conflict")
+	}
+	if _, dup := seenFiles[key]; dup {
+		return errors.New("duplicate_path")
+	}
+	seenFiles[key] = struct{}{}
+	return nil
+}
+
 // ValidVersion reports whether v is a safe rules pack / xzhi version token.
 func ValidVersion(v string) bool {
 	if v == "" || len(v) > MaxVersionLen {
 		return false
 	}
-	if v[0] == '.' || v[0] == '-' {
+	if v[0] == '.' || v[0] == '-' || v[len(v)-1] == '.' {
+		return false
+	}
+	if safeio.IsWindowsReservedName(v) {
 		return false
 	}
 	prevDot := false
@@ -1609,25 +1658,13 @@ func ValidVersion(v string) bool {
 	return true
 }
 
-// ValidRelPath reports whether p is a safe relative POSIX path with no traversal.
+// ValidRelPath reports whether p is a safe relative POSIX path with no traversal,
+// drive prefixes, ADS, trailing dot/space, or Windows reserved device names.
 func ValidRelPath(p string) bool {
-	if p == "" || len(p) > MaxPathLen || !utf8.ValidString(p) || strings.ContainsRune(p, 0) {
+	if len(p) > MaxPathLen {
 		return false
 	}
-	if strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\\') {
-		return false
-	}
-	for _, r := range p {
-		if r < 0x20 || r == 0x7f {
-			return false
-		}
-	}
-	for _, seg := range strings.Split(p, "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return false
-		}
-	}
-	return true
+	return safeio.ValidateStrictRelSlashPath(p) == nil
 }
 
 // IsVersionCompatible reports whether current satisfies minRequired (major.minor.patch core comparison).

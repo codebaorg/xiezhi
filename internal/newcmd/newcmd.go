@@ -394,6 +394,18 @@ func validateRawDirPath(raw string) error {
 	if raw == "" || len(raw) > maxPathLen || !utf8.ValidString(raw) {
 		return errors.New("invalid_path")
 	}
+	if runtime.GOOS == "windows" {
+		if filepath.IsAbs(raw) || safeio.HasWindowsDrivePrefix(raw) || strings.HasPrefix(raw, `\`) {
+			if err := safeio.ValidateWindowsAbsPath(raw); err != nil {
+				return errors.New("invalid_path")
+			}
+			return nil
+		}
+		if err := safeio.ValidateStrictRelSlashPath(raw); err != nil {
+			return errors.New("invalid_path")
+		}
+		return nil
+	}
 	if strings.ContainsRune(raw, '\\') || hasControlChar(raw) {
 		return errors.New("invalid_path")
 	}
@@ -464,79 +476,15 @@ func validGroupID(s string) bool {
 }
 
 func isVerifiedDarwinRootAlias(p string) bool {
-	if runtime.GOOS != "darwin" {
-		return false
-	}
-	var want string
-	switch p {
-	case "/tmp":
-		want = "/private/tmp"
-	case "/var":
-		want = "/private/var"
-	default:
-		return false
-	}
-	fi, err := os.Lstat(p)
-	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		return false
-	}
-	resolved, err := filepath.EvalSymlinks(p)
-	if err != nil {
-		return false
-	}
-	return resolved == want
+	return safeio.IsVerifiedDarwinRootAlias(p)
 }
 
-// validateNoSymlinkChain checks every path component from "/" down to absPath.
-// Only exact darwin root platform aliases (/tmp -> /private/tmp, /var -> /private/var)
-// verified by EvalSymlinks are permitted.
 func validateNoSymlinkChain(absPath string, allowMissingTail bool) error {
-	if !filepath.IsAbs(absPath) {
-		return errors.New("path_not_absolute")
-	}
-	cleaned := filepath.Clean(absPath)
-	rel, err := filepath.Rel("/", cleaned)
-	if err != nil {
-		return errors.New("path_invalid")
-	}
-	if rel == "." {
-		return nil
-	}
-	segs := strings.Split(filepath.ToSlash(rel), "/")
-	cur := ""
-	for i, seg := range segs {
-		if seg == "" || seg == "." || seg == ".." {
-			return errors.New("path_invalid")
-		}
-		cur += "/" + seg
-		fi, err := os.Lstat(cur)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				if allowMissingTail {
-					return nil
-				}
-				return errors.New("path_not_found")
-			}
-			return errors.New("path_stat_failed")
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			if i == 0 && isVerifiedDarwinRootAlias(cur) {
-				continue
-			}
-			if i == len(segs)-1 {
-				return errors.New("symlink_rejected")
-			}
-			return errors.New("symlink_parent_rejected")
-		}
-		if i < len(segs)-1 && !fi.IsDir() {
-			return errors.New("parent_not_directory")
-		}
-	}
-	return nil
+	return safeio.ValidateNoSymlinkChain(absPath, allowMissingTail)
 }
 
 func preflightOutDir(outAbs string) (existed bool, err error) {
-	if filepath.Clean(outAbs) == "/" {
+	if safeio.IsRootPath(outAbs) {
 		return false, errors.New("out_dir_root_rejected")
 	}
 	if err := validateNoSymlinkChain(outAbs, true); err != nil {
@@ -632,15 +580,23 @@ func mkdirAllTracked(target string, perm os.FileMode) ([]string, error) {
 		return nil, errors.New("path_not_absolute")
 	}
 	cleaned := filepath.Clean(target)
-	if cleaned == "/" {
+	if safeio.IsRootPath(cleaned) {
 		return nil, errors.New("out_dir_root_rejected")
 	}
-	rel, err := filepath.Rel("/", cleaned)
+	root := "/"
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(cleaned)
+		if vol == "" {
+			return nil, errors.New("path_invalid")
+		}
+		root = vol + string(os.PathSeparator)
+	}
+	rel, err := filepath.Rel(root, cleaned)
 	if err != nil {
 		return nil, errors.New("path_invalid")
 	}
 	segs := strings.Split(filepath.ToSlash(rel), "/")
-	cur := ""
+	cur := root
 	var created []string
 	rollback := func() {
 		for j := len(created) - 1; j >= 0; j-- {
@@ -652,10 +608,10 @@ func mkdirAllTracked(target string, perm os.FileMode) ([]string, error) {
 			rollback()
 			return nil, errors.New("path_invalid")
 		}
-		cur += "/" + seg
+		cur = filepath.Join(cur, seg)
 		fi, lErr := os.Lstat(cur)
 		if lErr == nil {
-			if fi.Mode()&os.ModeSymlink != 0 {
+			if safeio.IsReparsePoint(fi) {
 				if i == 0 && isVerifiedDarwinRootAlias(cur) {
 					continue
 				}
@@ -821,7 +777,7 @@ func validateVerifyPaths(norm normalizedOptions) (*verifyPaths, string, verdict.
 		}
 		return nil, "verify_build_bin_stat_failed", verdict.StatusError
 	}
-	if !bfi.Mode().IsRegular() || bfi.Mode().Perm()&0o111 == 0 {
+	if !safeio.IsExecutableFile(norm.BuildBin, bfi) {
 		return nil, "verify_build_bin_invalid", verdict.StatusError
 	}
 
@@ -841,7 +797,7 @@ func validateVerifyPaths(norm normalizedOptions) (*verifyPaths, string, verdict.
 	if err != nil || !jDirFI.IsDir() {
 		return nil, "verify_jdk_not_directory", verdict.StatusError
 	}
-	javaBin := filepath.Join(norm.BuildJDK, "bin", "java")
+	javaBin := safeio.JavaBinPath(norm.BuildJDK)
 	if err := validateNoSymlinkChain(javaBin, false); err != nil {
 		if err.Error() == "path_not_found" {
 			return nil, "verify_jdk_missing", verdict.StatusUncovered
@@ -849,7 +805,7 @@ func validateVerifyPaths(norm normalizedOptions) (*verifyPaths, string, verdict.
 		return nil, "verify_jdk_java_" + err.Error(), verdict.StatusError
 	}
 	jfi, err := os.Lstat(javaBin)
-	if err != nil || !jfi.Mode().IsRegular() || jfi.Mode().Perm()&0o111 == 0 {
+	if err != nil || !safeio.IsExecutableFile(javaBin, jfi) {
 		return nil, "verify_jdk_invalid", verdict.StatusError
 	}
 
@@ -891,17 +847,34 @@ func runOfflineVerify(ctx context.Context, runner executil.Runner, norm normaliz
 		runner = executil.SystemRunner{}
 	}
 
+	tmpDir, err := os.MkdirTemp("", "xzhi-new-tmp-*")
+	if err != nil {
+		return VerifyResult{Executed: false, Status: verdict.StatusError, Reason: "verify_temp_dir_failed"}
+	}
+	defer os.RemoveAll(tmpDir)
+
 	env := []string{
 		"LC_ALL=C",
+		"TMPDIR=" + tmpDir,
+		"TEMP=" + tmpDir,
+		"TMP=" + tmpDir,
+		"HOME=" + tmpDir,
+		"USERPROFILE=" + tmpDir,
 		"JAVA_HOME=" + vp.buildJDK,
-		"PATH=" + filepath.Join(vp.buildJDK, "bin") + ":/usr/bin:/bin",
+		"PATH=" + safeio.MinimalPATH(filepath.Join(vp.buildJDK, "bin")),
 	}
+	env = safeio.AppendEnvUnique(env, safeio.WindowsSystemEnv()...)
 
 	args := []string{"-o", "-B", "-ntp", "-Dstyle.color=never"}
 	if vp.m2Local != "" {
 		args = append(args, "-Dmaven.repo.local="+vp.m2Local)
 	}
 	args = append(args, "test")
+	if safeio.IsBatchScript(vp.buildBin) {
+		if err := safeio.ValidateBatchArgs(append([]string{vp.buildBin, norm.OutAbs}, args...)); err != nil {
+			return VerifyResult{Executed: false, Status: verdict.StatusError, Reason: "verify_batch_arg_injection_rejected"}
+		}
+	}
 
 	res, err := runner.Run(ctx, executil.Spec{
 		Path:           vp.buildBin,

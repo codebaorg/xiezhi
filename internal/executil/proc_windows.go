@@ -16,6 +16,8 @@ import (
 	"time"
 	"unicode/utf16"
 	"unsafe"
+
+	"xiezhi/internal/safeio"
 )
 
 const (
@@ -93,6 +95,9 @@ type startupInfoEx struct {
 // native verification on windows-latest is required in W2/W3.
 func runOS(runCtx context.Context, spec Spec) (Result, error) {
 	start := time.Now()
+	if safeio.IsBatchScript(spec.Path) {
+		return Result{ExitCode: -1, Duration: time.Since(start)}, errors.New("executil: batch scripts (.cmd/.bat) are not supported on Windows")
+	}
 
 	job, err := createAnonymousKillOnCloseJob()
 	if err != nil {

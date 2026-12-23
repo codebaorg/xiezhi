@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"xiezhi/internal/executil"
+	"xiezhi/internal/safeio"
 )
 
 func gitBin(t *testing.T) string {
@@ -28,6 +29,9 @@ func runGit(t *testing.T, dir string, env []string, args ...string) string {
 	base := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + dir,
+		"TMPDIR=" + dir,
+		"TEMP=" + dir,
+		"TMP=" + dir,
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_AUTHOR_NAME=test",
@@ -35,6 +39,7 @@ func runGit(t *testing.T, dir string, env []string, args ...string) string {
 		"GIT_COMMITTER_NAME=test",
 		"GIT_COMMITTER_EMAIL=test@example.com",
 	}
+	base = safeio.AppendEnvUnique(base, safeio.WindowsSystemEnv()...)
 	cmd.Env = append(base, env...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

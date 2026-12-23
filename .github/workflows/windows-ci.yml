@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 jobs:
-  windows-primitives:
+  windows-native:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -20,15 +20,20 @@ jobs:
         with:
           go-version: "1.25.x"
           cache: false
-      - name: Check C toolchain for race detector
-        shell: pwsh
-        run: |
-          if (Get-Command gcc -ErrorAction SilentlyContinue) {
-            gcc --print-file-name libsynchronization.a
-          } else {
-            Write-Host "gcc not installed on runner; running native tests without -race"
-          }
       - name: Go vet (windows/amd64)
         run: go vet ./...
-      - name: Native Windows primitive tests
-        run: go test -count=1 -v ./internal/safeio ./internal/executil ./internal/hooks ./internal/gitstate
+      - name: Native Windows tests (race when gcc + libsynchronization.a available)
+        shell: pwsh
+        run: |
+          $libSync = ""
+          if (Get-Command gcc -ErrorAction SilentlyContinue) {
+            $libSync = (gcc --print-file-name libsynchronization.a).Trim()
+          }
+          if ($libSync -and $libSync -ne "libsynchronization.a" -and (Test-Path $libSync)) {
+            Write-Host "Found $libSync; running CGO_ENABLED=1 go test -race -count=1 ./..."
+            $env:CGO_ENABLED = "1"
+            go test -race -count=1 ./...
+          } else {
+            Write-Host "libsynchronization.a unavailable ($libSync); running go test -count=1 ./... without -race"
+            go test -count=1 ./...
+          }

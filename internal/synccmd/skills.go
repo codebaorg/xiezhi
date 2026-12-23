@@ -75,6 +75,9 @@ func validSafeID(id string) bool {
 }
 
 func isScriptLikePath(rel string) bool {
+	if safeio.ValidateStrictRelSlashPath(rel) != nil {
+		return true
+	}
 	lower := strings.ToLower(rel)
 	parts := strings.Split(lower, "/")
 	for _, seg := range parts[:len(parts)-1] {
@@ -82,10 +85,15 @@ func isScriptLikePath(rel string) bool {
 			return true
 		}
 	}
-	ext := strings.ToLower(path.Ext(lower))
+	// Normalize trailing dots/spaces and ADS suffix before extension check so aliases cannot bypass.
+	base := parts[len(parts)-1]
+	base, _, _ = strings.Cut(base, ":")
+	base = strings.TrimRight(base, ". ")
+	ext := strings.ToLower(path.Ext(base))
 	switch ext {
 	case ".sh", ".bash", ".zsh", ".fish", ".py", ".js", ".mjs", ".cjs", ".ts", ".mts",
 		".rb", ".pl", ".php", ".ps1", ".bat", ".cmd", ".exe", ".dll", ".so", ".dylib",
+		".vbs", ".hta", ".msc", ".com", ".scr", ".lnk",
 		".jar", ".class", ".bin", ".go", ".rs", ".c", ".cpp", ".java":
 		return true
 	}
@@ -271,6 +279,7 @@ func walkSourceSkill(sourceRoot *os.Root, mf loadedManifest, baseRel, subRel str
 		return "skill_dir_read_failed"
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	seenNames := make(map[string]struct{}, len(entries))
 	for _, ent := range entries {
 		name := ent.Name()
 		if name == ".DS_Store" {
@@ -279,9 +288,15 @@ func walkSourceSkill(sourceRoot *os.Root, mf loadedManifest, baseRel, subRel str
 		if name == ManagedSkillFile {
 			return "skill_reserved_filename"
 		}
-		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") ||
+			safeio.ValidateStrictRelSlashPath(name) != nil {
 			return "skill_filename_invalid"
 		}
+		folded := safeio.FoldPathKey(name)
+		if _, dup := seenNames[folded]; dup {
+			return "skill_filename_collision"
+		}
+		seenNames[folded] = struct{}{}
 		childSub := name
 		if subRel != "" {
 			childSub = subRel + "/" + name
@@ -291,7 +306,7 @@ func walkSourceSkill(sourceRoot *os.Root, mf loadedManifest, baseRel, subRel str
 		if lErr != nil {
 			return "skill_entry_stat_failed"
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if safeio.IsReparsePoint(fi) {
 			return "skill_symlink_rejected"
 		}
 		if fi.IsDir() {

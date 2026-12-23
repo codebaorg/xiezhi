@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"xiezhi/internal/javacheck"
 	"xiezhi/internal/rulespack"
 	xzruntime "xiezhi/internal/runtime"
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/verdict"
 )
 
@@ -110,7 +112,12 @@ func applyCIManifest(path string, tools *ciTools) error {
 			return errManifestToolVerify
 		}
 		if name == "rule_runner_jdk" {
-			if filepath.Base(e.Path) != "java" || filepath.Base(filepath.Dir(e.Path)) != "bin" {
+			binBase := filepath.Base(filepath.Dir(e.Path))
+			binOK := binBase == "bin"
+			if runtime.GOOS == "windows" {
+				binOK = strings.EqualFold(binBase, "bin")
+			}
+			if !safeio.IsJavaExecutableBase(filepath.Base(e.Path)) || !binOK {
 				return errManifestToolVerify
 			}
 		}
@@ -189,16 +196,26 @@ func lockRuleAsset(target *string, pack rulespack.Pack, rel string) error {
 	lockedOrig := filepath.Join(pack.Dir, filepath.FromSlash(rel))
 	if *target != "" {
 		cleanRaw := *target
-		if strings.ContainsRune(cleanRaw, '\\') || strings.ContainsRune(cleanRaw, 0) {
-			return errors.New("rules_pack_override_forbidden")
-		}
-		for _, seg := range strings.Split(cleanRaw, "/") {
-			if seg == "." || seg == ".." {
+		if runtime.GOOS == "windows" {
+			if err := safeio.ValidateWindowsAbsPath(cleanRaw); err != nil {
 				return errors.New("rules_pack_override_forbidden")
 			}
-		}
-		if cleanRaw != lockedResolved && cleanRaw != lockedOrig {
-			return errors.New("rules_pack_override_forbidden")
+			normRaw := filepath.Clean(cleanRaw)
+			if !strings.EqualFold(normRaw, filepath.Clean(lockedResolved)) && !strings.EqualFold(normRaw, filepath.Clean(lockedOrig)) {
+				return errors.New("rules_pack_override_forbidden")
+			}
+		} else {
+			if strings.ContainsRune(cleanRaw, '\\') || strings.ContainsRune(cleanRaw, 0) {
+				return errors.New("rules_pack_override_forbidden")
+			}
+			for _, seg := range strings.Split(cleanRaw, "/") {
+				if seg == "." || seg == ".." {
+					return errors.New("rules_pack_override_forbidden")
+				}
+			}
+			if cleanRaw != lockedResolved && cleanRaw != lockedOrig {
+				return errors.New("rules_pack_override_forbidden")
+			}
 		}
 	}
 	*target = lockedResolved

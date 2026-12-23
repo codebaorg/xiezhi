@@ -1,3 +1,5 @@
+//go:build unix
+
 package newcmd
 
 import (
@@ -450,7 +452,8 @@ func TestVerifyBehavior(t *testing.T) {
 
 	// Fake runner success -> PASS/0 + verify minimal whitelisted env (no host PATH/TMPDIR/SECRET).
 	t.Setenv("SECRET_TOKEN", "should-not-leak")
-	t.Setenv("TMPDIR", "/tmp/custom-host-tmp")
+	hostTmp := t.TempDir()
+	t.Setenv("TMPDIR", hostTmp)
 	var captured executil.Spec
 	res = Run(context.Background(), Options{
 		OutDir:         filepath.Join(base, "build-ok"),
@@ -466,12 +469,37 @@ func TestVerifyBehavior(t *testing.T) {
 	if res.Status != verdict.StatusPass || res.ExitCode != 0 {
 		t.Fatalf("expected PASS/0 on build ok, got %+v", res)
 	}
-	wantEnv := []string{
-		"LC_ALL=C",
-		"JAVA_HOME=" + fakeJDK,
-		"PATH=" + filepath.Join(fakeJDK, "bin") + ":/usr/bin:/bin",
+	envMap := make(map[string]string, len(captured.Env))
+	for _, entry := range captured.Env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			t.Fatalf("malformed env entry %q", entry)
+		}
+		envMap[k] = v
 	}
-	if strings.Join(captured.Env, "\n") != strings.Join(wantEnv, "\n") {
-		t.Fatalf("unexpected verify env:\ngot:  %v\nwant: %v", captured.Env, wantEnv)
+	if _, leaked := envMap["SECRET_TOKEN"]; leaked {
+		t.Fatalf("SECRET_TOKEN leaked into verify env: %v", captured.Env)
+	}
+	isoTmp := envMap["TMPDIR"]
+	if isoTmp == "" || isoTmp == hostTmp || !strings.Contains(filepath.Base(isoTmp), "xzhi-new-tmp-") {
+		t.Fatalf("expected isolated TMPDIR != %q, got %q (env=%v)", hostTmp, isoTmp, captured.Env)
+	}
+	for _, k := range []string{"TMPDIR", "TEMP", "TMP", "HOME", "USERPROFILE"} {
+		if envMap[k] != isoTmp {
+			t.Fatalf("expected %s=%q, got %q (env=%v)", k, isoTmp, envMap[k], captured.Env)
+		}
+	}
+	wantPairs := map[string]string{
+		"LC_ALL":    "C",
+		"JAVA_HOME": fakeJDK,
+		"PATH":      filepath.Join(fakeJDK, "bin") + ":/usr/bin:/bin:/usr/sbin:/sbin",
+	}
+	for k, want := range wantPairs {
+		if envMap[k] != want {
+			t.Fatalf("env %s: got %q, want %q", k, envMap[k], want)
+		}
+	}
+	if len(captured.Env) != 8 {
+		t.Fatalf("unexpected extra verify env entries: %v", captured.Env)
 	}
 }

@@ -788,7 +788,7 @@ func resolveRepoRoot(ctx context.Context, repo string) (string, string) {
 	if err := cmd.Run(); err != nil {
 		return "", "not_a_git_repository"
 	}
-	top := strings.TrimSuffix(stdout.String(), "\n")
+	top := safeio.StripSingleCRLF(stdout.String())
 	if top == "" || strings.ContainsAny(top, "\r\n") || !filepath.IsAbs(top) {
 		return "", "not_a_git_repository"
 	}
@@ -876,18 +876,11 @@ func minimalGitEnv() []string {
 	if t := os.Getenv("TMPDIR"); t != "" {
 		env = append(env, "TMPDIR="+t)
 	}
-	return env
+	return safeio.AppendEnvUnique(env, safeio.WindowsSystemEnv()...)
 }
 
 func pathWithinRoot(target, root string) bool {
-	rel, err := filepath.Rel(root, target)
-	if err != nil || filepath.IsAbs(rel) {
-		return false
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return false
-	}
-	return true
+	return safeio.IsWithinRoot(root, target)
 }
 
 func validRelTarget(rel string) bool {

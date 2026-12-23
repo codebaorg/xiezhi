@@ -210,13 +210,13 @@ func NewLedger(dir, repoRoot string) (*Ledger, error) {
 
 	existed := false
 	if lfi, lErr := os.Lstat(absDir); lErr == nil {
-		if lfi.Mode()&os.ModeSymlink != 0 {
+		if safeio.IsReparsePoint(lfi) {
 			return nil, errors.New("ledger_dir_symlink_forbidden")
 		}
 		if !lfi.IsDir() {
 			return nil, errors.New("ledger_dir_not_directory")
 		}
-		if err := checkPrivateDirPerm(lfi); err != nil {
+		if err := checkPrivateDirPerm(absDir, lfi); err != nil {
 			return nil, err
 		}
 		existed = true
@@ -238,8 +238,18 @@ func NewLedger(dir, repoRoot string) (*Ledger, error) {
 	}
 
 	if !existed {
+		if err := safeio.ValidateNoSymlinkChain(realTarget, true); err != nil {
+			return nil, errors.New("ledger_dir_symlink_forbidden")
+		}
 		if err := os.MkdirAll(realTarget, 0o700); err != nil {
 			return nil, errors.New("ledger_dir_create_failed")
+		}
+		lfi, lErr := os.Lstat(realTarget)
+		if lErr != nil || safeio.IsReparsePoint(lfi) || !lfi.IsDir() {
+			return nil, errors.New("ledger_dir_stat_failed")
+		}
+		if err := checkPrivateDirPerm(realTarget, lfi); err != nil {
+			return nil, err
 		}
 	}
 	return &Ledger{

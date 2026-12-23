@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -845,7 +846,7 @@ func readFileFingerprinted(path string, maxBytes int64) ([]byte, fileFingerprint
 }
 
 func mkdirParentsInRoot(root *os.Root, relPath string) error {
-	dir := filepath.Dir(relPath)
+	dir := path.Dir(relPath)
 	if dir == "." || dir == "" {
 		return nil
 	}
@@ -879,7 +880,7 @@ func cleanGitBaseEnv() []string {
 	if t := os.Getenv("TMPDIR"); t != "" {
 		env = append(env, "TMPDIR="+t)
 	}
-	return env
+	return safeio.AppendEnvUnique(env, safeio.WindowsSystemEnv()...)
 }
 
 func gitEnvForSnapshot(gitDir, workTree, indexFile string) []string {
@@ -921,8 +922,8 @@ func sha256Hex(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// stripTrailingNewline removes ONLY a single protocol LF added by Unix Git commands.
-// It intentionally preserves trailing CR (0x0D) because '\r' is a valid path byte on Unix!
+// stripTrailingNewline removes a single protocol LF on Unix (preserving trailing CR
+// as a valid Unix path byte) or a single CRLF/LF on Windows.
 func stripTrailingNewline(s string) string {
-	return strings.TrimSuffix(s, "\n")
+	return safeio.StripSingleCRLF(s)
 }

@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"xiezhi/internal/executil"
+	"xiezhi/internal/safeio"
 	"xiezhi/internal/verdict"
 )
 
@@ -173,6 +174,11 @@ func RunPMD(ctx context.Context, opts PMDOptions) Result {
 		"--aux-classpath", strings.Join(auxEntries, string(os.PathListSeparator)),
 		"-f", "xml",
 		"-r", reportPath,
+	}
+	if safeio.IsBatchScript(opts.PMDBin) {
+		if err := safeio.ValidateBatchArgs(append([]string{opts.PMDBin, tempDir}, args...)); err != nil {
+			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "pmd_batch_arg_injection_rejected", 0, 0)
+		}
 	}
 	res, runErr := opts.runner().Run(ctx, executil.Spec{
 		Path:           opts.PMDBin,

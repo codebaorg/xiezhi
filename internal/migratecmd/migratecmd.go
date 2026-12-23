@@ -421,6 +421,18 @@ func validateRawPath(raw string) error {
 	if raw == "" || len(raw) > maxPathLen || !utf8.ValidString(raw) {
 		return errors.New("invalid_path")
 	}
+	if runtime.GOOS == "windows" {
+		if filepath.IsAbs(raw) || safeio.HasWindowsDrivePrefix(raw) || strings.HasPrefix(raw, `\`) {
+			if err := safeio.ValidateWindowsAbsPath(raw); err != nil {
+				return errors.New("invalid_path")
+			}
+			return nil
+		}
+		if err := safeio.ValidateStrictRelSlashPath(raw); err != nil {
+			return errors.New("invalid_path")
+		}
+		return nil
+	}
 	if strings.ContainsRune(raw, '\\') {
 		return errors.New("invalid_path")
 	}
@@ -437,74 +449,8 @@ func validateRawPath(raw string) error {
 	return nil
 }
 
-func isVerifiedDarwinRootAlias(p string) bool {
-	if runtime.GOOS != "darwin" {
-		return false
-	}
-	var want string
-	switch p {
-	case "/tmp":
-		want = "/private/tmp"
-	case "/var":
-		want = "/private/var"
-	default:
-		return false
-	}
-	fi, err := os.Lstat(p)
-	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		return false
-	}
-	resolved, err := filepath.EvalSymlinks(p)
-	if err != nil {
-		return false
-	}
-	return resolved == want
-}
-
-func validateNoSymlinkChain(absPath string) error {
-	if !filepath.IsAbs(absPath) {
-		return errors.New("path_not_absolute")
-	}
-	cleaned := filepath.Clean(absPath)
-	rel, err := filepath.Rel("/", cleaned)
-	if err != nil {
-		return errors.New("path_invalid")
-	}
-	if rel == "." {
-		return nil
-	}
-	segs := strings.Split(filepath.ToSlash(rel), "/")
-	cur := ""
-	for i, seg := range segs {
-		if seg == "" || seg == "." || seg == ".." {
-			return errors.New("path_invalid")
-		}
-		cur += "/" + seg
-		fi, err := os.Lstat(cur)
-		if err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return errors.New("path_not_found")
-			}
-			return errors.New("path_stat_failed")
-		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			if i == 0 && isVerifiedDarwinRootAlias(cur) {
-				continue
-			}
-			if i == len(segs)-1 {
-				return errors.New("symlink_rejected")
-			}
-			return errors.New("symlink_parent_rejected")
-		}
-		if i < len(segs)-1 && !fi.IsDir() {
-			return errors.New("parent_not_directory")
-		}
-	}
-	return nil
-}
-
 func preflightDirs(rootDir, cfgRel, backupRootDir, backupDirRel string) error {
-	if err := validateNoSymlinkChain(rootDir); err != nil {
+	if err := safeio.ValidateNoSymlinkChain(rootDir, false); err != nil {
 		switch err.Error() {
 		case "path_not_found":
 			return errors.New("repo_not_found")

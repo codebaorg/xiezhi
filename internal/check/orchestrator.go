@@ -128,8 +128,7 @@ func resolveGitRepoRoot(ctx context.Context, runner executil.Runner, gitBin, sta
 	if err != nil || res.ExitCode != 0 {
 		return "", false
 	}
-	// Strip ONLY the single trailing protocol LF; preserve '\r' which is a valid Unix path byte!
-	return strings.TrimSuffix(string(res.Stdout), "\n"), true
+	return safeio.StripSingleCRLF(string(res.Stdout)), true
 }
 
 func runPostTool(ctx context.Context, opts Options) Outcome {
@@ -658,8 +657,7 @@ func runCommitMsg(opts Options) Outcome {
 			Path: gitBin, Args: []string{"rev-parse", "--absolute-git-dir"},
 			Dir: repoRoot, Env: minimalEnv(), Timeout: 5 * time.Second,
 		}); rErr == nil && res.ExitCode == 0 {
-			// Strip ONLY the single trailing protocol LF; preserve '\r' in Unix directory names (P0-E)!
-			gitDir = strings.TrimSuffix(string(res.Stdout), "\n")
+			gitDir = safeio.StripSingleCRLF(string(res.Stdout))
 		}
 	}
 
@@ -703,7 +701,7 @@ func runPrePush(ctx context.Context, opts Options) Outcome {
 	if err != nil || fmtRes.ExitCode != 0 {
 		return statusOutcome(verdict.StatusError, "pre-push", "resolve_object_format_failed", nil)
 	}
-	objFmt := strings.TrimSuffix(string(fmtRes.Stdout), "\n")
+	objFmt := safeio.StripSingleCRLF(string(fmtRes.Stdout))
 	updates, err := gitstate.ParsePrePushStdin(opts.Stdin, objFmt)
 	if err != nil {
 		return statusOutcome(verdict.StatusError, "pre-push", err.Error(), nil)
@@ -1110,5 +1108,5 @@ func minimalEnv() []string {
 	if t := os.Getenv("TMPDIR"); t != "" {
 		env = append(env, "TMPDIR="+t)
 	}
-	return env
+	return safeio.AppendEnvUnique(env, safeio.WindowsSystemEnv()...)
 }

@@ -191,7 +191,7 @@ func ResolveRunnerJava(explicitJRE21 string) (RunnerJava, *Result) {
 		r := newResult("runner_jdk", "", "runner_jdk", verdict.StatusUncovered, ReasonRunnerJDKMissing, 0, 0)
 		return RunnerJava{}, &r
 	}
-	bin := filepath.Join(home, "bin", "java")
+	bin := safeio.JavaBinPath(home)
 	if err := VerifyFile(bin, true); err != nil {
 		r := newResult("runner_jdk", "", "runner_jdk", verdict.StatusUncovered, ReasonRunnerJDKMissing, 0, 0)
 		return RunnerJava{}, &r
@@ -310,7 +310,7 @@ func VerifyFile(path string, requireExec bool) error {
 	if fi.Size() < 0 || fi.Size() > MaxToolFileBytes {
 		return ErrFileTooLarge
 	}
-	if requireExec && fi.Mode().Perm()&0o111 == 0 {
+	if requireExec && !safeio.IsExecutableFile(path, fi) {
 		return ErrNotExecutable
 	}
 	return nil
@@ -395,13 +395,7 @@ func readFileBounded(path string, maxBytes int64) ([]byte, error) {
 }
 
 func isWithinRoot(root, abs string) bool {
-	if root == abs {
-		return true
-	}
-	if root == string(os.PathSeparator) {
-		return strings.HasPrefix(abs, root)
-	}
-	return strings.HasPrefix(abs, root+string(os.PathSeparator))
+	return safeio.IsWithinRoot(root, abs)
 }
 
 // resolveRepoRoot validates and normalizes a repository root directory path.
@@ -603,29 +597,37 @@ func sanitizeMessage(msg string, maxRunes int) string {
 }
 
 func runnerEnv(jreHome, tempDir string) []string {
-	return []string{
+	env := []string{
 		"LC_ALL=C",
 		"LANG=C",
 		"TMPDIR=" + tempDir,
+		"TEMP=" + tempDir,
+		"TMP=" + tempDir,
 		"HOME=" + tempDir,
+		"USERPROFILE=" + tempDir,
 		"XDG_CACHE_HOME=" + filepath.Join(tempDir, ".cache"),
 		"XDG_CONFIG_HOME=" + filepath.Join(tempDir, ".config"),
 		"JAVA_HOME=" + jreHome,
-		"PATH=" + filepath.Join(jreHome, "bin") + ":/usr/bin:/bin:/usr/sbin:/sbin",
+		"PATH=" + safeio.MinimalPATH(filepath.Join(jreHome, "bin")),
 	}
+	return safeio.AppendEnvUnique(env, safeio.WindowsSystemEnv()...)
 }
 
 func buildToolEnv(buildJDKHome, tempDir string) []string {
-	return []string{
+	env := []string{
 		"LC_ALL=C",
 		"LANG=C",
 		"TMPDIR=" + tempDir,
+		"TEMP=" + tempDir,
+		"TMP=" + tempDir,
 		"HOME=" + tempDir,
+		"USERPROFILE=" + tempDir,
 		"XDG_CACHE_HOME=" + filepath.Join(tempDir, ".cache"),
 		"XDG_CONFIG_HOME=" + filepath.Join(tempDir, ".config"),
 		"JAVA_HOME=" + buildJDKHome,
-		"PATH=" + filepath.Join(buildJDKHome, "bin") + ":/usr/bin:/bin:/usr/sbin:/sbin",
+		"PATH=" + safeio.MinimalPATH(filepath.Join(buildJDKHome, "bin")),
 	}
+	return safeio.AppendEnvUnique(env, safeio.WindowsSystemEnv()...)
 }
 
 // newPrivateTempDir creates a private 0700 temp dir outside the repository root

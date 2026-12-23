@@ -30,6 +30,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -626,7 +627,12 @@ func resolveFromManifest(rawPath string) (jreHome, spotlessJar string, err error
 	if vErr := xzruntime.VerifyTool(jreEntry); vErr != nil {
 		return "", "", errors.New("manifest_tool_verify_failed")
 	}
-	if filepath.Base(jreEntry.Path) != "java" || filepath.Base(filepath.Dir(jreEntry.Path)) != "bin" {
+	binDirBase := filepath.Base(filepath.Dir(jreEntry.Path))
+	binOK := binDirBase == "bin"
+	if runtime.GOOS == "windows" {
+		binOK = strings.EqualFold(binDirBase, "bin")
+	}
+	if !safeio.IsJavaExecutableBase(filepath.Base(jreEntry.Path)) || !binOK {
 		return "", "", errors.New("manifest_rule_runner_jdk_invalid")
 	}
 	jreHome = filepath.Dir(filepath.Dir(jreEntry.Path))
@@ -678,7 +684,7 @@ func resolveJRE21(mode, rawHome string) (jreInfo, *Result) {
 		r := errResult(mode, "jre21_"+err.Error())
 		return jreInfo{}, &r
 	}
-	javaBin := filepath.Join(binDir, "java")
+	javaBin := filepath.Join(binDir, safeio.ExeName("java"))
 	if err := verifyFile(javaBin, true, MaxToolFileBytes); err != nil {
 		if errors.Is(err, errFileMissing) {
 			r := uncoveredResult(mode, "rule_runner_jdk_missing")
@@ -967,6 +973,18 @@ func validateRawPathSyntax(p string) error {
 	if p == "" || len(p) > maxPathBytes || !utf8.ValidString(p) || strings.ContainsRune(p, 0) {
 		return errPathInvalid
 	}
+	if runtime.GOOS == "windows" {
+		if filepath.IsAbs(p) || safeio.HasWindowsDrivePrefix(p) || strings.HasPrefix(p, `\`) {
+			if err := safeio.ValidateWindowsAbsPath(p); err != nil {
+				return errPathInvalid
+			}
+			return nil
+		}
+		if err := safeio.ValidateStrictRelSlashPath(p); err != nil {
+			return errPathInvalid
+		}
+		return nil
+	}
 	if strings.ContainsRune(p, '\\') {
 		return errPathInvalid
 	}
@@ -999,6 +1017,9 @@ func resolveAbsInputPath(raw string) (string, error) {
 			return "", errPathInvalid
 		}
 	}
+	if runtime.GOOS == "windows" {
+		return filepath.Clean(abs), nil
+	}
 	if filepath.Clean(abs) != abs {
 		return "", errPathInvalid
 	}
@@ -1027,9 +1048,9 @@ func resolveWithinRepo(repoRoot, raw string) (abs, relPOSIX string, err error) {
 	if err := validateRawPathSyntax(raw); err != nil {
 		return "", "", err
 	}
-	if strings.HasPrefix(raw, "/") {
-		abs = raw
-		if filepath.Clean(abs) != abs || !isWithinRoot(repoRoot, abs) {
+	if filepath.IsAbs(raw) {
+		abs = filepath.Clean(raw)
+		if (runtime.GOOS != "windows" && abs != raw) || !isWithinRoot(repoRoot, abs) {
 			return "", "", errPathInvalid
 		}
 		rel, rErr := filepath.Rel(repoRoot, abs)
@@ -1165,7 +1186,7 @@ func verifyFile(abs string, requireExec bool, maxBytes int64) error {
 	if fi.Size() < 0 || (maxBytes > 0 && fi.Size() > maxBytes) {
 		return errFileTooLarge
 	}
-	if requireExec && fi.Mode().Perm()&0o111 == 0 {
+	if requireExec && !safeio.IsExecutableFile(abs, fi) {
 		return errNotExecutable
 	}
 	return nil
@@ -1269,13 +1290,7 @@ func hashRegularFile(abs string, maxBytes int64) (string, error) {
 }
 
 func isWithinRoot(root, abs string) bool {
-	if root == abs {
-		return true
-	}
-	if root == string(os.PathSeparator) {
-		return strings.HasPrefix(abs, root)
-	}
-	return strings.HasPrefix(abs, root+string(os.PathSeparator))
+	return safeio.IsWithinRoot(root, abs)
 }
 
 func newPrivateTempDir(prefix, repoRoot string) (string, error) {
@@ -1299,16 +1314,20 @@ func newPrivateTempDir(prefix, repoRoot string) (string, error) {
 }
 
 func runnerEnv(jreHome, tempDir string) []string {
-	return []string{
+	env := []string{
 		"LC_ALL=C",
 		"LANG=C",
 		"TMPDIR=" + tempDir,
+		"TEMP=" + tempDir,
+		"TMP=" + tempDir,
 		"HOME=" + tempDir,
+		"USERPROFILE=" + tempDir,
 		"XDG_CACHE_HOME=" + filepath.Join(tempDir, ".cache"),
 		"XDG_CONFIG_HOME=" + filepath.Join(tempDir, ".config"),
 		"JAVA_HOME=" + jreHome,
-		"PATH=" + filepath.Join(jreHome, "bin") + ":/usr/bin:/bin:/usr/sbin:/sbin",
+		"PATH=" + safeio.MinimalPATH(filepath.Join(jreHome, "bin")),
 	}
+	return safeio.AppendEnvUnique(env, safeio.WindowsSystemEnv()...)
 }
 
 func isJava21Version(ver string) bool {

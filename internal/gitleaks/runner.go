@@ -95,7 +95,7 @@ func ScanStaged(ctx context.Context, runner executil.Runner, snap *gitstate.Inde
 		}
 		return ScanResult{Status: verdict.StatusError, Reason: "gitleaks_binary_stat_failed"}
 	}
-	if !fi.Mode().IsRegular() || fi.Mode().Perm()&0o111 == 0 {
+	if !safeio.IsExecutableFile(opts.BinaryPath, fi) {
 		return ScanResult{Status: verdict.StatusError, Reason: "gitleaks_binary_not_executable"}
 	}
 	if opts.ExpectedBinarySHA256 != "" {
@@ -173,9 +173,12 @@ func ScanStaged(ctx context.Context, runner executil.Runner, snap *gitstate.Inde
 	env := []string{
 		"PATH=" + trustedPath,
 		"HOME=" + isoDir,
+		"USERPROFILE=" + isoDir,
 		"XDG_CONFIG_HOME=" + isoDir,
 		"XDG_CACHE_HOME=" + isoDir,
 		"TMPDIR=" + isoDir,
+		"TEMP=" + isoDir,
+		"TMP=" + isoDir,
 		"LC_ALL=C",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
@@ -186,6 +189,7 @@ func ScanStaged(ctx context.Context, runner executil.Runner, snap *gitstate.Inde
 		"GIT_WORK_TREE=" + snap.RepoRoot,
 		"GIT_INDEX_FILE=" + snap.FrozenIndexPath,
 	}
+	env = safeio.AppendEnvUnique(env, safeio.WindowsSystemEnv()...)
 
 	args := []string{
 		"git",
