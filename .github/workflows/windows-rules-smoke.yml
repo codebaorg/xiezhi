@@ -262,15 +262,17 @@ jobs:
           New-Item -ItemType Directory -Path (Split-Path -Parent $messyPath) -Force | Out-Null
           $messySrc = "package com.example.smoke.domain;`nimport java.util.List;`nimport java.util.Map;`npublic class MessySample{public String   hello(String a){return `"hi `"+a;}}`n"
           [System.IO.File]::WriteAllText($messyPath, $messySrc, $utf8NoBom)
-          & $launcher fix --repo $repo --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --dry-run --json | Out-Null
-          if ($LASTEXITCODE -ne 1) { throw "expected fix dry-run rc=1, got $LASTEXITCODE" }
+          # Note: v0.3.0 does not yet consume XZHI_MANIFEST inside `xzhi fix` (fixed on main after v0.3.0),
+          # so pass --manifest explicitly when testing published v0.3.0.
+          $fixDryOut = & $launcher fix --repo $repo --manifest $manifestPath --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --dry-run --json
+          if ($LASTEXITCODE -ne 1) { throw "expected fix dry-run rc=1, got $LASTEXITCODE ($fixDryOut)" }
           if ([System.IO.File]::ReadAllText($messyPath, $utf8NoBom) -cne $messySrc) { throw "fix dry-run modified file" }
-          & $launcher fix --repo $repo --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --apply --json | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "fix apply failed: $LASTEXITCODE" }
+          $fixApplyOut = & $launcher fix --repo $repo --manifest $manifestPath --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --apply --json
+          if ($LASTEXITCODE -ne 0) { throw "fix apply failed: $LASTEXITCODE ($fixApplyOut)" }
           $fixedSrc = [System.IO.File]::ReadAllText($messyPath, $utf8NoBom)
           if ($fixedSrc.Contains("java.util.List") -or $fixedSrc.Contains("java.util.Map")) { throw "fix did not remove unused imports: $fixedSrc" }
-          & $launcher fix --repo $repo --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --dry-run --json | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "expected fix re-check rc=0, got $LASTEXITCODE" }
+          $fixRecheckOut = & $launcher fix --repo $repo --manifest $manifestPath --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --dry-run --json
+          if ($LASTEXITCODE -ne 0) { throw "expected fix re-check rc=0, got $LASTEXITCODE ($fixRecheckOut)" }
           Write-Host "PASS: Windows fix (real spotless-cli.jar + JRE 21 + eclipse-formatter.xml)"
 
           # pre-push stdin zero-copy pass-through & secret detection via xzhi-launcher.exe
