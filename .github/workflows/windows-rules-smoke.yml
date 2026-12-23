@@ -265,7 +265,25 @@ jobs:
           # Note: v0.3.0 does not yet consume XZHI_MANIFEST inside `xzhi fix` (fixed on main after v0.3.0),
           # so pass --manifest explicitly when testing published v0.3.0.
           $fixDryOut = & $launcher fix --repo $repo --manifest $manifestPath --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --dry-run --json
-          if ($LASTEXITCODE -ne 1) { throw "expected fix dry-run rc=1, got $LASTEXITCODE ($fixDryOut)" }
+          $fixDryRc = $LASTEXITCODE
+          if ($fixDryRc -ne 1) {
+            Write-Host "DIAG: fix dry-run failed rc=$fixDryRc out=$fixDryOut"
+            $javaExe = Join-Path $bundleDir "jre-21\bin\java.exe"
+            $sJar = Join-Path $bundleDir "tools\spotless-cli.jar"
+            $fmtXml = Join-Path $packReal "spotless\eclipse-formatter.xml"
+            $diagDir = Join-Path $env:RUNNER_TEMP "xzhi-diag"
+            New-Item -ItemType Directory -Path $diagDir -Force | Out-Null
+            $diagList = Join-Path $diagDir "files.txt"
+            $diagRep = Join-Path $diagDir "report.json"
+            [System.IO.File]::WriteAllText($diagList, "$messyRel`n", $utf8NoBom)
+            Write-Host "DIAG: java default acp/jnu:"
+            & $javaExe -XshowSettings:properties -version 2>&1 | Select-String "sun\.jnu\.encoding|file\.encoding|native\.encoding|user\.language|user\.country"
+            Write-Host "DIAG: direct spotless-cli invocation:"
+            & $javaExe -jar $sJar --mode=check --repo-root=$repo --formatter-xml=$fmtXml --files-from=$diagList --report=$diagRep --remove-unused-imports 2>&1
+            Write-Host "DIAG: direct spotless rc=$LASTEXITCODE reportExists=$(Test-Path -LiteralPath $diagRep)"
+            if (Test-Path -LiteralPath $diagRep) { Write-Host (Get-Content -LiteralPath $diagRep -Raw) }
+            throw "expected fix dry-run rc=1, got $fixDryRc ($fixDryOut)"
+          }
           if ([System.IO.File]::ReadAllText($messyPath, $utf8NoBom) -cne $messySrc) { throw "fix dry-run modified file" }
           $fixApplyOut = & $launcher fix --repo $repo --manifest $manifestPath --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --apply --json
           if ($LASTEXITCODE -ne 0) { throw "fix apply failed: $LASTEXITCODE ($fixApplyOut)" }
