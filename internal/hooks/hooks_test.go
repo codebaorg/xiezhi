@@ -58,7 +58,12 @@ func TestParseApplyPatchStrictAdjacencyAndEnvelopes(t *testing.T) {
 
 func TestParseEventNestedDuplicatesAndTypes(t *testing.T) {
 	repo := t.TempDir()
-	dup := `{"hook_event_name":"PostToolUse","tool_name":"Edit","cwd":"` + repo + `","tool_input":{"file_path":"bad.json","file_path":"good.json"}}`
+	repoJSONBytes, err := json.Marshal(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoJSON := string(repoJSONBytes)
+	dup := `{"hook_event_name":"PostToolUse","tool_name":"Edit","cwd":` + repoJSON + `,"tool_input":{"file_path":"bad.json","file_path":"good.json"}}`
 	if _, err := ParseEvent(strings.NewReader(dup), "claude", "post-tool", repo); err == nil {
 		t.Fatal("expected duplicate nested file_path rejected")
 	}
@@ -66,7 +71,7 @@ func TestParseEventNestedDuplicatesAndTypes(t *testing.T) {
 	if _, err := ParseEvent(strings.NewReader(badBool), "codex", "stop", repo); err == nil {
 		t.Fatal("expected string stop_hook_active rejected")
 	}
-	dotdot := `{"hook_event_name":"PostToolUse","tool_name":"Edit","cwd":"` + repo + `","tool_input":{"file_path":"sub/../a.txt"}}`
+	dotdot := `{"hook_event_name":"PostToolUse","tool_name":"Edit","cwd":` + repoJSON + `,"tool_input":{"file_path":"sub/../a.txt"}}`
 	ev, err := ParseEvent(strings.NewReader(dotdot), "claude", "post-tool", repo)
 	if err != nil || !ev.FileTargets[0].Escapes {
 		t.Fatalf("expected raw .. rejected as escape, got %+v err=%v", ev, err)

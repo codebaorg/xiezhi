@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -897,6 +898,10 @@ func atomicWriteJSON(dir, target string, rec LedgerRecord) error {
 		return err
 	}
 	cleanup = false
+	if runtime.GOOS == "windows" {
+		// Windows rejects FlushFileBuffers on directory handles with ERROR_ACCESS_DENIED.
+		return nil
+	}
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

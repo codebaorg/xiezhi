@@ -55,10 +55,15 @@ func initTempRepo(t *testing.T) string {
 func TestReplaceRefIgnoredAndTypeTransitionExported(t *testing.T) {
 	gb := gitBin(t)
 	repo := initTempRepo(t)
-	// Commit valid d.json and a symlink a.json.
+	// Commit valid d.json and a symlink a.json (120000 via index so Windows runners without symlink privilege still test T transitions).
 	_ = os.WriteFile(filepath.Join(repo, "d.json"), []byte(`{"ok":true}`+"\n"), 0o644)
-	_ = os.Symlink("/nonexistent/target", filepath.Join(repo, "a.json"))
-	runGit(t, repo, nil, "add", ".")
+	symTarget := filepath.Join(t.TempDir(), "sym-target")
+	if err := os.WriteFile(symTarget, []byte("/nonexistent/target"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symOID := runGit(t, repo, nil, "hash-object", "-w", symTarget)
+	runGit(t, repo, nil, "add", "d.json")
+	runGit(t, repo, nil, "update-index", "--add", "--cacheinfo", "120000,"+symOID+",a.json")
 	runGit(t, repo, nil, "commit", "-m", "chore: base")
 	goodBlob := runGit(t, repo, nil, "rev-parse", "HEAD:d.json")
 
