@@ -1,0 +1,44 @@
+# xiezhi 受控 Lefthook 模板（templates/lefthook.yml）
+#
+# 占位符由 xzhi init/sync 依据受信任安装清单替换为绝对路径；仓库内禁止硬编码
+# 本机包管理器前缀、个人 HOME 或任何绝对安装路径。占位符清单：
+#   <trusted-xzhi>                受信任 xzhi 可执行文件绝对路径（经稳定启动器/信任根核验）
+#   <trusted-config>              受信任配置 YAML/JSON 绝对路径
+#   <trusted-gitleaks>            受信任 gitleaks 可执行文件绝对路径
+#   <trusted-gitleaks-sha256>     gitleaks 可执行文件 SHA-256（小写十六进制）
+#   <trusted-gitleaks-config>     受信任 gitleaks TOML 配置绝对路径
+#   <trusted-gitleaks-ignore>     受信任 gitleaks 忽略文件绝对路径
+#
+# 实测基准：gitleaks 8.30.1、lefthook 2.3.3、xzhi Phase 0。
+#
+# 命令转义约定（P1-1）：
+#   - 外层 YAML 命令统一使用单引号（避免双引号内 `$`/反斜杠被 YAML 解释）；
+#   - 绝对路径占位符统一使用双引号包裹，确保路径含空格时仍作为单个参数传递；
+#   - `{1}` 保持裸写，由 Lefthook 自动转义含空格的提交信息文件路径。
+#
+# 已知缺口与纵深兜底（lefthook 2.3.3）：
+#   Lefthook 2.3.3 在 pre-commit 默认使用 `git diff --cached --diff-filter=ACMRD`
+#   （不含 `T`），因此纯类型变更（type change，`T`）提交会跳过 pre-commit。
+#   建议在 `xzhi init` 生成的受控包装层显式改用 `lefthook run --force pre-commit`
+#   （或由稳定启动器强制触发），同时保留 pre-push 与受保护 CI 检查作为纵深兜底。
+
+pre-commit:
+  commands:
+    xzhi-pre-commit:
+      run: '"<trusted-xzhi>" check --stage=pre-commit --config "<trusted-config>" --gitleaks-bin "<trusted-gitleaks>" --gitleaks-sha256 "<trusted-gitleaks-sha256>" --gitleaks-config "<trusted-gitleaks-config>" --gitleaks-ignore "<trusted-gitleaks-ignore>"'
+
+commit-msg:
+  commands:
+    xzhi-commit-msg:
+      run: '"<trusted-xzhi>" check --stage=commit-msg --config "<trusted-config>" --msg-file {1}'
+
+pre-push:
+  commands:
+    xzhi-pre-push:
+      # 关键：必须显式配置 use_stdin: true。
+      # 实测 lefthook 2.3.3 若不配置该字段，Git 传给 pre-push 的 stdin
+      # （每组 "<local ref> <local oid> <remote ref> <remote oid>"）不会被转发给命令，
+      # xzhi 收到空输入后按协议返回 PASS（reason=no_refs_to_push, rc=0），
+      # 导致 pre-push 门禁假放行（静默假绿）。因此这里必须开启 stdin 透传。
+      use_stdin: true
+      run: '"<trusted-xzhi>" check --stage=pre-push --config "<trusted-config>"'

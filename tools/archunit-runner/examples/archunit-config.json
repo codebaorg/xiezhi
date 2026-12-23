@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "base_package": "com.example.app",
+  "domain_packages": ["com.example.app.domain"],
+  "service_packages": ["com.example.app.service"],
+  "infra_packages": ["com.example.app.infra"],
+  "forbidden_domain_imports": ["com.example.app.service", "com.example.app.infra"],
+  "check_cycles": true
+}

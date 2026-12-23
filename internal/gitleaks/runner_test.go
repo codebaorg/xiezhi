@@ -1,0 +1,322 @@
+package gitleaks
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"xiezhi/internal/executil"
+	"xiezhi/internal/gitstate"
+	"xiezhi/internal/verdict"
+)
+
+func makeStub(t *testing.T, script string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "gitleaks-stub")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func makeFakeSnap(t *testing.T) *gitstate.IndexSnapshot {
+	t.Helper()
+	repo := t.TempDir()
+	idx := filepath.Join(t.TempDir(), "frozen-index")
+	if err := os.WriteFile(idx, []byte("idx"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return &gitstate.IndexSnapshot{
+		GitBin:          "/usr/bin/git",
+		RepoRoot:        repo,
+		GitDir:          filepath.Join(repo, ".git"),
+		FrozenIndexPath: idx,
+		Entries:         []gitstate.DiffEntry{{Status: "A", NewPath: "a.txt"}},
+	}
+}
+
+func makeTrustedFiles(t *testing.T) (cfg, ign string) {
+	t.Helper()
+	d := t.TempDir()
+	cfg = filepath.Join(d, "gitleaks.toml")
+	ign = filepath.Join(d, "gitleaks.ignore")
+	_ = os.WriteFile(cfg, []byte("# trusted\n"), 0o600)
+	_ = os.WriteFile(ign, []byte(""), 0o600)
+	return cfg, ign
+}
+
+func TestScanStagedStatusMatrixAndStrictRedaction(t *testing.T) {
+	cfg, ign := makeTrustedFiles(t)
+	marker := "SYNTH_SECRET_MARKER_987654"
+
+	cases := []struct {
+		name   string
+		script string
+		want   verdict.Status
+	}{
+		{"clean exit 0", `printf '[]'; exit 0`, verdict.StatusPass},
+		{"violation exit 42", `printf '[{"RuleID":"` + marker + `","StartLine":7,"File":"src/` + marker + `.txt","Secret":"` + marker + `","Match":"` + marker + `","Message":"` + marker + `"}]'; exit 42`, verdict.StatusViolation},
+		{"exit 42 with [null]", `printf '[null]'; exit 42`, verdict.StatusError},
+		{"exit 42 with [{}]", `printf '[{}]'; exit 42`, verdict.StatusError},
+		{"exit 42 with StartLine null", `printf '[{"RuleID":"generic-api-key","StartLine":null,"File":"a.java"}]'; exit 42`, verdict.StatusError},
+		{"exit 1 partial error", `printf '[{"RuleID":"generic-api-key","StartLine":1,"File":"a.java","Secret":"` + marker + `"}]'; exit 1`, verdict.StatusError},
+		{"exit 0 with findings", `printf '[{"RuleID":"r","StartLine":1,"File":"a.java"}]'; exit 0`, verdict.StatusError},
+		{"exit 42 empty report", `printf '[]'; exit 42`, verdict.StatusError},
+		{"null report", `printf 'null'; exit 0`, verdict.StatusError},
+		{"invalid json", `printf '{bad'; exit 0`, verdict.StatusError},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := makeFakeSnap(t)
+			stub := makeStub(t, tc.script)
+			res := ScanStaged(context.Background(), executil.SystemRunner{}, snap, Options{
+				BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign,
+			})
+			if res.Status != tc.want {
+				t.Fatalf("got status=%s (reason=%s), want %s", res.Status, res.Reason, tc.want)
+			}
+			// Also note: exit 1 must NOT attach partial findings.
+			if tc.name == "exit 1 partial error" && len(res.Findings) != 0 {
+				t.Fatalf("exit 1 must not emit partial findings, got %+v", res.Findings)
+			}
+			b, _ := json.Marshal(res)
+			if strings.Contains(string(b), marker) {
+				t.Fatalf("raw secret marker leaked in output: %s", b)
+			}
+		})
+	}
+}
+
+func TestScanStagedMissingBinaryAndDigestAndUnapprovedIgnore(t *testing.T) {
+	cfg, ign := makeTrustedFiles(t)
+	snap := makeFakeSnap(t)
+
+	if res := ScanStaged(context.Background(), executil.SystemRunner{}, snap, Options{ConfigPath: cfg, IgnorePath: ign}); res.Status != verdict.StatusUncovered {
+		t.Fatalf("expected UNCOVERED for unconfigured binary, got %+v", res)
+	}
+	stub := makeStub(t, `printf '[]'; exit 0`)
+	if res := ScanStaged(context.Background(), executil.SystemRunner{}, snap, Options{
+		BinaryPath: stub, ExpectedBinarySHA256: strings.Repeat("0", 64), ConfigPath: cfg, IgnorePath: ign,
+	}); res.Status != verdict.StatusError {
+		t.Fatalf("expected ERROR for digest mismatch, got %+v", res)
+	}
+
+	raw, _ := os.ReadFile(stub)
+	sum := sha256.Sum256(raw)
+	// Symlink .gitleaksignore => UNCOVERED.
+	outsideIgn := filepath.Join(t.TempDir(), "ign")
+	_ = os.WriteFile(outsideIgn, []byte("x"), 0o644)
+	_ = os.Symlink(outsideIgn, filepath.Join(snap.RepoRoot, ".gitleaksignore"))
+	res := ScanStaged(context.Background(), executil.SystemRunner{}, snap, Options{
+		BinaryPath: stub, ExpectedBinarySHA256: hex.EncodeToString(sum[:]), ConfigPath: cfg, IgnorePath: ign,
+	})
+	if res.Status != verdict.StatusUncovered || !res.UnapprovedIgnoreFileDetected {
+		t.Fatalf("expected unapproved symlink ignore detection, got %+v", res)
+	}
+}
+
+func TestScanStagedSanitizesEnvAndSetsNoReplace(t *testing.T) {
+	cfg, ign := makeTrustedFiles(t)
+	snap := makeFakeSnap(t)
+	outEnv := filepath.Join(t.TempDir(), "captured.txt")
+	stub := makeStub(t, `env > "`+outEnv+`"; printf '[]'; exit 0`)
+
+	t.Setenv("GITLEAKS_CONFIG", "/evil/config.toml")
+	t.Setenv("GIT_CONFIG_PARAMETERS", "evil=1")
+
+	res := ScanStaged(context.Background(), executil.SystemRunner{}, snap, Options{
+		BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign,
+	})
+	if res.Status != verdict.StatusPass {
+		t.Fatalf("unexpected status: %+v", res)
+	}
+	envBytes, _ := os.ReadFile(outEnv)
+	envStr := string(envBytes)
+	if strings.Contains(envStr, "/evil/config.toml") || strings.Contains(envStr, "GIT_CONFIG_PARAMETERS") {
+		t.Fatalf("dirty env leaked to gitleaks: %s", envStr)
+	}
+	if !strings.Contains(envStr, "GIT_NO_REPLACE_OBJECTS=1") || !strings.Contains(envStr, "GIT_OPTIONAL_LOCKS=0") {
+		t.Fatalf("missing GIT_NO_REPLACE_OBJECTS/GIT_OPTIONAL_LOCKS in env: %s", envStr)
+	}
+}
+
+func TestScanStagedStderrGitErrorNeverFalsePass(t *testing.T) {
+	cfg, ign := makeTrustedFiles(t)
+	marker := "SYNTH_STDERR_MARKER_314159"
+
+	cases := []struct {
+		name       string
+		stderr     string
+		wantStatus verdict.Status
+		wantReason string
+	}{
+		{
+			name:       "ANSI ERR git error with exit 0 is ERROR",
+			stderr:     `\033[31mERR\033[0m \033[1m[git] git: error: xcrun_db ` + marker + ` EPERM\033[0m\n`,
+			wantStatus: verdict.StatusError,
+			wantReason: "gitleaks_git_subprocess_error",
+		},
+		{
+			name:       "plain ERR git error is ERROR",
+			stderr:     `ERR [git] git: error: ` + marker + "\n",
+			wantStatus: verdict.StatusError,
+			wantReason: "gitleaks_git_subprocess_error",
+		},
+		{
+			name:       "tab-prefixed ERR is ERROR",
+			stderr:     "\tERR something failed " + marker + "\n",
+			wantStatus: verdict.StatusError,
+			wantReason: "gitleaks_git_subprocess_error",
+		},
+		{
+			name:       "FTL is ERROR",
+			stderr:     "12:38PM FTL failed to scan " + marker + "\n",
+			wantStatus: verdict.StatusError,
+			wantReason: "gitleaks_git_subprocess_error",
+		},
+		{
+			name:       "normal INF logs are PASS",
+			stderr:     "12:38PM INF 0 commits scanned.\n12:38PM INF scanned ~29 bytes\n",
+			wantStatus: verdict.StatusPass,
+			wantReason: "clean",
+		},
+		{
+			name:       "normal INF and WRN leaks found are PASS",
+			stderr:     "12:38PM INF 1 commits scanned.\n12:38PM WRN leaks found: 0\n",
+			wantStatus: verdict.StatusPass,
+			wantReason: "clean",
+		},
+		{
+			name:       "INF log body containing ERROR and ERR substrings is PASS",
+			stderr:     "12:38PM INF scanned ERROR bytes with ERR foo and ERRORX " + marker + "\n",
+			wantStatus: verdict.StatusPass,
+			wantReason: "clean",
+		},
+		{
+			name:       "INF log body ending with ERR substring is PASS",
+			stderr:     "12:38PM INF upstream said ERR something " + marker + "\n",
+			wantStatus: verdict.StatusPass,
+			wantReason: "clean",
+		},
+		{
+			name:       "timestamp ERR line is ERROR",
+			stderr:     "12:38PM ERR failed to scan " + marker + "\n",
+			wantStatus: verdict.StatusError,
+			wantReason: "gitleaks_git_subprocess_error",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := makeFakeSnap(t)
+			// Use printf so ANSI bytes are emitted literally and stdout is an empty report.
+			script := `printf '` + tc.stderr + `' >&2; printf '[]'; exit 0`
+			stub := makeStub(t, script)
+			res := ScanStaged(context.Background(), executil.SystemRunner{}, snap, Options{
+				BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign,
+			})
+			if res.Status != tc.wantStatus {
+				t.Fatalf("got status=%s reason=%q, want status=%s", res.Status, res.Reason, tc.wantStatus)
+			}
+			if res.Reason != tc.wantReason {
+				t.Fatalf("got reason=%q, want %q", res.Reason, tc.wantReason)
+			}
+			if strings.Contains(res.Reason, marker) || strings.Contains(res.Reason, "ERR") || strings.Contains(res.Reason, "git: error") {
+				t.Fatalf("raw stderr leaked into reason: %q", res.Reason)
+			}
+			b, _ := json.Marshal(res)
+			if strings.Contains(string(b), marker) || strings.Contains(string(b), "ERR [git]") || strings.Contains(string(b), "git: error") {
+				t.Fatalf("raw stderr leaked into ScanResult output: %s", b)
+			}
+		})
+	}
+}
+
+type fixedRunner struct {
+	res executil.Result
+	err error
+}
+
+func (f fixedRunner) Run(_ context.Context, _ executil.Spec) (executil.Result, error) {
+	return f.res, f.err
+}
+
+func TestScanStagedTruncatedStderrReturnsDedicatedErrorReason(t *testing.T) {
+	cfg, ign := makeTrustedFiles(t)
+	snap := makeFakeSnap(t)
+	stub := makeStub(t, `exit 0`)
+	marker := "SYNTH_TRUNCATED_STDERR_MARKER_271828"
+
+	res := ScanStaged(context.Background(), fixedRunner{res: executil.Result{
+		Stdout:          []byte("[]"),
+		Stderr:          []byte("12:38PM ERR " + marker),
+		StderrTruncated: true,
+		ExitCode:        0,
+	}}, snap, Options{BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign})
+
+	if res.Status != verdict.StatusError {
+		t.Fatalf("got status=%s, want ERROR", res.Status)
+	}
+	if res.Reason != "gitleaks_stderr_truncated" {
+		t.Fatalf("got reason=%q, want gitleaks_stderr_truncated", res.Reason)
+	}
+	b, _ := json.Marshal(res)
+	if strings.Contains(string(b), marker) || strings.Contains(res.Reason, marker) {
+		t.Fatalf("raw stderr leaked into output: %s", b)
+	}
+}
+
+func TestScanStagedArgsNoColorAndIgnoreGitleaksAllow(t *testing.T) {
+	cfg, ign := makeTrustedFiles(t)
+
+	run := func(t *testing.T, ignoreAllow bool) []string {
+		t.Helper()
+		snap := makeFakeSnap(t)
+		argsFile := filepath.Join(t.TempDir(), "args.txt")
+		stub := makeStub(t, `printf '%s\n' "$@" > "`+argsFile+`"; printf '[]'; exit 0`)
+		res := ScanStaged(context.Background(), executil.SystemRunner{}, snap, Options{
+			BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign, IgnoreGitleaksAllow: ignoreAllow,
+		})
+		if res.Status != verdict.StatusPass {
+			t.Fatalf("unexpected status: %+v", res)
+		}
+		raw, err := os.ReadFile(argsFile)
+		if err != nil {
+			t.Fatalf("read captured args: %v", err)
+		}
+		return strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	}
+
+	contains := func(args []string, want string) bool {
+		for _, a := range args {
+			if a == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	argsDefault := run(t, false)
+	if !contains(argsDefault, "--no-color") {
+		t.Fatalf("args missing --no-color: %v", argsDefault)
+	}
+	if !contains(argsDefault, "--no-banner") {
+		t.Fatalf("args missing --no-banner: %v", argsDefault)
+	}
+	if contains(argsDefault, "--ignore-gitleaks-allow") {
+		t.Fatalf("--ignore-gitleaks-allow must be absent when option is false: %v", argsDefault)
+	}
+
+	argsIgnoreAllowed := run(t, true)
+	if !contains(argsIgnoreAllowed, "--no-color") {
+		t.Fatalf("args missing --no-color with IgnoreGitleaksAllow: %v", argsIgnoreAllowed)
+	}
+	if !contains(argsIgnoreAllowed, "--ignore-gitleaks-allow") {
+		t.Fatalf("args missing --ignore-gitleaks-allow: %v", argsIgnoreAllowed)
+	}
+}
