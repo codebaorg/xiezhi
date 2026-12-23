@@ -334,6 +334,13 @@ type SwitchResult struct {
 	CurrentLink     string `json:"current_link"`
 }
 
+// ResolvePackDir resolves a rules pack directory, allowing only a controlled
+// `<root>/current` symlink pointing strictly into `<root>/releases/<ver>` on
+// Unix while rejecting all other symlinks/reparse points.
+func ResolvePackDir(dir string) (string, error) {
+	return resolvePackDir(dir, "")
+}
+
 // ResolveRulesPack verifies a rules pack directory against rules-manifest.json
 // and checks min_xzhi_version compatibility with currentXzhiVersion.
 func ResolveRulesPack(dir, currentXzhiVersion string) (Pack, error) {

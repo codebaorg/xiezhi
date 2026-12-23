@@ -1,0 +1,248 @@
+name: windows-rules-smoke
+
+on:
+  workflow_dispatch:
+    inputs:
+      runtime_tag:
+        description: "xiezhi runtime release tag"
+        required: false
+        default: "v0.3.0"
+      rules_tag:
+        description: "xzhi-rules release tag"
+        required: false
+        default: "v2026.12.1"
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Run Windows end-to-end xzhi-rules smoke test
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNTIME_TAG: ${{ inputs.runtime_tag || 'v0.3.0' }}
+          RULES_TAG: ${{ inputs.rules_tag || 'v2026.12.1' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $runtimeVer = $env:RUNTIME_TAG.TrimStart("v")
+          $rulesVer = $env:RULES_TAG.TrimStart("v")
+          $base = Join-Path $env:RUNNER_TEMP "xzhi 规则烟测"
+          if (Test-Path -LiteralPath $base) {
+            Remove-Item -LiteralPath $base -Recurse -Force
+          }
+          $dl = Join-Path $base "dl"
+          New-Item -ItemType Directory -Path $dl -Force | Out-Null
+
+          $runtimeName = "xzhi-runtime-$runtimeVer-windows-amd64.zip"
+          $rulesName = "xzhi-rules-$rulesVer.tar.gz"
+          gh release download $env:RUNTIME_TAG --repo codebaorg/xiezhi --pattern "$runtimeName*" --dir $dl
+          if ($LASTEXITCODE -ne 0) { throw "download runtime failed: $LASTEXITCODE" }
+          gh release download $env:RULES_TAG --repo codebaorg/xzhi-rules --pattern "$rulesName*" --dir $dl
+          if ($LASTEXITCODE -ne 0) { throw "download rules failed: $LASTEXITCODE" }
+
+          function Assert-ShaFile([string]$ArchivePath, [string]$ShaPath, [string]$ExpectedName) {
+            $bytes = [System.IO.File]::ReadAllBytes($ShaPath)
+            if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+              throw "$ShaPath must not contain UTF-8 BOM"
+            }
+            $txt = [System.Text.Encoding]::UTF8.GetString($bytes)
+            if ($txt.Contains("`r")) { throw "$ShaPath must use LF only" }
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $ArchivePath).Hash.ToLowerInvariant()
+            $want = "$actual  $ExpectedName`n"
+            if ($txt -cne $want) { throw "sha mismatch for ${ExpectedName}: got '$txt' want '$want'" }
+          }
+
+          $runtimeZip = Join-Path $dl $runtimeName
+          $rulesTar = Join-Path $dl $rulesName
+          $rulesSha = "$rulesTar.sha256"
+          Assert-ShaFile $runtimeZip "$runtimeZip.sha256" $runtimeName
+          Assert-ShaFile $rulesTar $rulesSha $rulesName
+          Write-Host "PASS: Official SHA-256 checksums verified"
+
+          # Unpack runtime bundle and rewrite manifest.json paths to smoke dir
+          $optDir = Join-Path $base "opt 烟测"
+          New-Item -ItemType Directory -Path $optDir -Force | Out-Null
+          Expand-Archive -LiteralPath $runtimeZip -DestinationPath $optDir -Force
+          $bundleDir = Join-Path $optDir "xzhi-runtime-$runtimeVer-windows-amd64"
+          $xzhi = Join-Path $bundleDir "bin\xzhi.exe"
+          $launcher = Join-Path $bundleDir "bin\xzhi-launcher.exe"
+          $manifestPath = Join-Path $bundleDir "manifest.json"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          $rawM = [System.IO.File]::ReadAllText($manifestPath, $utf8NoBom)
+          $mObj = $rawM | ConvertFrom-Json
+          $newTools = [ordered]@{}
+          foreach ($prop in $mObj.tools.PSObject.Properties) {
+            $rel = ($prop.Value.path -replace '^.*\\releases\\[^\\]+\\', '')
+            $newTools[$prop.Name] = [ordered]@{
+              version = $prop.Value.version
+              path = (Join-Path $bundleDir $rel)
+              sha256 = $prop.Value.sha256
+            }
+          }
+          $rewritten = ([ordered]@{ schema_version = 1; tools = $newTools } | ConvertTo-Json -Depth 5).Replace("`r`n", "`n") + "`n"
+          [System.IO.File]::WriteAllText($manifestPath, $rewritten, $utf8NoBom)
+
+          $docRaw = & $launcher doctor --manifest $manifestPath --json
+          if ($LASTEXITCODE -ne 0) { throw "doctor failed: $LASTEXITCODE" }
+          $doc = $docRaw | ConvertFrom-Json
+          if ($doc.manifest.status -cne "OK") { throw "manifest status not OK: $docRaw" }
+          $jreTool = $doc.tools | Where-Object { $_.name -ceq "jre21" }
+          if (-not $jreTool -or $jreTool.status -cne "OK") { throw "jre21 status not OK: $docRaw" }
+          Write-Host "PASS: Runtime bundle extracted in CJK+space path, manifest=OK, jre21=OK"
+
+          # Rules pack lifecycle (Windows state.json, NO directory symlinks)
+          $rulesRoot = Join-Path $base "rules root"
+          New-Item -ItemType Directory -Path $rulesRoot -Force | Out-Null
+          $rulesHex = (Get-FileHash -Algorithm SHA256 -LiteralPath $rulesTar).Hash.ToLowerInvariant()
+          & $launcher rules install --archive $rulesTar --sha256 $rulesHex --root $rulesRoot --dry-run --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "rules install dry-run failed: $LASTEXITCODE" }
+          if (Test-Path -LiteralPath (Join-Path $rulesRoot "releases")) { throw "rules dry-run must not write" }
+
+          $instRaw = & $launcher rules install --archive $rulesTar --sha256-file $rulesSha --root $rulesRoot --activate --json
+          if ($LASTEXITCODE -ne 0) { throw "rules install activate failed: $LASTEXITCODE ($instRaw)" }
+          $inst = $instRaw | ConvertFrom-Json
+          if ($inst.status -cne "ok" -or $inst.rules_version -cne $rulesVer -or -not $inst.activated) {
+            throw "unexpected rules install result: $instRaw"
+          }
+          $packReal = Join-Path $rulesRoot "releases\$rulesVer"
+          $verRaw = & $launcher rules verify --pack $packReal --base-dir $rulesRoot --json
+          if ($LASTEXITCODE -ne 0) { throw "rules verify failed: $LASTEXITCODE ($verRaw)" }
+          $v1Sha = ($verRaw | ConvertFrom-Json).manifest_sha256
+
+          # Build synthetic v2026.12.2 archive via Python tarfile to test A->B->B->rollback
+          $v2Tar = Join-Path $base "xzhi-rules-2026.12.2.tar.gz"
+          $pyScript = @"
+          import hashlib, json, tarfile
+          from pathlib import Path
+          src_tar = Path(r"$rulesTar")
+          out_dir = Path(r"$base") / "v2-src"
+          with tarfile.open(src_tar, "r:gz") as tf:
+              tf.extractall(out_dir, filter="data")
+          vdir = out_dir / "xzhi-rules-$rulesVer"
+          rm_p = vdir / "rules-manifest.json"
+          rm = json.loads(rm_p.read_text(encoding="utf-8"))
+          rm["rules_version"] = "2026.12.2"
+          rm_p.write_text(json.dumps(rm, indent=2) + "\n", encoding="utf-8")
+          out_tar = Path(r"$v2Tar")
+          with tarfile.open(out_tar, "w:gz") as tf:
+              for p in sorted(vdir.rglob("*")):
+                  if p.is_file():
+                      tf.add(p, arcname=p.relative_to(vdir).as_posix(), recursive=False)
+          print(hashlib.sha256(out_tar.read_bytes()).hexdigest())
+          "@
+          $v2Sha = (python -c $pyScript).Trim()
+          if ($LASTEXITCODE -ne 0 -or $v2Sha.Length -ne 64) { throw "failed building synthetic v2 archive: $v2Sha" }
+
+          & $launcher rules install --archive $v2Tar --sha256 $v2Sha --root $rulesRoot --activate --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "rules install v2 failed: $LASTEXITCODE" }
+          & $launcher rules switch --root $rulesRoot --version "2026.12.2" --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "rules re-switch v2 failed: $LASTEXITCODE" }
+          $li = (& $launcher rules list --root $rulesRoot --json) | ConvertFrom-Json
+          if ($li.current_version -cne "2026.12.2" -or $li.previous_version -cne $rulesVer) {
+            throw "unexpected rules list after B->B: $($li | ConvertTo-Json -Compress)"
+          }
+          $stateItem = Get-Item -LiteralPath (Join-Path $rulesRoot "state.json") -Force
+          if ($stateItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "state.json must not be a reparse point"
+          }
+          $rb = (& $launcher rules rollback --root $rulesRoot --json) | ConvertFrom-Json
+          if ($rb.version -cne $rulesVer) { throw "rollback failed: $($rb | ConvertTo-Json -Compress)" }
+          $li2 = (& $launcher rules list --root $rulesRoot --json) | ConvertFrom-Json
+          if ($li2.current_version -cne $rulesVer -or $li2.previous_version -cne "2026.12.2") {
+            throw "unexpected rules list after rollback: $($li2 | ConvertTo-Json -Compress)"
+          }
+
+          # Unlisted extra file must be rejected (exit 2)
+          $tamperDir = Join-Path $base "tamper-pack"
+          Copy-Item -LiteralPath $packReal -Destination $tamperDir -Recurse -Force
+          [System.IO.File]::WriteAllText((Join-Path $tamperDir "evil-extra.xml"), "<evil/>", $utf8NoBom)
+          & $launcher rules verify --pack $tamperDir --json | Out-Null
+          if ($LASTEXITCODE -ne 2) { throw "expected exit 2 for extra file, got $LASTEXITCODE" }
+          Write-Host "PASS: Windows rulespack state.json lifecycle (A->B->B->rollback) & extra-file reject"
+
+          # new --apply + git init
+          $repo = Join-Path $base "sample repo"
+          & $launcher new --apply --out $repo --name smoke --group-id com.example.smoke
+          if ($LASTEXITCODE -ne 0) { throw "new --apply failed: $LASTEXITCODE" }
+          git init -b main $repo | Out-Null
+          git -C $repo config user.name smoke
+          git -C $repo config user.email smoke@example.com
+
+          # sync full lifecycle
+          $agentsPath = Join-Path $repo "AGENTS.md"
+          $manual = "# Manual Team Notes`n`nKeep me intact.`n"
+          [System.IO.File]::WriteAllText($agentsPath, $manual, $utf8NoBom)
+          & $launcher sync --repo $repo --source $packReal --dry-run --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "sync dry-run failed: $LASTEXITCODE" }
+          if ([System.IO.File]::ReadAllText($agentsPath, $utf8NoBom) -cne $manual) { throw "sync dry-run modified AGENTS.md" }
+          & $launcher sync --repo $repo --source $packReal --apply --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "sync apply 1 failed: $LASTEXITCODE" }
+          $s2 = (& $launcher sync --repo $repo --source $packReal --apply --json) | ConvertFrom-Json
+          if ($s2.changed -ne $false) { throw "sync apply 2 not idempotent" }
+          & $launcher sync --repo $repo --source $packReal --check --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "sync check clean failed: $LASTEXITCODE" }
+          $syncedText = [System.IO.File]::ReadAllText($agentsPath, $utf8NoBom)
+          $lines = $syncedText -split "`n"
+          $drifted = $false
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($i -gt 4 -and $lines[$i].Trim() -ne "" -and $lines[$i] -notmatch "<!--|xzhi:begin|xzhi:end") {
+              $lines[$i] = $lines[$i] + " [drift]"
+              $drifted = $true
+              break
+            }
+          }
+          if (-not $drifted) { throw "could not inject drift line" }
+          [System.IO.File]::WriteAllText($agentsPath, ($lines -join "`n"), $utf8NoBom)
+          & $launcher sync --repo $repo --source $packReal --check --json | Out-Null
+          if ($LASTEXITCODE -ne 1) { throw "expected sync drift rc=1, got $LASTEXITCODE" }
+          [System.IO.File]::WriteAllText($agentsPath, $syncedText, $utf8NoBom)
+          & $launcher sync --repo $repo --source $packReal --uninstall --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "sync uninstall failed: $LASTEXITCODE" }
+          if ([System.IO.File]::ReadAllText($agentsPath, $utf8NoBom) -cne $manual) { throw "sync uninstall did not preserve manual AGENTS.md" }
+          Write-Host "PASS: Windows sync lifecycle (dry-run -> apply -> idempotent -> check=0 -> drift=1 -> uninstall)"
+
+          # fix with real spotless-cli.jar + Windows JRE 21 + xzhi-rules eclipse-formatter.xml
+          $messyRel = "smoke-domain/src/main/java/com/example/smoke/domain/MessySample.java"
+          $messyPath = Join-Path $repo ($messyRel.Replace("/", "\"))
+          New-Item -ItemType Directory -Path (Split-Path -Parent $messyPath) -Force | Out-Null
+          $messySrc = "package com.example.smoke.domain;`nimport java.util.List;`nimport java.util.Map;`npublic class MessySample{public String   hello(String a){return `"hi `"+a;}}`n"
+          [System.IO.File]::WriteAllText($messyPath, $messySrc, $utf8NoBom)
+          & $launcher fix --repo $repo --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --dry-run --json | Out-Null
+          if ($LASTEXITCODE -ne 1) { throw "expected fix dry-run rc=1, got $LASTEXITCODE" }
+          if ([System.IO.File]::ReadAllText($messyPath, $utf8NoBom) -cne $messySrc) { throw "fix dry-run modified file" }
+          & $launcher fix --repo $repo --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --apply --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "fix apply failed: $LASTEXITCODE" }
+          $fixedSrc = [System.IO.File]::ReadAllText($messyPath, $utf8NoBom)
+          if ($fixedSrc.Contains("java.util.List") -or $fixedSrc.Contains("java.util.Map")) { throw "fix did not remove unused imports: $fixedSrc" }
+          & $launcher fix --repo $repo --files $messyRel --rules-pack $packReal --rules-version $rulesVer --rules-sha256 $v1Sha --remove-unused-imports --dry-run --json | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "expected fix re-check rc=0, got $LASTEXITCODE" }
+          Write-Host "PASS: Windows fix (real spotless-cli.jar + JRE 21 + eclipse-formatter.xml)"
+
+          # pre-push stdin zero-copy pass-through & secret detection via xzhi-launcher.exe
+          git -C $repo add -A
+          git -C $repo commit -m "chore: initial clean commit" | Out-Null
+          $oid1 = (git -C $repo rev-parse HEAD).Trim()
+          $zeroOid = "0" * 40
+          $cleanOut = ("refs/heads/main $oid1 refs/heads/main $zeroOid`n") | & $launcher check --stage=pre-push --repo $repo --json
+          if ($LASTEXITCODE -ne 0) { throw "clean pre-push failed: rc=$LASTEXITCODE out=$cleanOut" }
+          if (($cleanOut | ConvertFrom-Json).gate_status -cne "PASS") { throw "clean pre-push not PASS: $cleanOut" }
+
+          $fakeKey = "AKIA" + "IOSFODNN7EXAMPLE"
+          [System.IO.File]::WriteAllText((Join-Path $repo "leak.txt"), "aws_access_key_id = $fakeKey`n", $utf8NoBom)
+          git -C $repo add leak.txt
+          git -C $repo commit -m "feat: add sample key" | Out-Null
+          $oid2 = (git -C $repo rev-parse HEAD).Trim()
+          $badOut = ("refs/heads/main $oid2 refs/heads/main $oid1`n") | & $launcher check --stage=pre-push --repo $repo --json
+          if ($LASTEXITCODE -ne 0) { throw "warn-level pre-push returned unexpected rc=$LASTEXITCODE out=$badOut" }
+          $badJson = $badOut | ConvertFrom-Json
+          $chk = $badJson.checks[0]
+          if ($chk.status -cne "VIOLATION" -or -not $chk.matches_head -or $chk.findings[0].rule_id -cne "secret-access-key" -or -not $chk.findings[0].redacted) {
+            throw "expected redacted secret-access-key VIOLATION on pre-push, got: $badOut"
+          }
+          Write-Host "PASS: Windows xzhi-launcher pre-push stdin pass-through & redacted secret detection"
+          Write-Host "ALL WINDOWS END-TO-END XZHI-RULES SMOKE CHECKS PASSED!"

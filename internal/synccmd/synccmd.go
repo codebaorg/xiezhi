@@ -359,7 +359,8 @@ func Run(ctx context.Context, opts Options) Result {
 	// Uninstall can run with or without --source; when --source is provided,
 	// we still verify it strictly (manifest, symlinks, schema).
 	if opts.Source != "" || mode != ModeUninstall {
-		sourceDir, code = resolveSourceDir(opts.Source)
+		var requireManifest bool
+		sourceDir, requireManifest, code = resolveSourceDir(opts.Source)
 		if code != "" {
 			res.Errors = append(res.Errors, code)
 			return res
@@ -377,6 +378,10 @@ func Run(ctx context.Context, opts Options) Result {
 		mf, code = loadAndVerifyManifest(sourceRoot, opts.XzhiVersion)
 		if code != "" {
 			res.Errors = append(res.Errors, code)
+			return res
+		}
+		if requireManifest && !mf.verified {
+			res.Errors = append(res.Errors, "source_manifest_required")
 			return res
 		}
 		res.ManifestVerified = mf.verified
@@ -812,32 +817,45 @@ func resolveRepoRoot(ctx context.Context, repo string) (string, string) {
 	return realTop, ""
 }
 
-func resolveSourceDir(source string) (string, string) {
+func resolveSourceDir(source string) (string, bool, string) {
 	if source == "" {
-		return "", "source_required"
+		return "", false, "source_required"
 	}
 	if !validInputPathRaw(source) {
-		return "", "source_path_invalid"
+		return "", false, "source_path_invalid"
 	}
 	abs, err := filepath.Abs(source)
 	if err != nil {
-		return "", "source_path_invalid"
+		return "", false, "source_path_invalid"
 	}
 	lfi, err := os.Lstat(abs)
 	if err != nil {
-		return "", "source_not_found"
+		return "", false, "source_not_found"
 	}
-	if lfi.Mode()&os.ModeSymlink != 0 {
-		return "", "source_symlink_rejected"
+	requireManifest := false
+	if safeio.IsReparsePoint(lfi) {
+		resolved, rErr := rulespack.ResolvePackDir(abs)
+		if rErr != nil {
+			return "", false, "source_symlink_rejected"
+		}
+		abs = resolved
+		requireManifest = true
+		lfi, err = os.Lstat(abs)
+		if err != nil {
+			return "", false, "source_not_found"
+		}
+		if safeio.IsReparsePoint(lfi) {
+			return "", false, "source_symlink_rejected"
+		}
 	}
 	if !lfi.IsDir() {
-		return "", "source_not_directory"
+		return "", false, "source_not_directory"
 	}
 	real, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		return "", "source_not_found"
+		return "", false, "source_not_found"
 	}
-	return real, ""
+	return real, requireManifest, ""
 }
 
 // validInputPathRaw rejects empty paths, invalid UTF-8, control characters,

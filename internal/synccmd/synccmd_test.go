@@ -960,6 +960,62 @@ func TestManifestMinXzhiVersionCheck(t *testing.T) {
 	}
 }
 
+func TestResolveSourceDirControlledCurrentSymlink(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestGitRepo(t)
+	rulesRoot := t.TempDir()
+	relDir := filepath.Join(rulesRoot, "releases", "2026.12.1")
+	blockContent := "## Smoke Rule\nUse strict checks.\n"
+	writeTestFile(t, relDir, "sync/AGENTS.block.md", blockContent, 0o644)
+	writeTestFile(t, relDir, "mcp/catalog.json", "{\n  \"schema_version\": 1,\n  \"servers\": []\n}\n", 0o644)
+	buildTestManifest(t, relDir, "2026.12.1", []string{"sync/AGENTS.block.md", "mcp/catalog.json"})
+
+	// 1. Controlled <rulesRoot>/current -> releases/2026.12.1 must be accepted.
+	currentLink := filepath.Join(rulesRoot, "current")
+	if err := os.Symlink(filepath.Join("releases", "2026.12.1"), currentLink); err != nil {
+		t.Fatal(err)
+	}
+	res := Run(ctx, Options{Repo: repo, Source: currentLink, Client: ClientAll, Mode: ModeDryRun, XzhiVersion: "0.3.0"})
+	if res.ExitCode != 0 || !res.ManifestVerified || res.SourceVersion != "2026.12.1" {
+		t.Fatalf("expected controlled current symlink accepted, got %+v", res)
+	}
+
+	// 2. Non-current symlink must still be rejected.
+	aliasLink := filepath.Join(rulesRoot, "alias")
+	if err := os.Symlink(filepath.Join("releases", "2026.12.1"), aliasLink); err != nil {
+		t.Fatal(err)
+	}
+	resAlias := Run(ctx, Options{Repo: repo, Source: aliasLink, Client: ClientAll, Mode: ModeDryRun, XzhiVersion: "0.3.0"})
+	if resAlias.ExitCode != 2 || !strings.Contains(strings.Join(resAlias.Errors, ","), "source_symlink_rejected") {
+		t.Fatalf("expected non-current symlink rejected, got %+v", resAlias)
+	}
+
+	// 3. Escaping current symlink pointing outside <root>/releases/<ver> must be rejected.
+	outside := t.TempDir()
+	badRoot := t.TempDir()
+	badCurrent := filepath.Join(badRoot, "current")
+	if err := os.Symlink(outside, badCurrent); err != nil {
+		t.Fatal(err)
+	}
+	resEscape := Run(ctx, Options{Repo: repo, Source: badCurrent, Client: ClientAll, Mode: ModeDryRun, XzhiVersion: "0.3.0"})
+	if resEscape.ExitCode != 2 || !strings.Contains(strings.Join(resEscape.Errors, ","), "source_symlink_rejected") {
+		t.Fatalf("expected escaping current symlink rejected, got %+v", resEscape)
+	}
+
+	// 4. Controlled current symlink pointing to a release WITHOUT rules-manifest.json must fail closed.
+	noMfRoot := t.TempDir()
+	noMfRel := filepath.Join(noMfRoot, "releases", "1.0.0")
+	writeTestFile(t, noMfRel, "sync/AGENTS.block.md", blockContent, 0o644)
+	noMfCurrent := filepath.Join(noMfRoot, "current")
+	if err := os.Symlink(filepath.Join("releases", "1.0.0"), noMfCurrent); err != nil {
+		t.Fatal(err)
+	}
+	resNoMf := Run(ctx, Options{Repo: repo, Source: noMfCurrent, Client: ClientAll, Mode: ModeDryRun, XzhiVersion: "0.3.0"})
+	if resNoMf.ExitCode != 2 || !strings.Contains(strings.Join(resNoMf.Errors, ","), "source_manifest_required") {
+		t.Fatalf("expected unverified current release rejected with source_manifest_required, got %+v", resNoMf)
+	}
+}
+
 func itoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
