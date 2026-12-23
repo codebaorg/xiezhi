@@ -19,7 +19,7 @@ jobs:
           - runner: ubuntu-latest
             target_os: linux
             target_arch: amd64
-          - runner: macos-14
+          - runner: macos-latest
             target_os: darwin
             target_arch: arm64
 
