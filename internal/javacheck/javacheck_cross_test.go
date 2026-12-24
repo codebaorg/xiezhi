@@ -122,6 +122,47 @@ func (r jcStubRunner) Run(_ context.Context, spec executil.Spec) (executil.Resul
 	return r.fn(spec)
 }
 
+func TestRunPMDUsesPrivateJavaForWindowsDistribution(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows PMD distribution")
+	}
+	base := t.TempDir()
+	repo, jre, pmd := filepath.Join(base, "repo"), filepath.Join(base, "jre21"), filepath.Join(base, "pmd bundle")
+	classes := filepath.Join(repo, "target", "classes")
+	launcher := filepath.Join(pmd, "bin", "pmd.bat")
+	rules := filepath.Join(base, "rules.xml")
+	for _, dir := range []string{classes, filepath.Join(jre, "bin"), filepath.Dir(launcher), filepath.Join(pmd, "conf"), filepath.Join(pmd, "lib")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	java := safeio.JavaBinPath(jre)
+	for _, file := range []string{java, launcher, rules, filepath.Join(repo, "A.java"), filepath.Join(pmd, "lib", "pmd-cli-7.7.0.jar")} {
+		if err := os.WriteFile(file, []byte("fixture"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runner := jcStubRunner{fn: func(spec executil.Spec) (executil.Result, error) {
+		classpath := filepath.Join(pmd, "conf") + ";" + filepath.Join(pmd, "lib", "*")
+		if spec.Path != java || len(spec.Args) < 4 || spec.Args[0] != "-classpath" || spec.Args[1] != classpath ||
+			spec.Args[2] != "net.sourceforge.pmd.cli.PmdCli" || spec.Args[3] != "check" {
+			t.Fatalf("expected direct Java CLI, got %q %q", spec.Path, spec.Args)
+		}
+		for i, arg := range spec.Args {
+			if arg == "-r" && i+1 < len(spec.Args) {
+				return executil.Result{}, os.WriteFile(spec.Args[i+1], []byte("<pmd/>"), 0o600)
+			}
+		}
+		t.Fatal("missing PMD report path")
+		return executil.Result{}, nil
+	}}
+	res := RunPMD(context.Background(), PMDOptions{Common: Common{Runner: runner, JRE21Home: jre},
+		RepoRoot: repo, PMDBin: launcher, RulesetPath: rules, AuxClasspath: []string{classes}})
+	if res.Status != verdict.StatusPass || res.ExecutedCount != 1 {
+		t.Fatalf("PMD result: %+v", res)
+	}
+}
+
 func TestSpotlessAndArchUnitNonACPFailureClassification(t *testing.T) {
 	orig := hasNonACPPath
 	t.Cleanup(func() { hasNonACPPath = orig })

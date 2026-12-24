@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -180,13 +181,21 @@ func RunPMD(ctx context.Context, opts PMDOptions) Result {
 		"-f", "xml",
 		"-r", reportPath,
 	}
-	if safeio.IsBatchScript(opts.PMDBin) {
+	execPath := opts.PMDBin
+	if runtime.GOOS == "windows" && safeio.IsBatchScript(opts.PMDBin) {
+		classpath, err := pmdWindowsClasspath(opts.PMDBin)
+		if err != nil {
+			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "pmd_distribution_"+pathReason(err), 0, 0)
+		}
+		execPath = jre.JavaBin
+		args = append([]string{"-classpath", classpath, "net.sourceforge.pmd.cli.PmdCli"}, args...)
+	} else if safeio.IsBatchScript(opts.PMDBin) {
 		if err := safeio.ValidateBatchArgs(append([]string{opts.PMDBin, tempDir}, args...)); err != nil {
 			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "pmd_batch_arg_injection_rejected", 0, 0)
 		}
 	}
 	res, runErr := opts.runner().Run(ctx, executil.Spec{
-		Path:           opts.PMDBin,
+		Path:           execPath,
 		Args:           args,
 		Dir:            tempDir,
 		Env:            runnerEnv(jre.Home, tempDir),
@@ -269,6 +278,36 @@ func RunPMD(ctx context.Context, opts PMDOptions) Result {
 		}
 		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "pmd_unexpected_exit_code", 0, 0)
 	}
+}
+
+// Use the standalone PMD distribution's classpath without running a batch script.
+func pmdWindowsClasspath(launcher string) (string, error) {
+	bin := filepath.Dir(launcher)
+	if !strings.EqualFold(filepath.Base(launcher), "pmd.bat") || !strings.EqualFold(filepath.Base(bin), "bin") ||
+		strings.ContainsAny(launcher, string(os.PathListSeparator)+"*") {
+		return "", ErrPathInvalid
+	}
+	conf, lib := filepath.Join(bin, "..", "conf"), filepath.Join(bin, "..", "lib")
+	for _, dir := range []string{conf, lib} {
+		if err := VerifyDir(dir); err != nil {
+			return "", err
+		}
+		if err := safeio.ValidateNoSymlinkChain(dir, false); err != nil {
+			return "", ErrPathInvalid
+		}
+	}
+	entries, err := os.ReadDir(lib)
+	if err != nil {
+		return "", ErrFileUnreadable
+	}
+	for _, entry := range entries {
+		if strings.EqualFold(filepath.Ext(entry.Name()), ".jar") {
+			if err := VerifyFile(filepath.Join(lib, entry.Name()), false); err != nil {
+				return "", err
+			}
+		}
+	}
+	return conf + string(os.PathListSeparator) + filepath.Join(lib, "*"), nil
 }
 
 func sanitizeRuleID(s string) (string, error) {
