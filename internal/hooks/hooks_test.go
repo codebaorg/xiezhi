@@ -600,6 +600,23 @@ func TestLedgerVerifyCleanAndWhitespaceParentAndDotDotCWD(t *testing.T) {
 	if err != nil || evWS.AttributionCertain || evWS.UncertainReason != "missing_parent_turn_id" {
 		t.Fatalf("P2: expected uncertain (missing_parent_turn_id), got %+v err=%v", evWS, err)
 	}
+
+	// Claude Code 2.1.357 emits prompt_id instead of turn_id.
+	evClaude, err := ParseEvent(strings.NewReader(`{"hook_event_name":"Stop","session_id":"s1","prompt_id":"p1","stop_hook_active":false,"cwd":`+repoJSON+`}`), "claude", "stop", repo)
+	if err != nil || !evClaude.AttributionCertain || evClaude.TurnID != "p1" {
+		t.Fatalf("expected claude prompt_id fallback to populate TurnID, got %+v err=%v", evClaude, err)
+	}
+	evClaudeBlank, err := ParseEvent(strings.NewReader(`{"hook_event_name":"Stop","session_id":"s1","prompt_id":"   ","stop_hook_active":false,"cwd":`+repoJSON+`}`), "claude", "stop", repo)
+	if err != nil || evClaudeBlank.AttributionCertain || evClaudeBlank.UncertainReason != "missing_session_or_turn_id" {
+		t.Fatalf("blank claude prompt_id must remain uncertain, got %+v err=%v", evClaudeBlank, err)
+	}
+	if _, err := ParseEvent(strings.NewReader(`{"hook_event_name":"Stop","session_id":"s1","prompt_id":123,"cwd":`+repoJSON+`}`), "claude", "stop", repo); err == nil {
+		t.Fatal("non-string prompt_id must be rejected")
+	}
+	evCodex, err := ParseEvent(strings.NewReader(`{"hook_event_name":"Stop","session_id":"s1","prompt_id":"p1","cwd":`+repoJSON+`}`), "codex", "stop", repo)
+	if err != nil || evCodex.AttributionCertain || evCodex.UncertainReason != "missing_session_or_turn_id" {
+		t.Fatalf("codex must not fall back to prompt_id, got %+v err=%v", evCodex, err)
+	}
 }
 
 func TestLedgerExpiredTTLFreshTurnClearsWithoutBlocking(t *testing.T) {

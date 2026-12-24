@@ -60,7 +60,7 @@ func ParseEvent(r io.Reader, client, stage, repoRoot string) (HookEvent, error) 
 	}
 
 	rawMap, err := strictjson.DecodeLenientObject(r, MaxHookStdinBytes, 16, []string{
-		"hook_event_name", "session_id", "agent_id", "turn_id", "parent_turn_id",
+		"hook_event_name", "session_id", "agent_id", "turn_id", "prompt_id", "parent_turn_id",
 		"tool_use_id", "tool_name", "cwd", "stop_hook_active", "tool_input",
 		"tool_input.file_path", "tool_input.command",
 	})
@@ -86,6 +86,14 @@ func ParseEvent(r io.Reader, client, stage, repoRoot string) (HookEvent, error) 
 	turnID, err := optJSONStr(rawMap, "turn_id")
 	if err != nil {
 		return HookEvent{}, errors.New("invalid_turn_id_type")
+	}
+	promptID, err := optJSONStr(rawMap, "prompt_id")
+	if err != nil {
+		return HookEvent{}, errors.New("invalid_prompt_id_type")
+	}
+	// Claude Code 2.1.x emits prompt_id instead of turn_id on PostToolUse/Stop.
+	if client == "claude" && strings.TrimSpace(turnID) == "" && strings.TrimSpace(promptID) != "" {
+		turnID = promptID
 	}
 	parentTurnID, err := optJSONStr(rawMap, "parent_turn_id")
 	if err != nil {
