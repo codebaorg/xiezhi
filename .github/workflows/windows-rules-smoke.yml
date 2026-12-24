@@ -353,24 +353,24 @@ jobs:
           $uRepo = Join-Path $base "uninstall smoke"
           New-Item -ItemType Directory -Path $uRepo -Force | Out-Null
           git init -b main $uRepo | Out-Null
-          & $launcher init --repo $uRepo --apply --xzhi-bin $launcher --json | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "uninstall smoke init --apply failed: $LASTEXITCODE" }
+          $uApplyOut = & $launcher init --repo $uRepo --apply --xzhi-bin $launcher --json
+          if ($LASTEXITCODE -ne 0) { throw "uninstall smoke init --apply failed: $LASTEXITCODE ($uApplyOut)" }
           foreach ($rel in @(".xiezhi\config.yaml", "lefthook.yml", ".claude\settings.json", ".codex\hooks.json")) {
             if (-not (Test-Path -LiteralPath (Join-Path $uRepo $rel))) { throw "expected $rel after init --apply" }
           }
-          & $launcher init --repo $uRepo --uninstall --json | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "uninstall smoke init --uninstall failed: $LASTEXITCODE" }
+          $uDelOut = & $launcher init --repo $uRepo --uninstall --json
+          if ($LASTEXITCODE -ne 0) { throw "uninstall smoke init --uninstall failed: $LASTEXITCODE ($uDelOut)" }
           foreach ($rel in @(".xiezhi\config.yaml", "lefthook.yml", ".claude\settings.json", ".codex\hooks.json")) {
-            if (Test-Path -LiteralPath (Join-Path $uRepo $rel)) { throw "expected $rel removed by init --uninstall" }
+            if (Test-Path -LiteralPath (Join-Path $uRepo $rel)) { throw "expected $rel removed by init --uninstall ($uDelOut)" }
           }
           # Mixed manual hook in .claude/settings.json must be preserved while launcher hooks are removed.
           New-Item -ItemType Directory -Path (Join-Path $uRepo ".claude") -Force | Out-Null
           $manualClaude = '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo manual"}]}]}}' + "`n"
           [System.IO.File]::WriteAllText((Join-Path $uRepo ".claude\settings.json"), $manualClaude, $utf8NoBom)
-          & $launcher init --repo $uRepo --apply --xzhi-bin $launcher --json | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "uninstall smoke mixed init --apply failed: $LASTEXITCODE" }
-          & $launcher init --repo $uRepo --uninstall --json | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "uninstall smoke mixed init --uninstall failed: $LASTEXITCODE" }
+          $uMixApply = & $launcher init --repo $uRepo --apply --xzhi-bin $launcher --json
+          if ($LASTEXITCODE -ne 0) { throw "uninstall smoke mixed init --apply failed: $LASTEXITCODE ($uMixApply)" }
+          $uMixDel = & $launcher init --repo $uRepo --uninstall --json
+          if ($LASTEXITCODE -ne 0) { throw "uninstall smoke mixed init --uninstall failed: $LASTEXITCODE ($uMixDel)" }
           $afterClaude = [System.IO.File]::ReadAllText((Join-Path $uRepo ".claude\settings.json"), $utf8NoBom)
           if (-not $afterClaude.Contains("echo manual") -or $afterClaude.Contains("xzhi-launcher")) {
             throw "mixed .claude/settings.json uninstall unexpected: $afterClaude"

@@ -16,7 +16,9 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -372,17 +374,17 @@ func validateOptions(opts Options) string {
 	return ""
 }
 
-// validHookPathArg accepts absolute paths that are safe inside a POSIX
-// double-quoted shell word. Spaces and single quotes are allowed; `$`, backtick,
-// `"`, backslash, newlines and control characters are rejected.
+// validHookPathArg accepts absolute paths that are safe inside a double-quoted
+// hook command. Spaces and single quotes are allowed; `$`, backtick, `"`,
+// newlines and control characters are rejected. On Unix, backslash is rejected
+// and paths must be canonical POSIX paths; on Windows, clean drive-letter paths
+// (without `%` or mixed separators) are accepted and normalized to `/`.
 func validHookPathArg(v string) bool {
+	return validHookPathArgForOS(v, runtime.GOOS)
+}
+
+func validHookPathArgForOS(v, goos string) bool {
 	if v == "" || len(v) > MaxHookPathLen || !utf8.ValidString(v) {
-		return false
-	}
-	if !filepath.IsAbs(v) {
-		return false
-	}
-	if filepath.Clean(v) != v {
 		return false
 	}
 	for _, r := range v {
@@ -390,16 +392,43 @@ func validHookPathArg(v string) bool {
 			return false
 		}
 		switch r {
-		case '$', '`', '"', '\\':
+		case '$', '`', '"':
+			return false
+		}
+		if goos == "windows" && r == '%' {
+			return false
+		}
+		if goos != "windows" && r == '\\' {
 			return false
 		}
 	}
-	for _, seg := range strings.Split(filepath.ToSlash(v), "/") {
-		if seg == "." || seg == ".." {
+	if goos == "windows" {
+		if len(v) < 3 || v[1] != ':' || (v[2] != '\\' && v[2] != '/') {
 			return false
 		}
+		drive := v[0]
+		if !((drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')) {
+			return false
+		}
+		otherSep := byte('/')
+		if v[2] == '/' {
+			otherSep = '\\'
+		}
+		rest := v[3:]
+		if strings.IndexByte(rest, otherSep) >= 0 || strings.IndexByte(rest, ':') >= 0 {
+			return false
+		}
+		slashed := "/" + strings.ReplaceAll(rest, `\`, "/")
+		return path.Clean(slashed) == slashed
 	}
-	return true
+	return strings.HasPrefix(v, "/") && path.Clean(v) == v
+}
+
+func normalizeHookPathForOS(v, goos string) string {
+	if goos == "windows" {
+		return strings.ReplaceAll(v, `\`, "/")
+	}
+	return v
 }
 
 func validSHA256(s string) bool {
@@ -499,7 +528,7 @@ func resolveHookPaths(opts Options) hookPaths {
 		if v == "" {
 			return placeholder
 		}
-		return v
+		return normalizeHookPathForOS(v, runtime.GOOS)
 	}
 	return hookPaths{
 		xzhi:           pick(opts.XzhiBin, "<trusted-xzhi>"),
