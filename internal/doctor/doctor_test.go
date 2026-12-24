@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"xiezhi/internal/executil"
 )
 
 func TestDoctorRunsWithoutModifyingState(t *testing.T) {
@@ -246,5 +248,182 @@ func TestDoctorExplicitManifestOptions(t *testing.T) {
 	rep = RunWithOptions(context.Background(), nil, Options{ManifestPath: missingManifest})
 	if j := findToolCheck(t, rep, "jre21"); j.Found || j.Status != "MISSING" {
 		t.Fatalf("missing rule_runner_jdk file must report Found:false/MISSING, got %+v", j)
+	}
+}
+
+type recordingRunner struct {
+	envs map[string][]string
+}
+
+func (r *recordingRunner) Run(_ context.Context, spec executil.Spec) (executil.Result, error) {
+	base := filepath.Base(spec.Path)
+	r.envs[base] = append([]string(nil), spec.Env...)
+	return executil.Result{ExitCode: 0, Stdout: []byte("stub 1.0\n")}, nil
+}
+
+func TestDoctorManifestJavaToolsNeverExecutedAndStrictFailures(t *testing.T) {
+	tmp := t.TempDir()
+	realTmp, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", filepath.Join(realTmp, "home"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(realTmp, "data"))
+	t.Setenv("XZHI_JRE21_HOME", "")
+	t.Setenv("XZHI_MANIFEST", "")
+
+	marker := filepath.Join(realTmp, "pmd-must-not-run")
+	writeFile := func(rel string, body []byte, mode os.FileMode) (string, string) {
+		p := filepath.Join(realTmp, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, body, mode); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(body)
+		return p, hex.EncodeToString(sum[:])
+	}
+	javaPath, javaSHA := writeFile("jre-21/bin/java", []byte("#!/bin/sh\nexit 0\n"), 0o755)
+	pmdPath, pmdSHA := writeFile("tools/pmd/bin/pmd", []byte("#!/bin/sh\ntouch "+marker+"\nexit 0\n"), 0o755)
+	spotlessPath, spotlessSHA := writeFile("tools/spotless-cli.jar", []byte("PK-spotless"), 0o644)
+	archPath, archSHA := writeFile("tools/archunit-runner.jar", []byte("PK-archunit"), 0o644)
+
+	manifestPath := filepath.Join(realTmp, "manifest.json")
+	manifestJSON := `{"schema_version":1,"tools":{` +
+		`"rule_runner_jdk":{"version":"21.0.8","path":"` + javaPath + `","sha256":"` + javaSHA + `"},` +
+		`"pmd":{"version":"7.7.0","path":"` + pmdPath + `","sha256":"` + pmdSHA + `"},` +
+		`"spotless_cli":{"version":"1.0.0","path":"` + spotlessPath + `","sha256":"` + spotlessSHA + `"},` +
+		`"archunit_runner":{"version":"1.0.0","path":"` + archPath + `","sha256":"` + archSHA + `"}` +
+		`}}`
+	if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := RunWithOptions(context.Background(), nil, Options{ManifestPath: manifestPath})
+	for _, want := range []struct {
+		name string
+		ver  string
+		path string
+	}{
+		{"pmd", "7.7.0", pmdPath},
+		{"spotless_cli", "1.0.0", spotlessPath},
+		{"archunit_runner", "1.0.0", archPath},
+	} {
+		tc := findToolCheck(t, rep, want.name)
+		if !tc.Found || tc.Status != "OK" || tc.Version != want.ver || tc.DiscoveredPath != want.path {
+			t.Fatalf("%s expected OK %s at %s, got %+v", want.name, want.ver, want.path, tc)
+		}
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Fatalf("doctor executed manifest pmd script!")
+	}
+	if failed := StrictFailures(rep); len(failed) != 0 {
+		t.Fatalf("expected no StrictFailures when git + 5 runtime tools OK, got %v", failed)
+	}
+
+	// Missing tools in manifest => MISSING and reported in StrictFailures.
+	partialManifest := filepath.Join(realTmp, "partial.json")
+	partialJSON := `{"schema_version":1,"tools":{"rule_runner_jdk":{"version":"21.0.8","path":"` + javaPath + `","sha256":"` + javaSHA + `"}}}`
+	if err := os.WriteFile(partialManifest, []byte(partialJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep = RunWithOptions(context.Background(), nil, Options{ManifestPath: partialManifest})
+	if tc := findToolCheck(t, rep, "pmd"); tc.Status != "MISSING" {
+		t.Fatalf("expected pmd MISSING, got %+v", tc)
+	}
+	if got := strings.Join(StrictFailures(rep), ","); got != "pmd,spotless_cli,archunit_runner" {
+		t.Fatalf("unexpected StrictFailures: %q", got)
+	}
+
+	// Digest mismatch => UNVERIFIED; missing file => MISSING (Found:false).
+	badManifest := filepath.Join(realTmp, "bad.json")
+	badJSON := `{"schema_version":1,"tools":{` +
+		`"pmd":{"version":"7.7.0","path":"` + pmdPath + `","sha256":"` + strings.Repeat("0", 64) + `"},` +
+		`"spotless_cli":{"version":"1.0.0","path":"` + filepath.Join(realTmp, "gone.jar") + `","sha256":"` + spotlessSHA + `"}` +
+		`}}`
+	if err := os.WriteFile(badManifest, []byte(badJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep = RunWithOptions(context.Background(), nil, Options{ManifestPath: badManifest})
+	if tc := findToolCheck(t, rep, "pmd"); !tc.Found || tc.Status != "UNVERIFIED" {
+		t.Fatalf("expected pmd UNVERIFIED on bad sha, got %+v", tc)
+	}
+	if tc := findToolCheck(t, rep, "spotless_cli"); tc.Found || tc.Status != "MISSING" {
+		t.Fatalf("expected spotless_cli Found:false/MISSING, got %+v", tc)
+	}
+
+	// Invalid manifest => UNAVAILABLE for all three manifest-backed tools.
+	invalidManifest := filepath.Join(realTmp, "invalid.json")
+	if err := os.WriteFile(invalidManifest, []byte(`{bad`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep = RunWithOptions(context.Background(), nil, Options{ManifestPath: invalidManifest})
+	for _, name := range []string{"pmd", "spotless_cli", "archunit_runner"} {
+		if tc := findToolCheck(t, rep, name); tc.Status != "UNAVAILABLE" {
+			t.Fatalf("%s expected UNAVAILABLE on invalid manifest, got %+v", name, tc)
+		}
+	}
+
+	// StrictFailures ignores optional/external tools (go, java, mvn, mvnd, gitleaks, lefthook).
+	minimal := Report{Tools: []ToolCheck{
+		{Name: "manifest", Status: "OK"},
+		{Name: "jre21", Status: "OK"},
+		{Name: "pmd", Status: "OK"},
+		{Name: "spotless_cli", Status: "OK"},
+		{Name: "archunit_runner", Status: "OK"},
+		{Name: "git", Status: "OK"},
+		{Name: "go", Status: "MISSING"},
+		{Name: "java", Status: "UNAVAILABLE"},
+		{Name: "mvn", Status: "UNAVAILABLE"},
+		{Name: "mvnd", Status: "MISSING"},
+		{Name: "gitleaks", Status: "UNVERIFIED"},
+		{Name: "lefthook", Status: "UNVERIFIED"},
+	}}
+	if failed := StrictFailures(minimal); len(failed) != 0 {
+		t.Fatalf("StrictFailures must ignore optional/unverified tools, got %v", failed)
+	}
+}
+
+func TestDoctorProbeToolPassesJavaHomeOnlyToJavaAndMvn(t *testing.T) {
+	binDir := t.TempDir()
+	for _, name := range []string{"java", "mvn", "git"} {
+		p := filepath.Join(binDir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir)
+	t.Setenv("JAVA_HOME", "/opt/fake-jdk-21")
+	t.Setenv("JAVA_TOOL_OPTIONS", "-Xmx1m")
+	t.Setenv("CLASSPATH", "/evil.jar")
+	t.Setenv("MAVEN_OPTS", "-Dfoo=bar")
+	t.Setenv("SDKMAN_DIR", "/opt/sdkman")
+
+	rec := &recordingRunner{envs: map[string][]string{}}
+	_ = RunWithOptions(context.Background(), rec, Options{})
+
+	hasEnv := func(env []string, key string) (string, bool) {
+		prefix := key + "="
+		for _, kv := range env {
+			if strings.HasPrefix(kv, prefix) {
+				return strings.TrimPrefix(kv, prefix), true
+			}
+		}
+		return "", false
+	}
+	for _, name := range []string{"java", "mvn"} {
+		env := rec.envs[name]
+		if got, ok := hasEnv(env, "JAVA_HOME"); !ok || got != "/opt/fake-jdk-21" {
+			t.Fatalf("%s expected JAVA_HOME=/opt/fake-jdk-21, got %q (ok=%v) env=%v", name, got, ok, env)
+		}
+		for _, blocked := range []string{"JAVA_TOOL_OPTIONS", "CLASSPATH", "MAVEN_OPTS", "SDKMAN_DIR"} {
+			if _, ok := hasEnv(env, blocked); ok {
+				t.Fatalf("%s must not inherit %s: %v", name, blocked, env)
+			}
+		}
+	}
+	if _, ok := hasEnv(rec.envs["git"], "JAVA_HOME"); ok {
+		t.Fatalf("git probe must not receive JAVA_HOME: %v", rec.envs["git"])
 	}
 }

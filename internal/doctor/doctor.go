@@ -72,12 +72,18 @@ func RunWithOptions(ctx context.Context, runner executil.Runner, opts Options) R
 		{name: "gitleaks", versionArgs: []string{"version"}, requiredForStage: "pre-commit,ci", noteIfMissing: "缺失时相关检查将明确报 UNCOVERED", discoverOnly: true},
 		{name: "lefthook", versionArgs: []string{"version"}, requiredForStage: "git-hooks", noteIfMissing: "缺失时无法托管 Git hooks", discoverOnly: true},
 	}
-	tools := make([]ToolCheck, 0, len(specs)+2)
+	tools := make([]ToolCheck, 0, len(specs)+5)
 	for _, s := range specs {
 		tools = append(tools, probeTool(ctx, runner, s))
 	}
 	manifestCheck, manifest := probeManifest(opts.ManifestPath)
-	tools = append(tools, manifestCheck, probePrivateJRE21(manifest, opts.ManifestPath != ""))
+	tools = append(tools,
+		manifestCheck,
+		probePrivateJRE21(manifest, opts.ManifestPath != ""),
+		probeManifestTool(manifest, manifestCheck.Status, "pmd", "pmd", "ci", "manifest 已核验入口文件版本与 SHA-256（未覆盖 lib/conf 安装后修改）", "manifest 未包含 pmd；默认 CI 将报 UNCOVERED，可显式传 --pmd-bin"),
+		probeManifestTool(manifest, manifestCheck.Status, "spotless_cli", "spotless_cli", "ci", "manifest 已核验版本与 SHA-256", "manifest 未包含 spotless_cli；默认 CI 将报 UNCOVERED"),
+		probeManifestTool(manifest, manifestCheck.Status, "archunit_runner", "archunit_runner", "ci", "manifest 已核验版本与 SHA-256", "manifest 未包含 archunit_runner；默认 CI 将报 UNCOVERED"),
+	)
 
 	cmdChecks := []ToolCheck{
 		inspectCommandOnly("xz", "已知与 XZ Utils 冲突，严禁作为 xiezhi 命令名使用"),
@@ -119,6 +125,11 @@ func probeTool(ctx context.Context, runner executil.Runner, s probeSpec) ToolChe
 	}
 	if h := os.Getenv("HOME"); h != "" {
 		env = append(env, "HOME="+h)
+	}
+	if s.name == "java" || s.name == "mvn" {
+		if jh := os.Getenv("JAVA_HOME"); jh != "" {
+			env = append(env, "JAVA_HOME="+jh)
+		}
 	}
 	env = safeio.AppendEnvUnique(env, safeio.WindowsSystemEnv()...)
 	res, runErr := runner.Run(ctx, executil.Spec{
@@ -367,6 +378,70 @@ func probePrivateJRE21(manifest *xzruntime.Manifest, explicitManifest bool) Tool
 	tc.Version = entry.Version
 	tc.Note = "manifest 已核验版本与 SHA-256；仅在子进程注入 JAVA_HOME，不修改当前环境"
 	return tc
+}
+
+// probeManifestTool reports a manifest-pinned execution tool without ever
+// executing the binary, script, or JAR.
+func probeManifestTool(manifest *xzruntime.Manifest, manifestStatus, displayName, manifestKey, requiredForStage, okNote, missingNote string) ToolCheck {
+	tc := ToolCheck{
+		Name:             displayName,
+		RequiredForStage: requiredForStage,
+		Status:           "MISSING",
+		Note:             missingNote,
+	}
+	if manifest == nil {
+		if manifestStatus == "UNAVAILABLE" {
+			tc.Status = "UNAVAILABLE"
+			tc.Note = "manifest_invalid_or_unavailable"
+		}
+		return tc
+	}
+	entry, ok := manifest.Tools[manifestKey]
+	if !ok {
+		return tc
+	}
+	tc.DiscoveredPath = entry.Path
+	if !validateRawPath(entry.Path) {
+		tc.Found = true
+		tc.Status = "UNVERIFIED"
+		tc.Note = fmt.Sprintf("manifest %s 路径非法", manifestKey)
+		return tc
+	}
+	if err := xzruntime.VerifyTool(entry); err != nil {
+		if errors.Is(err, xzruntime.ErrToolNotFound) {
+			tc.Found = false
+			tc.DiscoveredPath = ""
+			tc.Status = "MISSING"
+			tc.Note = fmt.Sprintf("manifest %s 文件不存在", manifestKey)
+			return tc
+		}
+		tc.Found = true
+		tc.Status = "UNVERIFIED"
+		tc.Note = fmt.Sprintf("manifest %s 版本/SHA-256 核验失败", manifestKey)
+		return tc
+	}
+	tc.Found = true
+	tc.Status = "OK"
+	tc.Version = entry.Version
+	tc.Note = okNote
+	return tc
+}
+
+// StrictFailures returns the names of the default required readiness checks
+// (git + the five runtime bundle items) whose status is not OK.
+func StrictFailures(rep Report) []string {
+	required := []string{"manifest", "jre21", "pmd", "spotless_cli", "archunit_runner", "git"}
+	statusByName := make(map[string]string, len(rep.Tools))
+	for _, t := range rep.Tools {
+		statusByName[t.Name] = t.Status
+	}
+	var failed []string
+	for _, name := range required {
+		if statusByName[name] != "OK" {
+			failed = append(failed, name)
+		}
+	}
+	return failed
 }
 
 func inspectCommandOnly(name, note string) ToolCheck {

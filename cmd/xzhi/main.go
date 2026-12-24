@@ -108,6 +108,7 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "output JSON")
+	strict := fs.Bool("strict", false, "exit 1 unless git, manifest, jre21, pmd, spotless_cli, and archunit_runner are all OK")
 	var manifestFlag multiOnceFlag
 	fs.Var(&manifestFlag, "manifest", "explicit trusted manifest.json path to verify")
 	if err := fs.Parse(args); err != nil {
@@ -122,18 +123,29 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 		return 2
 	}
 	rep := doctor.RunWithOptions(ctx, nil, doctor.Options{ManifestPath: manifestFlag.val})
+	code := 0
+	var strictFailed []string
+	if *strict {
+		strictFailed = doctor.StrictFailures(rep)
+		if len(strictFailed) > 0 {
+			code = 1
+		}
+	}
 	if *jsonOut {
 		b, _ := json.MarshalIndent(rep, "", "  ")
 		_, _ = fmt.Fprintln(stdout, string(b))
-		return 0
+		return code
 	}
 	for _, t := range rep.Tools {
-		_, _ = fmt.Fprintf(stdout, "%-10s %-11s %s %s\n", t.Name, t.Status, t.DiscoveredPath, t.Version)
+		_, _ = fmt.Fprintf(stdout, "%-16s %-11s %s %s\n", t.Name, t.Status, t.DiscoveredPath, t.Version)
 	}
 	for _, c := range rep.CommandChecks {
-		_, _ = fmt.Fprintf(stdout, "cmd:%-6s %-11s %s %s\n", c.Name, c.Status, c.DiscoveredPath, c.Note)
+		_, _ = fmt.Fprintf(stdout, "cmd:%-12s %-11s %s %s\n", c.Name, c.Status, c.DiscoveredPath, c.Note)
 	}
-	return 0
+	if len(strictFailed) > 0 {
+		_, _ = fmt.Fprintf(stderr, "doctor --strict failed: %s\n", strings.Join(strictFailed, ", "))
+	}
+	return code
 }
 
 type boolFlag interface {

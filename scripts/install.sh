@@ -79,9 +79,11 @@ python3 - "$DOC_OUT" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
 assert d.get("manifest", {}).get("status") == "OK", f"manifest not OK: {d.get('manifest')}"
-jre = [t for t in d.get("tools", []) if t.get("name") == "jre21"]
-assert jre and jre[0].get("status") == "OK", f"jre21 not OK: {jre}"
-print("doctor OK: manifest=OK, jre21=OK")
+by_name = {t.get("name"): t for t in d.get("tools", [])}
+for name in ("jre21", "pmd", "spotless_cli", "archunit_runner"):
+    t = by_name.get(name)
+    assert t and t.get("status") == "OK", f"{name} not OK: {t}"
+print("doctor OK: manifest=OK, jre21=OK, pmd=OK, spotless_cli=OK, archunit_runner=OK")
 PY
 
 cat <<EOF

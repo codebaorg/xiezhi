@@ -112,6 +112,27 @@ func TestCLIDoctorManifestAndFixFlags(t *testing.T) {
 	if code := run([]string{"doctor", "--manifest="}, strings.NewReader(""), &out, &errBuf); code != 2 {
 		t.Fatalf("empty doctor --manifest expected 2, got %d (out=%q err=%q)", code, out.String(), errBuf.String())
 	}
+	// doctor --strict exits 1 when runtime bundle tools are missing, while non-strict stays 0.
+	missingManifest := filepath.Join(t.TempDir(), "missing-manifest.json")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"doctor", "--manifest", missingManifest, "--json"}, strings.NewReader(""), &out, &errBuf); code != 0 {
+		t.Fatalf("non-strict doctor expected 0, got %d (out=%s err=%s)", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"doctor", "--manifest", missingManifest, "--strict", "--json"}, strings.NewReader(""), &out, &errBuf); code != 1 {
+		t.Fatalf("strict doctor with missing manifest expected 1, got %d (out=%s err=%s)", code, out.String(), errBuf.String())
+	}
+	var docMap map[string]any
+	if err := json.Unmarshal(out.Bytes(), &docMap); err != nil {
+		t.Fatalf("strict doctor --json must emit valid JSON: %v (%s)", err, out.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"doctor", "--manifest", missingManifest, "--strict"}, strings.NewReader(""), &out, &errBuf); code != 1 || !strings.Contains(errBuf.String(), "doctor --strict failed:") {
+		t.Fatalf("strict human doctor expected 1 + stderr summary, got %d err=%q", code, errBuf.String())
+	}
 	// fix flag validation errors return 2.
 	badCases := [][]string{
 		{"fix"},
