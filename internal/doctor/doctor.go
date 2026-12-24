@@ -198,11 +198,17 @@ func probeManifest(explicitPath string) (ToolCheck, *xzruntime.Manifest) {
 		Name:             "manifest",
 		RequiredForStage: "pre-commit,pre-push,ci",
 		Status:           "MISSING",
-		Note:             "未找到受信任 manifest.json（XZHI_MANIFEST 或默认用户本地目录）；缺失时工具版本与摘要无法核验",
+		Note:             "未找到当前运行包 manifest.json；缺失时工具版本与摘要无法核验",
 	}
 	path := explicitPath
 	if path == "" {
-		path = xzruntime.DefaultManifestPath()
+		var err error
+		path, err = xzruntime.ResolveManifestPath("")
+		if err != nil {
+			tc.Status = "UNAVAILABLE"
+			tc.Note = err.Error()
+			return tc, nil
+		}
 		if path == "" {
 			return tc, nil
 		}

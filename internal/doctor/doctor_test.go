@@ -50,8 +50,8 @@ func TestDoctorReportsJRE21MissingAndFound(t *testing.T) {
 
 	rep := Run(context.Background(), nil)
 	manifestTC := findToolCheck(t, rep, "manifest")
-	if manifestTC.Found || manifestTC.Status != "MISSING" || rep.Manifest.Status != "MISSING" {
-		t.Fatalf("expected manifest MISSING, got tool=%+v report=%+v", manifestTC, rep.Manifest)
+	if manifestTC.Found || manifestTC.Status != "UNAVAILABLE" || rep.Manifest.Note != "empty_manifest_env" {
+		t.Fatalf("empty explicit manifest must not fall back: tool=%+v report=%+v", manifestTC, rep.Manifest)
 	}
 	tc := findToolCheck(t, rep, "jre21")
 	if tc.Found || tc.Status != "MISSING" {

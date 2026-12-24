@@ -189,8 +189,8 @@ func TestDefaultManifestPath(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", dataDir)
 	t.Setenv("HOME", filepath.Join(tmp, "home"))
 	t.Setenv(ManifestEnvVar, "")
-	if got, want := DefaultManifestPath(), filepath.Join(dataDir, "xiezhi", "manifest.json"); got != want {
-		t.Fatalf("DefaultManifestPath() = %q, want %q", got, want)
+	if got := DefaultManifestPath(); got != "" {
+		t.Fatalf("empty explicit environment must not fall back to an old install: %q", got)
 	}
 	explicit := filepath.Join(tmp, "custom-manifest.json")
 	t.Setenv(ManifestEnvVar, explicit)

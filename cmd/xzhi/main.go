@@ -342,11 +342,10 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 
 	effectiveManifestPath := *manifestPath
 	if stageFlag.val == "ci" && !manifestSet {
-		if envManifest, ok := os.LookupEnv(xzruntime.ManifestEnvVar); ok {
-			if envManifest == "" {
-				return writeMachineErr(stdout, "empty_manifest_env")
-			}
-			effectiveManifestPath = envManifest
+		var err error
+		effectiveManifestPath, err = xzruntime.ResolveManifestPath("")
+		if err != nil {
+			return writeMachineErr(stdout, err.Error())
 		}
 	}
 
