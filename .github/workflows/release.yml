@@ -383,6 +383,7 @@ jobs:
           Remove-Item -LiteralPath $pmdSmoke -Recurse -Force
 
           Write-Host "Windows smoke test passed in $smokeRoot"
+          exit 0
 
       - name: Upload bundle artifacts
         uses: actions/upload-artifact@v4
