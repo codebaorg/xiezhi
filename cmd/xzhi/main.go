@@ -926,6 +926,13 @@ func cmdRulesVerify(args []string, stdout, stderr io.Writer) int {
 		return writeRulesErr(stdout, stderr, jsonHint, "verify", "duplicate_flag")
 	}
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if jsonHint {
+				fs.SetOutput(stderr)
+				fs.Usage()
+			}
+			return 0
+		}
 		return writeRulesErr(stdout, stderr, jsonHint, "verify", "invalid_flags")
 	}
 	if fs.NArg() != 0 {
@@ -1000,6 +1007,13 @@ func cmdRulesInstall(args []string, stdout, stderr io.Writer) int {
 		return writeRulesErr(stdout, stderr, jsonHint, "install", "duplicate_flag")
 	}
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if jsonHint {
+				fs.SetOutput(stderr)
+				fs.Usage()
+			}
+			return 0
+		}
 		return writeRulesErr(stdout, stderr, jsonHint, "install", "invalid_flags")
 	}
 	if fs.NArg() != 0 {
@@ -1068,6 +1082,13 @@ func cmdRulesList(args []string, stdout, stderr io.Writer) int {
 		return writeRulesErr(stdout, stderr, jsonHint, "list", "duplicate_flag")
 	}
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if jsonHint {
+				fs.SetOutput(stderr)
+				fs.Usage()
+			}
+			return 0
+		}
 		return writeRulesErr(stdout, stderr, jsonHint, "list", "invalid_flags")
 	}
 	if fs.NArg() != 0 {
@@ -1114,6 +1135,13 @@ func cmdRulesSwitch(args []string, stdout, stderr io.Writer) int {
 		return writeRulesErr(stdout, stderr, jsonHint, "switch", "duplicate_flag")
 	}
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if jsonHint {
+				fs.SetOutput(stderr)
+				fs.Usage()
+			}
+			return 0
+		}
 		return writeRulesErr(stdout, stderr, jsonHint, "switch", "invalid_flags")
 	}
 	if fs.NArg() != 0 {
@@ -1175,6 +1203,13 @@ func cmdRulesRollback(args []string, stdout, stderr io.Writer) int {
 		return writeRulesErr(stdout, stderr, jsonHint, "rollback", "duplicate_flag")
 	}
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if jsonHint {
+				fs.SetOutput(stderr)
+				fs.Usage()
+			}
+			return 0
+		}
 		return writeRulesErr(stdout, stderr, jsonHint, "rollback", "invalid_flags")
 	}
 	if fs.NArg() != 0 {

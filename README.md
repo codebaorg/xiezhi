@@ -19,7 +19,7 @@ curl -fsSL https://raw.githubusercontent.com/codebaorg/xiezhi/main/scripts/insta
 curl -fsSL https://raw.githubusercontent.com/codebaorg/xiezhi/main/scripts/setup.sh | bash -s -- /path/to/your-repo
 ```
 
-> 若已克隆本仓，也可直接执行 `bash scripts/install.sh` 与 `bash scripts/setup.sh /path/to/your-repo`。可通过 `XZHI_BASE`、`XZHI_VERSION`、`XZHI_RULES_VERSION`、`XZHI_RUNTIME_URL`、`XZHI_RULES_URL` 覆盖默认值。
+> 若已克隆本仓，也可直接执行 `bash scripts/install.sh` 与 `bash scripts/setup.sh /path/to/your-repo`。安装脚本可通过 `XZHI_BASE`、`XZHI_VERSION`、`XZHI_RULES_VERSION`、`XZHI_RUNTIME_URL`、`XZHI_RULES_URL` 覆盖默认值；`setup.sh` 支持可选 `--gitleaks-bin` / `--gitleaks-sha256` / `--gitleaks-config` / `--gitleaks-ignore`（未传齐时会在末尾告警 `lefthook.yml` 含 `<trusted-*>` 占位符，`pre-commit` 会 fail-closed 返回 `exit 2`）。
 
 ### Windows（PowerShell 7，建议安装到 ASCII 路径如 `C:\xzhi`）
 
@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/codebaorg/xiezhi/main/scripts/setup
 # 1. 一键安装（支持 -Base / -Version / -RulesVersion / -RuntimeUrl / -RulesUrl）
 iwr -useb https://raw.githubusercontent.com/codebaorg/xiezhi/main/scripts/install.ps1 | iex
 
-# 2. 一键接入业务仓（已克隆仓时可直接执行，支持加 -DryRun 预览）
+# 2. 一键接入业务仓（已克隆仓时可直接执行，支持加 -DryRun 及 -GitleaksBin/-GitleaksSha256/-GitleaksConfig/-GitleaksIgnore）
 pwsh -File scripts/setup.ps1 -Repo C:\path\to\your-repo
 ```
 
@@ -165,6 +165,8 @@ xzhi sync --repo . --source "$XZHI_RULES_CURRENT" --uninstall
 xzhi init --repo . --uninstall
 ```
 
+> 漂移检查 `init --check` 必须带上与 `init --apply` 一致的 `--xzhi-bin`、`--config-path` 与 `--gitleaks-*` 参数，否则会误报漂移（`exit 1`）。
+
 ### 安全代码格式化（不改业务 `pom.xml`）
 
 ```bash
@@ -182,6 +184,8 @@ xzhi rules install --archive ./xzhi-rules-NEW.tar.gz --sha256-file ./xzhi-rules-
 xzhi rules switch --root "$XZHI_HOME/rules" --version 2026.12.2
 xzhi rules rollback --root "$XZHI_HOME/rules"
 ```
+
+> 自定义规则包 `.tar.gz` 归档支持**平铺根目录**或**单顶层目录**（推荐后者，如 `xzhi-rules-2026.12.1/...`）；必须包含 `rules-manifest.json` 并保留相对目录结构，且不得包含不安全路径或软链成员。
 
 ### 检查、CI 裁决与配置迁移
 
@@ -211,7 +215,7 @@ OpenJDK `java.exe` 在 `Cp1252` 下会把非 ACP 字符损坏为 `?`。`xzhi` �
 不会。`PMD`、`spotless-cli`、`archunit-runner` 全部以独立工具 + `xzhi` 私有精简 JRE 21 运行，绝不修改业务 `pom.xml` 或系统 `JAVA_HOME`。
 
 **Q4：怎么卸载 `xzhi` 接入的仓库配置？**  
-依次执行 `xzhi sync --repo . --source "$XZHI_RULES_CURRENT" --uninstall` 和 `xzhi init --repo . --uninstall`，仅移除 `xzhi` 受控块、Skills 与 MCP 节点，完整保留人工内容。
+依次执行 `xzhi sync --repo . --source "$XZHI_RULES_CURRENT" --uninstall` 和 `xzhi init --repo . --uninstall`，仅移除 `xzhi` 受控块、Skills 与 MCP 节点，完整保留人工内容。注意：`.claude/settings.json` 与 `.codex/hooks.json` 会保留人工节点语义但重新序列化格式化（非字节级原样）；若 `.xiezhi/` 下仍有 `backups/` 或人工文件，目录会按预期保留。
 
 **Q5：更多架构与计划文档在哪里？**  
 [架构与实测结论](docs/architecture.md) · [Phase 2 计划](docs/phase2-plan.md) · [Windows 适配计划](docs/windows-port-plan.md)

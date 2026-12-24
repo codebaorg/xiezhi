@@ -742,3 +742,25 @@ func TestCLIConsumesXZHIManifestEnv(t *testing.T) {
 		t.Fatalf("check ci with XZHI_MANIFEST expected manifest error/2, got rc=%d out=%s", code, out.String())
 	}
 }
+
+func TestCLIRulesSubcommandHelpReturnsZero(t *testing.T) {
+	for _, sub := range []string{"verify", "install", "list", "switch", "rollback"} {
+		for _, helpArgs := range [][]string{
+			{"rules", sub, "--help"},
+			{"rules", sub, "--help", "--json"},
+			{"rules", sub, "--json", "--help"},
+		} {
+			var out, errBuf bytes.Buffer
+			if code := run(helpArgs, strings.NewReader(""), &out, &errBuf); code != 0 {
+				t.Fatalf("%v expected 0, got %d (out=%q err=%q)", helpArgs, code, out.String(), errBuf.String())
+			}
+			if out.Len() != 0 || !strings.Contains(errBuf.String(), "Usage of rules "+sub) {
+				t.Fatalf("%v expected empty stdout and usage on stderr, got out=%q err=%q", helpArgs, out.String(), errBuf.String())
+			}
+		}
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"rules", sub, "--unknown-flag", "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "invalid_flags") {
+			t.Fatalf("rules %s --unknown-flag --json expected invalid_flags/2, got %d out=%q", sub, code, out.String())
+		}
+	}
+}
