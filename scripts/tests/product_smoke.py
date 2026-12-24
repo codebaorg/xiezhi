@@ -34,7 +34,7 @@ def unpack(archive):
 
 def run(args, cwd=None, codes=(0,), stdin=None, env=None):
     result = subprocess.run([str(a) for a in args], cwd=cwd, input=stdin,
-                            capture_output=True, text=True, env=env, timeout=240)
+                            capture_output=True, encoding="utf-8", env=env, timeout=240)
     if result.returncode not in codes:
         raise AssertionError(f"{args[0:3]}: rc={result.returncode}\n{result.stdout[-4000:]}\n{result.stderr[-4000:]}")
     return result
