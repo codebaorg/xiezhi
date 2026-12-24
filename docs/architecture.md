@@ -1,7 +1,7 @@
 # xiezhi（`xzhi`）企业级 AI 研发基础设施架构与技术选型（v4.1 含 PoC A/B 实测结论）
 
-> 状态：在 v4（`gpt-6.3-astra` 两轮审核收口 R01–R13）与 v4.1（Phase 0 / PoC A/B 实测结论）基础上，**Phase 1（M1–M4）、Phase 2 本地轨道（M1–M4）、`windows-amd64` 适配（W1–W3 + 统一 `xzhi-launcher` + OpenJDK Windows `Cp1252` 方案 A）及 E1（真实 `claude 2.1.357` 回放）均已完成并发布至 `v0.3.4`**；**E2（真实内网 GitLab）、E3（内网老仓 PoC A / `受控知识平台`）、E4（PoC C / L2 / L3）及 Phase 3–4 仍待外部环境准入**。  
-> 适用范围：Java/Spring Boot 试点起步，面向 Java/Spring Boot 存量与新建项目  
+> 状态：在 v4（`gpt-6.3-astra` 两轮审核收口 R01–R13）与 v4.1（Phase 0 / PoC A/B 实测结论）基础上，**Phase 1（M1–M4）、Phase 2 本地轨道（M1–M4）、`windows-amd64` 适配（W1–W3 + 统一 `xzhi-launcher` + OpenJDK Windows `Cp1252` 方案 A）及 E1（真实 `claude 2.1.357` 回放）均已完成并发布至 `v0.3.4`**；**E2（真实内网 GitLab）、E3（内网老仓 PoC A）、E4（PoC C / L2 / L3）及 Phase 3–4 仍待外部环境准入**。  
+> 适用范围：Java/Spring Boot 试点起步，面向存量与新建项目  
 > 命令入口：`xiezhi`（统一简写命令：**`xzhi`**；本机当前 PATH 未检出同名命令，禁止使用与 XZ Utils 冲突的 `xz`）
 
 ---
@@ -10,9 +10,9 @@
 
 结合团队现状与硬约束，建设一套面向人机协同（人工研发 + Claude Code / Codex）的统一研发基础设施：
 
-- **业务与技术现状**：业务系统 试点，Java 21 / Spring Boot 3.5.x 为主，同时存在**大量历史老项目**（JDK 8/17/21 与 Spring Boot 版本混存），采用 Maven 多模块、DDD 架构、多套隔离的中间件配置。
+- **业务与技术现状**：Java 21 / Spring Boot 3.5.x 为主，同时存在**大量历史老项目**（JDK 8/17/21 与 Spring Boot 版本混存），采用 Maven 多模块、DDD 架构，运行环境包含多套隔离的中间件配置。
 - **核心接口协议**：核心业务链路**大量使用 RPC**，Python 生态无现成客户端。
-- **已有 AI 底座**：受控知识平台（能力边界待核验）、Claude Code、Codex。
+- **已有 AI 底座**：Claude Code、Codex。
 - **建设目标**：统一工程初始化、质量门禁、业务知识/Skills 与测试验收标准，形成“实践沉淀 → 规则/模板/用例升级 → 人与 Agent 复用 → 质量与效率度量”的持续进化飞轮。
 
 ### 承诺与非承诺边界
@@ -88,11 +88,11 @@ flowchart TB
 
 - **PoC A（隔离 Maven 与规则对照）**：可立即启动，先拆独立正反例夹具。
 - **PoC B（双 Agent Hook 与 Git 快照回放）**：可在隔离受控项目启动，必须覆盖 R01（期望集合与缺席裁决）与 R02（Gitleaks 对象与忽略来源封闭）。
-- **PoC C（RPC 单条写链路探针）**：**并行推进**——仅准入**只读预检**；真写须先通过测试 / 预发环境身份、路由、制品与清理权限核验。**C 未完成不阻塞与 L3 无关的 Phase 1 范围，但 C 通过是 Phase 2 启用 L3 `smoke` 的硬前置。**
+- **PoC C（RPC 单条写链路探针）**：**并行推进**——仅准入**只读预检**；真写须先通过环境身份、路由、制品与清理权限核验。**C 未完成不阻塞与 L3 无关的 Phase 1 范围，但 C 通过是 Phase 2 启用 L3 `smoke` 的硬前置。**
 
 ### 3.2 Phase 1：MVP 首期试点（准入条件：PoC A/B 通过 + R01/R02 实证封闭）
 
-试点范围：**1 个代表性 业务系统 仓 + 1 个遗留对照仓**。
+试点范围：**1 个代表性业务仓 + 1 个遗留对照仓**。
 
 | 能力域 | 首期交付内容 | 明确边界 / 说明 |
 | --- | --- | --- |
@@ -109,7 +109,7 @@ flowchart TB
 | --- | --- | --- |
 | **静态检查** | **`PMD 7.7.0` 独立 CLI**（已定稿，替代 Checkstyle；运行于 `xzhi` 私有精简 JRE 21） | Phase 1 CI 对照 → Phase 2 按阈值切 `block` |
 | **格式化 / 架构 / 依赖** | **`spotless-lib` 独立 CLI（fat JAR）+ Eclipse Formatter XML** + **外部 `ArchUnit`** + **`Maven Enforcer`** | Phase 1 CI 对照 → Phase 2 按阈值切 `block` |
-| **知识与 Skills** | **`受控知识平台`（受控 2–3 Scope）+ Git/Wiki + `Agent Skills` + 只读 `MCP` + `xzhi sync`** | Phase 2（服务端隔离未证实前禁跨域与自动写入） |
+| **知识与 Skills** | **受控知识平台（2–3 个 Scope）+ Git/Wiki + `Agent Skills` + 只读 `MCP` + `xzhi sync`** | Phase 2（服务端隔离未证实前禁跨域与自动写入） |
 | **L1 单元测试** | **`JUnit 5 + Mockito`**（按业务仓探测引擎与 Surefire） | Phase 1 CI（业务仓既有能力） |
 | **L2 组件集成** | **`JUnit 5 + Spring Boot Test + Testcontainers`**（按需，独立影响触发） | Phase 2（内网镜像预热与容器权限隔离） |
 | **L3 独立业务验收** | **独立受保护仓：`JUnit 5 + RPC *-api & runtime + JdbcTemplate + AssertJ + Awaitility + Allure`** | Phase 0 探针 → Phase 2 核心 `smoke`（需 C 通过） |
@@ -122,7 +122,7 @@ flowchart TB
 | **`Copier`** | 不引入 | 依赖 Python；多模块 `pom.xml` 模板合并冲突率高 |
 | **Python `pre-commit` 框架** | 不引入 | 依赖 Python；Git `pre-commit` / `commit-msg` / `pre-push` 事件由单二进制 `Lefthook` 承载 |
 | **`Checkstyle`** | 不引入 | 易与 `Spotless` 重叠；静态检查已选 `PMD` |
-| **`pytest`** | **不在 MVP** | 业务系统 核心链路大量是 RPC 且无 Python 客户端；仅未来纯 HTTP 外部黑盒可按需评估 |
+| **`pytest`** | **不在 MVP** | 核心链路大量是 RPC 且无 Python 客户端；仅未来纯 HTTP 外部黑盒可按需评估 |
 | **`Semgrep`** | **MVP 暂不引入** | CLI 外壳依赖 Python、与 PMD 重叠、社区版偏单文件 AST；**Phase 3 按需 CI 引入**（离线须本地规则+禁用版本检查/网络策略+`--metrics=off`） |
 | **`OpenRewrite`** | Phase 4 按需 | 用于批量改写业务代码/升 Spring Boot（非升级 `xzhi`），须独立分支 + 全量回归 + 人工 Review |
 | **`Harbor`** | Phase 3/4 按需 | 待 L3 验收用例与历史真实任务沉淀至 20+ 道后接入 |
@@ -293,14 +293,14 @@ agent_hooks:
 
 ---
 
-## 7. 业务知识、Skills、`受控知识平台` 与分端适配
+## 7. 业务知识、Skills、受控知识平台与分端适配
 
 - **共用语义 vs 分端渲染**：`xzhi sync` 单源仅限规则语义、路径与示例，按客户端版本分别适配：
   - **Claude Code**：子目录按需加载及 local / managed 配置，独立渲染 `matcher`、事件、输入输出与 Skills 元数据。
   - **Codex**：从项目根至 `cwd` 查找 `AGENTS.override.md` 等，项目 Hook 需信任且定义变化需重审（不得每次升级改写命令字符串绕过重审）；防多来源重复执行。
 - 只管理**受控标记块**与**精确 JSON 节点**，保留人工配置、权限与个人覆盖，提供 dry-run 预览、冲突拒写、幂等、漂移检查、可逆卸载与触发自检。
-- **`受控知识平台`**：仅存经验线索与指针，强制 `owner`、来源版本、`Scope ACL`、审核状态、过期时间、撤回与审计；冲突以 Git/ADR/OpenAPI/RPC 定义/DDL 为准。若服务端无法落实 Scope 隔离，禁用跨域检索与自动写入。
-- **MCP**：Phase 2 仅接高频只读刚需（DDL/表结构、接口契约、受控知识平台）。
+- **受控知识平台**：仅存经验线索与指针，强制 `owner`、来源版本、`Scope ACL`、审核状态、过期时间、撤回与审计；冲突以 Git/ADR/OpenAPI/RPC 接口定义/DDL 为准。若服务端无法落实 Scope 隔离，禁用跨域检索与自动写入。
+- **MCP**：Phase 2 仅接高频只读刚需（DDL/表结构、接口契约、知识平台查询）。
 
 ---
 
@@ -314,7 +314,7 @@ agent_hooks:
 | `Renovate` | 试点仓集中配置 | 提 MR，禁自动合并 | 极轻配置 | 暂停 Bot（**既有未合并 MR 须人工关闭**） | 平台组 |
 | `Trivy` 漏洞扫描 | 仅 CI | 只读 | 存量 CVE 多，仅拦**新增** High/Critical | 降级 `warn` 或限时豁免 | 安全 + 平台 |
 | `Harbor` 评估平台 | 独立沙箱 | 仅沙箱写 | 零业务影响 | 停跑任务 | AI 效能组 |
-| `PITest` 变异测试 | 夜间抽样核心模块 | 仅构建输出 | 不卡 PR | 仅告警 | 业务系统 + 平台 |
+| `PITest` 变异测试 | 夜间抽样核心模块 | 仅构建输出 | 不卡 PR | 仅告警 | 业务 + 平台 |
 | `japicmp` / `revapi` | `*-api` 仓 CI | 只读 | **中高**（改变发版习惯） | 先 `warn` + `@Deprecated` 过渡再切 `block` | 架构 + 业务 |
 | `Error Prone` + `NullAway` | 仅 CI 新模块/增量 | 构建输出 | **高**（挑 JDK/Lombok、存量告警多） | 不进老仓本地编译；回退 CI profile | 平台 + 业务 |
 | `OpenRewrite` 批量改造 | 显式人工触发 | **主动改源码/POM** | **高**（合并冲突与回归风险） | 独立分支 + 全量回归 + 人工 Review；未合并关闭 MR，**已合并须 revert PR** | 架构 + 业务 |
@@ -349,14 +349,14 @@ agent_hooks:
 - **CI 独立裁决通过标准**：**合规提交即使跳过本地检查也能在 CI 完整复核后通过；含必选违规或缺失证据（整条流水线缺失、缺单模块、全部跳过、错误 SHA、旧报告、伪造成功、下游取消/超时）的提交无法合并。**
 
 ### PoC C — 单条 RPC 写链路探针（先只读预检，再受控真写）
-- **只读预检（可立即启动）**：验证 `test` / `staging` 测试 / 预发环境身份、真实 provider/DB/MQ 路由、部署制品摘要、只读查询与限定租户 `runId` 清理权限；错环境/错制品/缺配置拒跑且业务写入次数为零。
+- **只读预检（可立即启动）**：验证测试 / 预发环境身份、真实 provider/DB/MQ 路由、部署制品摘要、只读查询与限定租户 `runId` 清理权限；错环境/错制品/缺配置拒跑且业务写入次数为零。
 - **受控真写（预检通过后）**：各跑通 1 条合成数据写链路（新增或更新），覆盖同租户并发、写 RPC 超时幂等对账、迟到重复/乱序消息、故意错误预期与错误制品；验证同一轮达到目标版本且满足稳定窗口、错误预期必红、清理观察窗口结束后的残留数与资源回收；零敏感信息泄漏。
 
 ---
 
 ## 10. 待内网实测确认的开放项
 
-1. 内网 `受控知识平台` 服务端 Scope 隔离、审核撤回与 ACL 实际能力。
+1. 受控知识平台服务端 Scope 隔离、审核撤回与 ACL 实际能力。
 2. 内部 RPC SDK 脱离业务 Spring 容器的最小 runtime 依赖、鉴权、注册中心路由与连接生命周期。
 3. 目标老仓中 `mvnd` 对实际 JDK 组合、私有构建扩展与 `Maven Enforcer` 规则/坐标的兼容情况。
 4. 内网制品库托管锁版清单（含精简 JRE 21 与 `spotless-lib` CLI fat JAR）、独立信任根签名验证、离线缓存包与受保护 CI 外部必需状态配置方式。
@@ -388,5 +388,5 @@ agent_hooks:
 
 ### 11.3 尚未实测（进入后续阶段前补齐）
 - 真实 GitLab CI 受保护合并阻断演练（E2，本地 `xzhi adjudicate` 8/8 矩阵已模拟通过，缺内网 GitLab 与受保护分支权限；另仓库尚无 `.gitlab-ci.yml` 模板与 `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` 空值回退实现）。
-- 真实内网多模块老仓（含私有 Parent、Profile、Lombok、JDK 8）PoC A 复验与 `受控知识平台` 隔离核验（E3）。
-- PoC C（RPC `test` / `staging` 测试 / 预发环境只读预检与受控真写）及 L2 / L3 试点（E4）。
+- 真实内网多模块老仓（含私有 Parent、Profile、Lombok、JDK 8）PoC A 复验与受控知识平台隔离核验（E3）。
+- PoC C（RPC 测试 / 预发环境只读预检与受控真写）及 L2 / L3 试点（E4）。

@@ -1,6 +1,6 @@
 # Phase 1 实施计划（`xzhi` MVP 核心能力落地）
 
-> 基线文档：[architecture.md](architecture.md)（v4.1，SHA-256: `5a4cd8436579655472aa42bad33e978e1631a23c8ce5ec1673b09ca8eddf2f14`）  
+> 基线文档：[architecture.md](architecture.md)（v4.1，SHA-256: `4d3bf2b21f30874999c2657d2fa785f31d6c90bb928be529ca7827df37d5833d`）  
 > 协作模式：**DeepSeek（`dsh`）执行实现 → Antigravity `Gemini Neon (High)` 独立只读审核**  
 > 约束：**Go `go.mod` 保持零第三方依赖（纯 Go 1.25 标准库，完全离线编译测试）**；业务项目 `pom.xml` 免加任何治理依赖或插件。
 
@@ -17,7 +17,7 @@
 4. **M4 — Go 统一 Java 检查编排（`PMD 7.7.0 CLI` + `spotless-lib CLI` + `ArchUnit` + `Maven Enforcer`）与 `check --stage=ci` → `adjudicate` 端到端闭环**
 
 ### 1.2 非目标（严控范围）
-- 不实现 Phase 2 的完整 `xzhi sync`（`CLAUDE.md`/`AGENTS.md` 知识渲染、Skills、`受控知识平台`、只读 `MCP`）与 L3 RPC `smoke`。
+- 不实现 Phase 2 的完整 `xzhi sync`（`CLAUDE.md`/`AGENTS.md` 知识渲染、Skills、受控知识平台、只读 `MCP`）与 L3 RPC `smoke`。
 - 不实现 `Semgrep`（Phase 3）、`OpenRewrite`（Phase 4）、`Harbor`/`Langfuse`/`Backstage`。
 - 不静默修改业务源码、`pom.xml` 或用户全局 `JAVA_HOME` / `PATH` / `~/.codex` / `~/.claude`。
 - 本机无 Claude Code CLI 与内网 GitLab 时，对应外部联调继续诚实标为未覆盖，绝不伪造 `PASS`。

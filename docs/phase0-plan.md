@@ -26,7 +26,7 @@
 
 ### 1.2 非目标
 - 不写 `java-rules/`（PMD/ArchUnit/Spotless JAR 留待真实业务仓 PoC A）。
-- 不实现 `xzhi sync`、`受控知识平台`、`MCP`、L3 RPC、`OpenRewrite`、YAML 解析器或静默 `fix`。
+- 不实现 `xzhi sync`、受控知识平台、`MCP`、L3 RPC、`OpenRewrite`、YAML 解析器或静默 `fix`。
 - 不实现完整的内网制品分发/签名校验（Phase 0 仅支持显式传入受信任路径与 SHA-256 摘要校验参数）。
 - 不修改仓库外任何用户文件或全局 Git/Agent 配置；不提交编译产物。
 

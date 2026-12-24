@@ -1,6 +1,6 @@
 # Phase 2 实施计划（`xzhi` 协同分发、安全修复与生产试点准入）
 
-> 基线文档：[architecture.md](architecture.md)（v4.1，SHA-256: `5a4cd8436579655472aa42bad33e978e1631a23c8ce5ec1673b09ca8eddf2f14`）  
+> 基线文档：[architecture.md](architecture.md)（v4.1，SHA-256: `4d3bf2b21f30874999c2657d2fa785f31d6c90bb928be529ca7827df37d5833d`）  
 > 前置状态：Phase 0 离线原型与 PoC A/B 加固已完成；Phase 1（M1–M4）全部通过 `Gemini Neon (High)` 独立复审收官（commit `cd6c130`，14/14 包全绿，零第三方依赖）。  
 > 协作模式：**Antigravity worker 执行实现 → Antigravity `Gemini Neon (High)` 独立只读审核**  
 > 约束：**Go `go.mod` 保持零第三方依赖（纯 Go 1.25 标准库，完全离线编译测试）**；业务项目 `pom.xml` 免加任何治理依赖或插件。
@@ -12,15 +12,15 @@
 为避免内网环境依赖阻塞本地能力迭代，Phase 2 拆分为**两条解耦轨道**：
 
 1. **本地可独立交付轨道（M1–M4）**：补齐 `architecture.md` 预留的 `xzhi fix`、`xzhi sync`、`xzhi new`/`migrate`、多模块 CI 粒度增强与分发打包闭环。
-2. **外部 / 内网联调轨道（E1–E4）**：补齐真实 `claude` CLI 回放、GitLab CI 受保护合并演练、内网老仓与 `受控知识平台` / 只读 MCP 核验、以及 PoC C（RPC 测试 / 预发环境探针，作为 L3 `smoke` 的硬前置）和 L2/L3 试点。
+2. **外部 / 内网联调轨道（E1–E4）**：补齐真实 `claude` CLI 回放、GitLab CI 受保护合并演练、内网老仓与受控知识平台 / 只读 MCP 核验、以及 PoC C（RPC 环境探针，作为 L3 `smoke` 的硬前置）和 L2/L3 试点。
 
 ### 非目标（严控范围）
 - 不实现 `Semgrep`（Phase 3 按需 CI 引入，默认 `warn`）。
 - 不实现 `OpenRewrite`（Phase 4 批量改造，独立分支 + 人工 Review）。
 - 不引入 `Harbor`（Phase 3/4，待 L3 用例沉淀至 20+ 道后）、`Langfuse`、`Backstage`（Phase 4）。
-- 不在未验证 `受控知识平台` 服务端 Scope 隔离前开启跨域检索或自动写入。
+- 不在未验证受控知识平台服务端 Scope 隔离前开启跨域检索或自动写入。
 - 不静默修改业务 `pom.xml`、源码、或用户全局 `JAVA_HOME` / `PATH` / `~/.codex` / `~/.claude`。
-- 对本机缺失的外部环境（`claude` CLI、内网 GitLab、RPC 测试 / 预发环境、`受控知识平台`）继续诚实标为 `UNCOVERED` / 待验证，绝不伪造 `PASS`。
+- 对本机缺失的外部环境（`claude` CLI、内网 GitLab、RPC 测试环境、受控知识平台）继续诚实标为 `UNCOVERED` / 待验证，绝不伪造 `PASS`。
 
 ---
 
@@ -49,8 +49,8 @@
       - **`AGENTS.md`（唯一正文真源）**：维护受控标记块 `<!-- xzhi:begin -->` / `<!-- xzhi:end -->`（规约、分层约束、验证命令、受保护路径提示），保留人工补充段落，并尊重 `AGENTS.override.md` 优先级。
       - **`CLAUDE.md`（极薄桥接文件）**：默认仅维护 1 行 `@AGENTS.md` 引用（受控标记块内，保留人工补充的 Claude 专属内容与子目录按需加载说明），不重复维护正文。
       - **Skills 分端渲染**：从受控 `rules-pack` 的 `skills/<skill-id>/`（含 `SKILL.md`、`meta.json` 与可选只读 `references/`，带 `owner`/版本/SHA-256，默认按文档型准入、脚本须白名单审批）按客户端版本与 schema 差异分别输出至 Claude Code 与 Codex，并检查多来源重复触发风险。
-      - **MCP 只读清单受控渲染**：从受控 `rules-pack` 的 `mcp/catalog.json`（Phase 2 仅限高频只读刚需：DDL/表结构、接口契约、`受控知识平台` 查询；**严禁明文密钥/Token**，仅允许 `${ENV_VAR}` 占位符与受控端点模板）按两家客户端各自配置 schema 精确合并受控节点，保留用户人工配置的其他 MCP。
-    - **`受控知识平台` 职责边界**：`受控知识平台` 仅承载动态经验线索/指针（通过上述只读 MCP 查询），**不托管 Skills 正文/脚本、MCP 配置或检查规则**；冲突以 Git / ADR / OpenAPI / RPC 定义 / DDL 为准。
+      - **MCP 只读清单受控渲染**：从受控 `rules-pack` 的 `mcp/catalog.json`（Phase 2 仅限高频只读刚需：DDL/表结构、接口契约、知识平台查询；**严禁明文密钥/Token**，仅允许 `${ENV_VAR}` 占位符与受控端点模板）按两家客户端各自配置 schema 精确合并受控节点，保留用户人工配置的其他 MCP。
+    - **受控知识平台职责边界**：受控知识平台仅承载动态经验线索/指针（通过上述只读 MCP 查询），**不托管 Skills 正文/脚本、MCP 配置或检查规则**；冲突以 Git / ADR / OpenAPI / RPC 接口定义 / DDL 为准。
     - **保护已信任 Hook 稳定**：`sync` 不得在升级时无故改写 `.codex/hooks.json` 中已信任的命令字符串，避免无意义触发 Codex 重审。
     - 记录源版本与受控块 SHA-256 摘要用于幂等与漂移判定；模板渲染禁止透传未受控自由文本作为模型指令。
 - **验收**：
@@ -112,15 +112,15 @@
 | --- | --- | --- | --- |
 | **E1** | **真实 `claude` CLI Hook 端到端回放** | 覆盖 `PostToolUse`（`Edit`/`Write`）、`Stop`（默认零续跑与 `allow_continue=true` 有界续跑 ≤2）、`CLAUDE.md` 按需加载、未信任与变更重审、与 Codex 差异矩阵归档 | 需安装 `claude` CLI |
 | **E2** | **真实 GitLab CI 受保护合并阻断演练** | 合规提交跳过本地预检仍可在 CI 全量通过；必选违规、整条流水线缺失、缺单模块、全部跳过、错误 SHA、旧报告、伪造成功、下游取消/超时均无法合并；`CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` 为空分支覆盖 | 需内网 GitLab 与受保护分支权限 |
-| **E3** | **内网存量老仓 PoC A 复验 + `受控知识平台` & 只读 MCP 评估** | 1 个代表性 业务系统 仓 + 1 个历史 JDK 8/私有 Parent/Profile/Lombok 老仓实测 `mvnd`/`Enforcer`/`PMD`/`spotless-cli`/`ArchUnit` 误报率与 P50/P95；实测 `受控知识平台` 服务端 Scope 隔离、审核撤回与 ACL；评估 DDL/契约/受控知识平台 只读 MCP 接入方案 | 需内网仓库、制品镜像与 `受控知识平台` 凭证 |
-| **E4** | **PoC C（RPC 测试 / 预发环境探针）+ L2 / L3 试点** | **硬前置**：先完成 `test` / `staging` 测试 / 预发环境只读预检（身份、路由、制品摘要、只读查询、限定租户 `runId` 清理权限），错环境/错制品零写入拒跑；通过后再执行受控真写（幂等对账、`Awaitility` 同轮稳定窗口、清理观察窗口、脱敏、四类身份分离）；并行评估按影响触发的 L2（`Testcontainers`）内网镜像预热与容器隔离 | **PoC C 通过是启用 L3 `acceptance-test` `smoke` 的硬前置** |
+| **E3** | **内网存量老仓 PoC A 复验 + 受控知识平台 & 只读 MCP 评估** | 1 个代表性业务仓 + 1 个历史 JDK 8/私有 Parent/Profile/Lombok 老仓实测 `mvnd`/`Enforcer`/`PMD`/`spotless-cli`/`ArchUnit` 误报率与 P50/P95；实测受控知识平台服务端 Scope 隔离、审核撤回与 ACL；评估 DDL/契约/知识平台只读 MCP 接入方案 | 需内网仓库、制品镜像与知识平台凭证 |
+| **E4** | **PoC C（RPC 环境探针）+ L2 / L3 试点** | **硬前置**：先完成测试 / 预发环境只读预检（身份、路由、制品摘要、只读查询、限定租户 `runId` 清理权限），错环境/错制品零写入拒跑；通过后再执行受控真写（幂等对账、`Awaitility` 同轮稳定窗口、清理观察窗口、脱敏、四类身份分离）；并行评估按影响触发的 L2（`Testcontainers`）内网镜像预热与容器隔离 | **PoC C 通过是启用 L3 `acceptance-test` `smoke` 的硬前置** |
 
 ---
 
 ## 4. `warn → block` 切换门槛（Phase 2 治理纪律）
 
 任一规则（`PMD`、`spotless-cli`、`ArchUnit`、`Enforcer`）从 `warn` 切至 `block` 前，必须公布并经评审批准以下真实样本证据：
-- 样本仓（含代表性 业务系统 仓与至少 1 个遗留对照仓）、硬件规格、工具锁版摘要、文件规模与样本数。
+- 样本仓（含代表性业务仓与至少 1 个遗留对照仓）、硬件规格、工具锁版摘要、文件规模与样本数。
 - 冷/暖耗时定义、**P50 / P95**、超时率、**未覆盖率**、降级率与人工复核的**误报率**。
 - 存量问题冻结口径（`ArchUnit` 只读分片基线、PMD/格式按受保护基点定义新增、真实密钥永不冻结）。
 - 回滚验证：确认单规则切回 `warn`/`off` 与整套兼容组合回滚均有效（且不可绕过受保护 CI 策略）。
