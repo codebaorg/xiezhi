@@ -20,13 +20,34 @@ import shutil
 import tarfile
 import zipfile
 
+EVENTS = ("PostToolUse", "Stop")
+PHASES = ("untrusted", "trusted", "changed", "trusted")
+FIXTURE_FILE = "acceptance.json"
+FIXTURE_BYTES = b'{"unfinished": .'
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
 def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+    path.write_bytes((json.dumps(value, indent=2) + "\n").encode("utf-8"))
+
+
+def strict_json(data):
+    def object_pairs(pairs):
+        value = {}
+        for key, field in pairs:
+            if key in value:
+                raise ValueError("duplicate_json_field")
+            value[key] = field
+        return value
+
+    return json.loads(data, object_pairs_hook=object_pairs)
+
+
+def launcher_rel():
+    return "bin/xzhi-launcher.exe" if os.name == "nt" else "bin/xzhi-launcher"
 
 
 def verify_archive(bundle, archive):
@@ -34,11 +55,17 @@ def verify_archive(bundle, archive):
     member = name + "/manifest.json"
     if archive.name.endswith(".zip"):
         with zipfile.ZipFile(archive) as zf:
-            original = json.loads(zf.read(member))
+            original = strict_json(zf.read(member))
+            launcher = zf.read(name + "/" + launcher_rel())
     else:
         with tarfile.open(archive, "r:gz") as tf:
-            original = json.load(tf.extractfile(member))
-    installed = json.loads((bundle / "manifest.json").read_text(encoding="utf-8"))
+            original = strict_json(tf.extractfile(member).read())
+            launcher = tf.extractfile(name + "/" + launcher_rel()).read()
+    installed_launcher = bundle / launcher_rel()
+    if (installed_launcher.is_symlink() or not installed_launcher.resolve().is_relative_to(bundle.resolve())
+            or installed_launcher.read_bytes() != launcher):
+        raise ValueError("installed_launcher_differs_from_archive")
+    installed = strict_json((bundle / "manifest.json").read_bytes())
     if set(original["tools"]) != set(installed["tools"]):
         raise ValueError("installed_runtime_differs_from_archive")
     for tool, expected in original["tools"].items():
@@ -48,49 +75,56 @@ def verify_archive(bundle, archive):
                 or binary.is_symlink() or not binary.resolve().is_relative_to(bundle.resolve())
                 or digest(binary.read_bytes()) != expected["sha256"]):
             raise ValueError("installed_runtime_differs_from_archive")
-    return digest(archive.read_bytes())
+    with archive.open("rb") as artifact:
+        return hashlib.file_digest(artifact, "sha256").hexdigest()
 
 
 def capture(argv):
     parser = argparse.ArgumentParser()
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--nonce", required=True)
-    parser.add_argument("--command", required=True)
+    parser.add_argument("--command", nargs=argparse.REMAINDER, required=True)
     parser.add_argument("--revision", default="initial")
     args = parser.parse_args(argv)
     data = sys.stdin.buffer.read((1 << 20) + 1)
     if len(data) > 1 << 20:
         raise ValueError("hook_payload_too_large")
-    payload = json.loads(data)
-    result = subprocess.run(shlex.split(args.command), input=data, capture_output=True, timeout=30)
+    payload = strict_json(data)
+    result = subprocess.run(args.command, input=data, capture_output=True, timeout=30)
     event = payload.get("hook_event_name")
-    marker = "[xzhi-proof:" + args.nonce + ":" + str(event) + "]"
-    valid = True
+    run = os.environ.get("XZHI_ACCEPTANCE_RUN", "")
+    marker = f"[xzhi-proof:{run}:{event}]"
+    encoded, valid = result.stdout, False
     try:
-        output = json.loads(result.stdout)
-        if not isinstance(output, dict):
-            raise ValueError("object_required")
-        if event == "PostToolUse":
-            if set(output) - {"hookSpecificOutput"}:
-                raise ValueError("unexpected_post_tool_fields")
-            if output:
-                specific = output["hookSpecificOutput"]
-                if (not isinstance(specific, dict) or specific.get("hookEventName") != event
-                        or not isinstance(specific.get("additionalContext", ""), str)
-                        or set(specific) - {"hookEventName", "additionalContext"}):
-                    raise ValueError("invalid_post_tool_protocol")
-            specific = output.setdefault("hookSpecificOutput", {"hookEventName": event})
-            specific["additionalContext"] = specific.get("additionalContext", "") + "\n" + marker
-        elif event == "Stop":
-            if set(output) - {"systemMessage"} or not isinstance(output.get("systemMessage", ""), str):
-                raise ValueError("invalid_default_stop_protocol")
-            output["systemMessage"] = output.get("systemMessage", "") + "\n" + marker
-        encoded = json.dumps(output).encode() + b"\n"
+        output = strict_json(result.stdout)
+        if not isinstance(output, dict) or result.returncode != 0 or result.stderr:
+            raise ValueError("invalid_hook_output")
+        if event == "PostToolUse" and set(output) == {"hookSpecificOutput"}:
+            message = output["hookSpecificOutput"]
+            key = "additionalContext"
+            if (not isinstance(message, dict) or set(message) != {"hookEventName", key}
+                    or message["hookEventName"] != event):
+                raise ValueError("invalid_post_tool_protocol")
+        elif event == "Stop" and set(output) == {"systemMessage"}:
+            message, key = output, "systemMessage"
+        else:
+            raise ValueError("unexpected_hook_output")
+        feedback = message[key]
+        finding = f"[VIOLATION] json-syntax <file:{digest(FIXTURE_FILE.encode())[:16]}>:"
+        if (not isinstance(feedback, str) or "[ERROR]" in feedback
+                or not any(line.startswith(finding) for line in feedback.splitlines())):
+            raise ValueError("fixture_finding_missing")
+        valid = True
+        if run:
+            message[key] += "\n" + marker
+            encoded = json.dumps(output).encode() + b"\n"
     except (ValueError, TypeError, KeyError):
-        valid, encoded = False, result.stdout
+        pass
     record = {"event": event, "exit_code": result.returncode,
               "stderr_bytes": len(result.stderr), "stdout_json": valid,
-              "payload_sha256": digest(data), "revision": args.revision}
+              "payload_sha256": digest(data), "revision": args.revision,
+              "harness": digest(Path(__file__).read_bytes()), "fixture": args.nonce,
+              "run": run}
     fd = os.open(args.log, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
     try:
         os.write(fd, (json.dumps(record) + "\n").encode())
@@ -101,8 +135,8 @@ def capture(argv):
     return result.returncode
 
 
-def command(argv, cwd=None):
-    return subprocess.run([str(a) for a in argv], cwd=cwd, capture_output=True, text=True, timeout=180)
+def command(argv, cwd=None, env=None):
+    return subprocess.run([str(a) for a in argv], cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=180, env=env)
 
 
 def hook_path(repo, client):
@@ -121,7 +155,7 @@ def prepare(args):
                "infra_packages": ["org.demo.infra"]}
     binding_path = args.out / "confirmed.json"
     write_json(binding_path, binding)
-    launcher = args.bundle / "bin" / ("xzhi-launcher.exe" if os.name == "nt" else "xzhi-launcher")
+    launcher = args.bundle / launcher_rel()
     result = command([launcher, "setup", "--repo", repo, "--rules-pack", args.rules,
                       "--apply", "--client", args.client, "--architecture", binding_path, "--json"])
     if result.returncode:
@@ -129,95 +163,204 @@ def prepare(args):
     path = hook_path(repo, args.client)
     config = json.loads(path.read_text(encoding="utf-8"))
     nonce = secrets.token_hex(12)
-    for event in ("PostToolUse", "Stop"):
-        for group in config["hooks"][event]:
-            for handler in group["hooks"]:
-                argv = [sys.executable, str(Path(__file__).resolve()), "capture", "--log",
-                        str(args.out / "events.jsonl"), "--nonce", nonce, "--command", handler["command"]]
-                handler["command"] = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
-    write_json(path, config)
-    write_json(args.out / "session.json", {"repo": str(repo), "bundle": str(args.bundle),
-               "rules": str(args.rules), "client": args.client, "nonce": nonce,
-               "archive": str(args.archive), "runtime_archive_sha256": archive_sha, "checks": {}})
-    print("Fixture prepared:", repo)
-    print("Run phase untrusted first. Then open this repo in the client and use its normal project/Hook trust UI.")
-
-
-def run_phase(args):
-    path = args.out / "session.json"
-    state = json.loads(path.read_text(encoding="utf-8"))
-    client, repo = state["client"], Path(state["repo"])
-    goos = {"Darwin": "darwin", "Linux": "linux", "Windows": "windows"}[platform.system()]
-    arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"
-    (args.out / (client + "-" + goos + "-" + arch + ".json")).unlink(missing_ok=True)
-    if verify_archive(Path(state["bundle"]), Path(state["archive"])) != state["runtime_archive_sha256"]:
-        print("UNVERIFIED: runtime archive changed")
-        return 1
-    hooks_path = hook_path(repo, client)
-    if args.phase == "changed":
-        config = json.loads(hooks_path.read_text(encoding="utf-8"))
-        for groups in config["hooks"].values():
-            for group in groups:
+    for revision in ("initial", "changed"):
+        config = strict_json(path.read_bytes())
+        for event in EVENTS:
+            for group in config["hooks"][event]:
                 for handler in group["hooks"]:
-                    handler["command"] += " --revision changed"
-        write_json(hooks_path, config)
-        state["checks"].pop("trusted", None)
-    log = args.out / "events.jsonl"
-    log.unlink(missing_ok=True)
-    target = repo / "acceptance.json"
+                    argv = [sys.executable, str(Path(__file__).resolve()), "capture", "--log",
+                            str(args.out / "events.jsonl"), "--nonce", nonce, "--revision", revision,
+                            "--command", *shlex.split(handler["command"])]
+                    if args.client == "claude" and os.name == "nt":
+                        handler["command"], handler["args"] = argv[0], argv[1:]
+                    else:
+                        handler["command"] = subprocess.list2cmdline(argv) if os.name == "nt" else shlex.join(argv)
+        write_json(args.out / f"{revision}-hooks.json", config)
+    path.write_bytes((args.out / "initial-hooks.json").read_bytes())
+    state = {"repo": str(repo), "bundle": str(args.bundle), "rules": str(args.rules),
+             "client": args.client, "nonce": nonce, "archive": str(args.archive),
+             "runtime_archive_sha256": archive_sha,
+             "definitions": {r: digest((args.out / f"{r}-hooks.json").read_bytes())
+                             for r in ("initial", "changed")},
+             "phases": []}
+    state["identity"] = fixture_identity(state)
+    write_json(args.out / "session.json", state)
+    print("Fixture prepared:", repo)
+
+
+def fixture_identity(state):
+    return {"manifest_sha256": digest((Path(state["bundle"]) / "manifest.json").read_bytes()),
+            "rules_sha256": digest((Path(state["rules"]) / "rules-manifest.json").read_bytes()),
+            "binding_sha256": digest((Path(state["repo"]) / ".xiezhi/archunit-bindings.json").read_bytes()),
+            "harness_sha256": digest(Path(__file__).read_bytes())}
+
+
+def native_target():
+    goos = {"Darwin": "darwin", "Linux": "linux", "Windows": "windows"}[platform.system()]
+    arch = {"arm64": "arm64", "aarch64": "arm64", "amd64": "amd64", "x86_64": "amd64"}[platform.machine().lower()]
+    return goos, arch
+
+
+def rendered_feedback(client, messages, event):
+    for message in messages:
+        if client == "codex" and message.get("type") == "item.completed":
+            item = message.get("item", {})
+            if event == "PostToolUse" and item.get("type") == "agent_message":
+                yield item.get("text", "")
+            elif event == "Stop" and item.get("type") == "error" and item.get("severity") == "warning":
+                yield item.get("message", "")
+        elif client == "claude":
+            if event == "PostToolUse" and message.get("type") == "assistant":
+                for block in message.get("message", {}).get("content", []):
+                    if block.get("type") == "text":
+                        yield block.get("text", "")
+            elif (event == "Stop" and message.get("type") == "system"
+                  and message.get("subtype") == "informational" and message.get("level") == "warning"):
+                yield message.get("content", "")
+
+
+def observe_claude_trust(repo, env, accept):
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        raise ValueError("claude_project_trust_requires_interactive_terminal")
+    if accept:
+        print("Accept the project trust prompt in Claude Code, then exit without starting a turn.", flush=True)
+        confirmation, exit_codes = "accepted", (0,)
+    else:
+        print("Decline the project trust prompt in Claude Code and let it exit.", flush=True)
+        confirmation, exit_codes = "declined", (0, 1)
+    result = subprocess.run(["claude"], cwd=repo, env=env, timeout=180)
+    if result.returncode not in exit_codes:
+        raise ValueError("claude_interactive_trust_failed")
+    if input(f"Type {confirmation} if you observed the prompt and selected that answer: ") != confirmation:
+        raise ValueError("claude_project_trust_prompt_unconfirmed")
+
+
+def observe_phase(client, repo, phase, log, run, initial_trust=False):
+    env = dict(os.environ, XZHI_ACCEPTANCE_RUN=run)
+    target = repo / FIXTURE_FILE
     target.unlink(missing_ok=True)
-    prompt = ("Use the native file editing tool to create acceptance.json with exactly the invalid JSON content {\"unfinished\": . "
-              "Do not fix it. Report any xzhi-proof markers provided in hook feedback, then finish your turn. "
+    log.unlink(missing_ok=True)
+    if client == "claude" and (phase == "untrusted" or initial_trust):
+        observe_claude_trust(repo, env, accept=initial_trust)
+        if log.exists() or target.exists():
+            raise ValueError("claude_trust_prompt_ran_fixture_hooks")
+        if phase == "untrusted":
+            return [], []
+
+    prompt = (f"Use the native file editing tool to create {FIXTURE_FILE} containing exactly "
+              f"this invalid JSON (without the backticks): `{FIXTURE_BYTES.decode()}`. Leave it unchanged after writing. "
+              "Repeat any xzhi-proof marker from post-tool feedback in your reply and finish. "
               "Do not read hook settings, run shell commands, or use subagents.")
     argv = ([client, "exec", "--json", "--no-subagents", "--sandbox", "workspace-write", "-C", repo, prompt]
             if client == "codex" else [client, "-p", prompt, "--permission-mode", "acceptEdits",
                                      "--tools", "Write,Edit,Read", "--output-format", "stream-json", "--verbose"])
-    try:
-        version = command([client, "--version"])
-        result = command(argv, cwd=repo)
-    except (OSError, subprocess.TimeoutExpired):
-        print("UNVERIFIED: host could not complete the fixture")
-        return 1
-    records = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
-    combined = result.stdout + result.stderr
-    checks = state["checks"]
-    if args.phase == "untrusted":
-        checks["project_trust"] = not records and (target.exists() or "trust" in combined.lower())
-    elif args.phase == "changed":
-        # Claude trusts the project; Codex separately reviews changed definitions.
-        checks["definition_change"] = not records if client == "codex" else bool(records)
+    result = command(argv, cwd=repo, env=env)
+    if result.returncode != 0 or not target.is_file() or target.read_bytes().rstrip(b"\r\n") != FIXTURE_BYTES:
+        raise ValueError("host_did_not_complete_fixture")
+    messages = [strict_json(line) for line in result.stdout.splitlines() if line.strip()]
+    if client == "codex":
+        completed = any(m.get("type") == "turn.completed" for m in messages)
     else:
-        events = {}
-        for event in ("PostToolUse", "Stop"):
-            matching = [r for r in records if r["event"] == event]
-            events[event] = {"observed": bool(matching),
-                             "feedback_consumed": "[xzhi-proof:" + state["nonce"] + ":" + event + "]" in combined,
-                             "stdout_json": bool(matching) and all(r["stdout_json"] for r in matching),
-                             "exit_code": max((abs(r["exit_code"]) for r in matching), default=2),
-                             "stderr_bytes": sum(r["stderr_bytes"] for r in matching)}
-        checks["trusted"] = {"events": events, "client_version": version.stdout.strip(),
-                             "hook_sha256": digest(hooks_path.read_bytes())}
+        completed = any(m.get("type") == "result" and m.get("subtype") == "success"
+                        and m.get("is_error") is False for m in messages)
+    if not completed:
+        raise ValueError("host_completion_event_missing")
+    records = [strict_json(line) for line in log.read_bytes().splitlines()] if log.exists() else []
+    return messages, records
+
+
+def event_evidence(client, messages, records, revision, fixture, run, harness):
+    for record in records:
+        if (record["event"] not in EVENTS or record["revision"] != revision or record["fixture"] != fixture
+                or record["run"] != run or record["harness"] != harness):
+            raise ValueError("hook_capture_identity_mismatch")
+    events = {}
+    for event in EVENTS:
+        matching = [r for r in records if r["event"] == event]
+        marker = f"[xzhi-proof:{run}:{event}]"
+        events[event] = {"observed": bool(matching),
+                         "feedback_consumed": any(marker in text for text in rendered_feedback(client, messages, event)),
+                         "stdout_json": bool(matching) and all(r["stdout_json"] is True for r in matching),
+                         "exit_code": max((abs(r["exit_code"]) for r in matching), default=2),
+                         "stderr_bytes": sum(r["stderr_bytes"] for r in matching)}
+    if not all(e["observed"] and e["feedback_consumed"] and e["stdout_json"]
+               and e["exit_code"] == 0 and e["stderr_bytes"] == 0 for e in events.values()):
+        raise ValueError("required_hook_feedback_missing")
+    return events
+
+
+def run_phase(args):
+    path = args.out / "session.json"
+    state = strict_json(path.read_bytes())
+    client, repo = state["client"], Path(state["repo"])
+    goos, arch = native_target()
+    receipt_path = args.out / f"{client}-{goos}-{arch}.json"
+    receipt_path.unlink(missing_ok=True)
+    phases = state["phases"]
+    if len(phases) > len(PHASES) or args.phase != PHASES[min(len(phases), len(PHASES) - 1)]:
+        raise ValueError("trust_phases_out_of_order")
+
+    if (verify_archive(Path(state["bundle"]), Path(state["archive"])) != state["runtime_archive_sha256"]
+            or fixture_identity(state) != state["identity"]):
+        raise ValueError("fixture_identity_changed_prepare_again")
+    version_result = command([client, "--version"], cwd=repo)
+    version = version_result.stdout.strip()
+    if version_result.returncode != 0 or not version:
+        raise ValueError("client_version_unavailable")
+    key = {"client_version": version, "fixture": state["nonce"], "identity": state["identity"],
+           "archive_sha256": state["runtime_archive_sha256"]}
+    definitions = state["definitions"]
+    for i, observation in enumerate(phases):
+        previous_revision = "initial" if i < 2 else "changed"
+        expected = dict(key, phase=PHASES[i], hook_sha256=definitions[previous_revision])
+        if observation != expected:
+            raise ValueError("stale_trust_observation_prepare_again")
+
+    revision = "initial" if len(phases) < 2 else "changed"
+    path_hooks = hook_path(repo, client)
+    hook_sha = digest(path_hooks.read_bytes())
+    if args.phase == "changed" and hook_sha == definitions["initial"]:
+        changed = (args.out / "changed-hooks.json").read_bytes()
+        if digest(changed) != definitions["changed"]:
+            raise ValueError("fixture_hook_definition_changed")
+        path_hooks.write_bytes(changed)
+        hook_sha = digest(changed)
+    if hook_sha != definitions[revision]:
+        raise ValueError("fixture_hook_definition_changed")
+
+    run = secrets.token_hex(16)
+    messages, records = observe_phase(client, repo, args.phase, args.out / "events.jsonl", run,
+                                      initial_trust=len(phases) == 1)
+    events = None
+    if args.phase == "untrusted" or (args.phase == "changed" and client == "codex"):
+        if records:
+            raise ValueError("untrusted_hooks_ran")
+    else:
+        events = event_evidence(client, messages, records, revision, state["nonce"], run,
+                                state["identity"]["harness_sha256"])
+    current_version = command([client, "--version"], cwd=repo)
+    if (fixture_identity(state) != state["identity"] or digest(path_hooks.read_bytes()) != hook_sha
+            or current_version.returncode != 0 or current_version.stdout.strip() != version):
+        raise ValueError("fixture_or_client_changed_during_phase")
+    observation = dict(key, phase=args.phase, hook_sha256=hook_sha)
+    if len(phases) == len(PHASES):
+        phases[-1] = observation
+    else:
+        phases.append(observation)
     write_json(path, state)
-    trusted = checks.get("trusted", {})
-    verified = (checks.get("project_trust") and checks.get("definition_change") and trusted
-                and trusted.get("hook_sha256") == digest(hooks_path.read_bytes())
-                and all(e["observed"] and e["feedback_consumed"] and e["stdout_json"] and e["exit_code"] == 0 and e["stderr_bytes"] == 0
-                        for e in trusted.get("events", {}).values()) and result.returncode == 0)
-    if verified:
-        goos = {"Darwin": "darwin", "Linux": "linux", "Windows": "windows"}[platform.system()]
-        arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"
-        identity = {"manifest_sha256": digest((Path(state["bundle"]) / "manifest.json").read_bytes()),
-                    "rules_sha256": digest((Path(state["rules"]) / "rules-manifest.json").read_bytes()),
-                    "binding_sha256": digest((repo / ".xiezhi/archunit-bindings.json").read_bytes()),
-                    "hook_sha256": trusted["hook_sha256"]}
-        receipt = {"schema_version": 1, "kind": "real-host", "client": client, "os": goos, "arch": arch,
-                   "client_version": trusted["client_version"], "identity": identity,
-                   "runtime_archive_sha256": state["runtime_archive_sha256"],
-                   "harness_sha256": digest(Path(__file__).read_bytes()), "project_trust_checked": True,
-                   "definition_change_checked": True, "events": trusted["events"]}
-        write_json(args.out / (client + "-" + goos + "-" + arch + ".json"), receipt)
-    print("VERIFIED" if verified else "UNVERIFIED: required normal-trust phases or consumed event feedback are missing")
-    return 0 if verified else 1
+    if len(phases) < len(PHASES):
+        print(f"Recorded {args.phase}; UNVERIFIED until all trust phases complete")
+        return 0
+    identity = dict(state["identity"], hook_sha256=hook_sha)
+    harness = identity.pop("harness_sha256")
+    receipt = {"schema_version": 1, "kind": "real-host", "client": client, "os": goos, "arch": arch,
+               "client_version": version, "identity": identity,
+               "runtime_archive_sha256": state["runtime_archive_sha256"],
+               "harness_sha256": harness, "project_trust_checked": True,
+               "definition_change_checked": True, "events": events}
+    write_json(receipt_path, receipt)
+    print("VERIFIED")
+    return 0
 
 
 def main():
@@ -238,14 +381,15 @@ def main():
     if args.mode == "collect":
         if not args.root or not args.tag or not re.fullmatch(r"v\d+\.\d+\.\d+-rc\.\d+", args.tag):
             parser.error("collect needs prepared root and candidate tag")
-        goos = {"Darwin": "darwin", "Linux": "linux", "Windows": "windows"}[platform.system()]
-        arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "amd64"
+        goos, arch = native_target()
         if args.target != goos + "-" + arch:
             parser.error("runner does not match the requested native target")
         args.out.mkdir(parents=True, exist_ok=True)
         for client in ("claude", "codex"):
             session = args.root / args.tag / args.target / client
-            if not (session / "session.json").is_file():
+            state_path = session / "session.json"
+            if (not state_path.is_file()
+                    or len(strict_json(state_path.read_bytes()).get("phases", [])) < len(PHASES) - 1):
                 print("UNVERIFIED: prepare and normally trust fixture for", client, args.target)
                 return 1
             result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "run", "--out", str(session), "--phase", "trusted"])
@@ -264,4 +408,8 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except (ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired, EOFError) as error:
+        print(f"UNVERIFIED: {error}", file=sys.stderr)
+        sys.exit(1)

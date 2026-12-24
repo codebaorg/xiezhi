@@ -2,6 +2,7 @@ package javacheck
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -9,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"encoding/json"
 	"xiezhi/internal/architecture"
 	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
@@ -43,7 +43,7 @@ type archunitReportWire struct {
 	Violations    *[]archunitViolationWire `json:"violations"`
 	MissingShards *[]string                `json:"missing_shards"`
 	Reason        *string                  `json:"reason"`
-	RuleCoverage  *map[string]int64        `json:"rule_coverage"`
+	RuleCoverage  *map[string]*int64       `json:"rule_coverage"`
 }
 
 // RunArchUnit executes archunit-runner.jar on the private JRE 21 against the
@@ -190,24 +190,43 @@ func RunArchUnit(ctx context.Context, opts ArchUnitOptions) Result {
 		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_report_invalid", 0, 0)
 	}
 	zeroScope := false
-	if *wire.SchemaVersion == 2 {
-		if wire.RuleCoverage == nil {
-			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_report_invalid", 0, 0)
-		}
-		zeroScope = len(*wire.RuleCoverage) == 0
+	var coverage map[string]int64
+	if wire.RuleCoverage != nil {
+		coverage = make(map[string]int64, len(*wire.RuleCoverage))
 		for id, count := range *wire.RuleCoverage {
-			if (id != "domain_forbidden_dependency" && id != "package_cycle") || count < 0 || count > *wire.ExecutedCount {
+			if (id != "domain_forbidden_dependency" && id != "package_cycle") ||
+				count == nil || *count < 0 || *count > *wire.ExecutedCount {
 				return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_report_invalid", 0, 0)
 			}
-			if count == 0 {
-				zeroScope = true
+			coverage[id] = *count
+		}
+	}
+	if *wire.SchemaVersion == 2 {
+		if coverage == nil {
+			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_report_invalid", 0, 0)
+		}
+		if *wire.Status != "ERROR" {
+			expected, err := activeArchUnitRules(runConfig)
+			if err != nil {
+				return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_config_invalid", 0, 0)
+			}
+			for id := range coverage {
+				if !expected[id] {
+					return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_report_invalid", 0, 0)
+				}
+			}
+			zeroScope = len(expected) == 0
+			for id := range expected {
+				if coverage[id] == 0 {
+					zeroScope = true
+				}
 			}
 		}
 	}
 	finish := func(r Result) Result {
-		if wire.RuleCoverage != nil {
-			r.RuleCoverage = *wire.RuleCoverage
-			r.CoverageVerified = *wire.SchemaVersion == 2 && len(r.RuleCoverage) > 0 && !zeroScope
+		if coverage != nil {
+			r.RuleCoverage = coverage
+			r.CoverageVerified = *wire.SchemaVersion == 2 && !zeroScope
 			b, _ := json.Marshal(struct {
 				CheckID, Module string
 				Count           int64
@@ -301,4 +320,54 @@ func RunArchUnit(ctx context.Context, opts ArchUnitOptions) Result {
 	default:
 		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_report_mismatch", 0, 0)
 	}
+}
+
+// Match rule activation in the runner's ArchConfig, including defaults for omitted lists.
+func activeArchUnitRules(path string) (map[string]bool, error) {
+	data, err := readFileBounded(path, architecture.MaxBytes)
+	if err != nil {
+		return nil, err
+	}
+	var cfg map[string]json.RawMessage
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, err
+	}
+	nonempty := func(key string, fallback bool) (bool, error) {
+		raw, ok := cfg[key]
+		if !ok {
+			return fallback, nil
+		}
+		var packages []string
+		err := json.Unmarshal(raw, &packages)
+		if err == nil && packages == nil {
+			err = errors.New("archunit_package_list_invalid")
+		}
+		return len(packages) != 0, err
+	}
+	domain, domainErr := nonempty("domain_packages", true)
+	service, serviceErr := nonempty("service_packages", true)
+	infra, infraErr := nonempty("infra_packages", true)
+	forbidden, forbiddenErr := nonempty("forbidden_domain_imports", service || infra)
+	cycles := true
+	var cycleErr error
+	if raw, ok := cfg["check_cycles"]; ok {
+		var enabled *bool
+		cycleErr = json.Unmarshal(raw, &enabled)
+		if enabled == nil {
+			cycleErr = errors.New("archunit_cycles_invalid")
+		} else {
+			cycles = *enabled
+		}
+	}
+	if err := errors.Join(domainErr, serviceErr, infraErr, forbiddenErr, cycleErr); err != nil {
+		return nil, err
+	}
+	active := make(map[string]bool, 2)
+	if domain && forbidden {
+		active["domain_forbidden_dependency"] = true
+	}
+	if cycles {
+		active["package_cycle"] = true
+	}
+	return active, nil
 }

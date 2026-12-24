@@ -131,8 +131,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "rules verify failed: $LASTEXITCODE ($verRaw)" }
           $v1Sha = ($verRaw | ConvertFrom-Json).manifest_sha256
 
-          # Build synthetic v2026.12.2 archive via Python tarfile to test A->B->B->rollback
-          $v2Tar = Join-Path $base "xzhi-rules-2026.12.2.tar.gz"
+          # Build a distinct synthetic archive to test A->B->B->rollback
+          $versionParts = $rulesVer.Split(".")
+          $v2Version = "{0}.{1}.{2}" -f $versionParts[0], $versionParts[1], (1 + [int]$versionParts[2])
+          $v2Tar = Join-Path $base "xzhi-rules-$v2Version.tar.gz"
           $pyScript = @"
           import hashlib, json, tarfile
           from pathlib import Path
@@ -145,7 +147,7 @@ jobs:
               vdir = out_dir
           rm_p = vdir / "rules-manifest.json"
           rm = json.loads(rm_p.read_text(encoding="utf-8"))
-          rm["rules_version"] = "2026.12.2"
+          rm["rules_version"] = "$v2Version"
           rm_p.write_text(json.dumps(rm, indent=2) + "\n", encoding="utf-8")
           out_tar = Path(r"$v2Tar")
           with tarfile.open(out_tar, "w:gz") as tf:
@@ -159,10 +161,10 @@ jobs:
 
           & $launcher rules install --archive $v2Tar --sha256 $v2Sha --root $rulesRoot --activate --json | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "rules install v2 failed: $LASTEXITCODE" }
-          & $launcher rules switch --root $rulesRoot --version "2026.12.2" --json | Out-Null
+          & $launcher rules switch --root $rulesRoot --version $v2Version --json | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "rules re-switch v2 failed: $LASTEXITCODE" }
           $li = (& $launcher rules list --root $rulesRoot --json) | ConvertFrom-Json
-          if ($li.current_version -cne "2026.12.2" -or $li.previous_version -cne $rulesVer) {
+          if ($li.current_version -cne $v2Version -or $li.previous_version -cne $rulesVer) {
             throw "unexpected rules list after B->B: $($li | ConvertTo-Json -Compress)"
           }
           $stateItem = Get-Item -LiteralPath (Join-Path $rulesRoot "state.json") -Force
@@ -172,7 +174,7 @@ jobs:
           $rb = (& $launcher rules rollback --root $rulesRoot --json) | ConvertFrom-Json
           if ($rb.version -cne $rulesVer) { throw "rollback failed: $($rb | ConvertTo-Json -Compress)" }
           $li2 = (& $launcher rules list --root $rulesRoot --json) | ConvertFrom-Json
-          if ($li2.current_version -cne $rulesVer -or $li2.previous_version -cne "2026.12.2") {
+          if ($li2.current_version -cne $rulesVer -or $li2.previous_version -cne $v2Version) {
             throw "unexpected rules list after rollback: $($li2 | ConvertTo-Json -Compress)"
           }
 

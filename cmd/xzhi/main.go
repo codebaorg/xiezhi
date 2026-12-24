@@ -246,7 +246,8 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 	ledgerDir := fs.String("ledger-dir", "", "external hook ledger directory")
 	allowContinue := fs.Bool("allow-continue", false, "enable Stop continuation branch (PoC B only)")
 	maxRetries := fs.Int("stop-max-retries", 0, "max Stop retries when --allow-continue is set")
-	manifestPath := fs.String("manifest", "", "trusted tool manifest JSON path (ci stage)")
+	var manifestFlag, archunitBindings, archunitBindingsSHA multiOnceFlag
+	fs.Var(&manifestFlag, "manifest", "trusted tool manifest JSON path (ci stage)")
 	var rulesPackFlag, rulesVersionFlag, rulesSHA256Flag multiOnceFlag
 	fs.Var(&rulesPackFlag, "rules-pack", "verified enterprise rules pack directory (ci stage)")
 	fs.Var(&rulesVersionFlag, "rules-version", "expected locked rules_version (ci stage, requires --rules-pack)")
@@ -259,8 +260,8 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 	archunitJar := fs.String("archunit-jar", "", "archunit-runner fat JAR path (ci stage)")
 	archunitConfig := fs.String("archunit-config", "", "ArchUnit config JSON path (ci stage)")
 	archunitBaseline := fs.String("archunit-baseline", "", "ArchUnit read-only baseline directory (ci stage)")
-	archunitBindings := fs.String("archunit-bindings", "", "confirmed architecture package bindings (ci stage)")
-	archunitBindingsSHA := fs.String("archunit-bindings-sha256", "", "binding SHA-256 from protected CI configuration")
+	fs.Var(&archunitBindings, "archunit-bindings", "confirmed architecture package bindings (ci stage)")
+	fs.Var(&archunitBindingsSHA, "archunit-bindings-sha256", "binding SHA-256 from protected CI configuration")
 	buildBin := fs.String("build-bin", "", "locked mvn/mvnd executable path (ci stage)")
 	buildJDK := fs.String("build-jdk", "", "business build JDK home (ci stage)")
 	mavenRepoLocal := fs.String("maven-repo-local", "", "local Maven repository path (ci stage)")
@@ -298,7 +299,6 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 	jsonFalse := false
 	allowContinueSet := false
 	compileOKSet := false
-	manifestSet := false
 	emptyConfigFlag := false
 	emptyPathFlag := false
 	fs.Visit(func(f *flag.Flag) {
@@ -314,16 +314,13 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		if f.Name == "compile-ok" {
 			compileOKSet = true
 		}
-		if f.Name == "manifest" {
-			manifestSet = true
-		}
 		if f.Name == "config" && f.Value.String() == "" {
 			emptyConfigFlag = true
 			emptyPathFlag = true
 		}
 		switch f.Name {
 		case "repo", "manifest", "rules-pack", "rules-version", "rules-sha256", "jre21-home", "pmd-bin", "pmd-ruleset", "spotless-jar",
-			"formatter-xml", "archunit-jar", "archunit-config", "archunit-baseline",
+			"formatter-xml", "archunit-jar", "archunit-config", "archunit-baseline", "archunit-bindings", "archunit-bindings-sha256",
 			"build-bin", "build-jdk", "maven-repo-local":
 			if f.Value.String() == "" {
 				emptyPathFlag = true
@@ -362,8 +359,8 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		return writeMachineErr(stdout, "stop_max_retries_requires_allow_continue")
 	}
 
-	effectiveManifestPath := *manifestPath
-	if stageFlag.val == "ci" && !manifestSet {
+	effectiveManifestPath := manifestFlag.val
+	if stageFlag.val == "ci" && !manifestFlag.set {
 		var err error
 		effectiveManifestPath, err = xzruntime.ResolveManifestPath("")
 		if err != nil {
@@ -411,8 +408,8 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		ArchUnitJar:            *archunitJar,
 		ArchUnitConfig:         *archunitConfig,
 		ArchUnitBaseline:       *archunitBaseline,
-		ArchUnitBindings:       *archunitBindings,
-		ArchUnitBindingsSHA256: *archunitBindingsSHA,
+		ArchUnitBindings:       archunitBindings.val,
+		ArchUnitBindingsSHA256: archunitBindingsSHA.val,
 		BuildBin:               *buildBin,
 		BuildJDK:               *buildJDK,
 		MavenRepoLocal:         *mavenRepoLocal,
@@ -539,8 +536,10 @@ func cmdSetup(args []string, ctx context.Context, stdout, stderr io.Writer) int 
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "dry-run", "apply", "check", "uninstall":
-			count++
-			o.Mode = f.Name
+			if f.Value.String() == "true" {
+				count++
+				o.Mode = f.Name
+			}
 		}
 	})
 	if count > 1 {

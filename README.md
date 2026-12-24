@@ -18,10 +18,10 @@
 curl -fsSL https://raw.githubusercontent.com/codebaorg/xiezhi/main/scripts/install.sh | bash
 
 # 2. 一键接入业务仓（自动执行 init + sync，支持加 --dry-run 预览）
-curl -fsSL https://raw.githubusercontent.com/codebaorg/xiezhi/main/scripts/setup.sh | bash -s -- /path/to/your-repo
+curl -fsSL https://raw.githubusercontent.com/codebaorg/xiezhi/v0.3.8/scripts/setup.sh | bash -s -- /path/to/your-repo
 ```
 
-> 若已克隆本仓，也可直接执行 `bash scripts/install.sh` 与 `bash scripts/setup.sh /path/to/your-repo`。安装脚本可通过 `XZHI_BASE`、`XZHI_VERSION`、`XZHI_RULES_VERSION`、`XZHI_RUNTIME_URL`、`XZHI_RULES_URL` 覆盖默认值；`setup.sh` 支持可选 `--gitleaks-bin` / `--gitleaks-sha256` / `--gitleaks-config` / `--gitleaks-ignore`（未传齐时会在末尾告警 `lefthook.yml` 含 `<trusted-*>` 占位符，`pre-commit` 会 fail-closed 返回 `exit 2`）。
+> 若已克隆本仓，稳定版可从 `v0.3.8` checkout 执行 `bash scripts/install.sh` 与 `bash scripts/setup.sh /path/to/your-repo`。安装脚本可通过 `XZHI_BASE`、`XZHI_VERSION`、`XZHI_RULES_VERSION`、`XZHI_RUNTIME_URL`、`XZHI_RULES_URL` 覆盖默认值；`setup.sh` 支持可选 `--gitleaks-bin` / `--gitleaks-sha256` / `--gitleaks-config` / `--gitleaks-ignore`（未传齐时会在末尾告警 `lefthook.yml` 含 `<trusted-*>` 占位符，`pre-commit` 会 fail-closed 返回 `exit 2`）。
 
 ### Windows（PowerShell 7，建议安装到 ASCII 路径如 `C:\xzhi`）
 
@@ -29,7 +29,7 @@ curl -fsSL https://raw.githubusercontent.com/codebaorg/xiezhi/main/scripts/setup
 # 1. 一键安装（支持 -Base / -Version / -RulesVersion / -RuntimeUrl / -RulesUrl）
 iwr -useb https://raw.githubusercontent.com/codebaorg/xiezhi/main/scripts/install.ps1 | iex
 
-# 2. 一键接入业务仓（已克隆仓时可直接执行，支持加 -DryRun 及 -GitleaksBin/-GitleaksSha256/-GitleaksConfig/-GitleaksIgnore）
+# 2. 在 v0.3.8 checkout 中接入业务仓（支持加 -DryRun）
 pwsh -File scripts/setup.ps1 -Repo C:\path\to\your-repo
 ```
 

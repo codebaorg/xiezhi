@@ -95,6 +95,7 @@ const (
 
 // Options controls one `xzhi sync` invocation.
 type Options struct {
+	Mutate      safeio.FileMutation
 	PlanOnly    bool
 	Repo        string
 	Source      string
@@ -540,7 +541,7 @@ func Run(ctx context.Context, opts Options) Result {
 			}
 			return res
 		}
-		if execErr := executePlans(root, plans, true); execErr != nil {
+		if execErr := executePlans(root, plans, true, opts.Mutate); execErr != nil {
 			res.Status = "error"
 			res.ExitCode = 2
 			res.Errors = append(res.Errors, execErr.Error())
@@ -576,7 +577,7 @@ func Run(ctx context.Context, opts Options) Result {
 			}
 			return res
 		}
-		if execErr := executePlans(root, plans, true); execErr != nil {
+		if execErr := executePlans(root, plans, true, opts.Mutate); execErr != nil {
 			res.Status = "error"
 			res.ExitCode = 2
 			res.Errors = append(res.Errors, execErr.Error())
@@ -1087,7 +1088,7 @@ func inspectDirPath(root *os.Root, rel string) (exists bool, conflict string, er
 	return true, "", nil
 }
 
-func executePlans(root *os.Root, plans []filePlan, backupExisting bool) error {
+func executePlans(root *os.Root, plans []filePlan, backupExisting bool, mutate safeio.FileMutation) error {
 	type undo struct {
 		idx      int
 		wasWrite bool
@@ -1095,7 +1096,14 @@ func executePlans(root *os.Root, plans []filePlan, backupExisting bool) error {
 		removed  bool
 	}
 	var undos []undo
+	externalRollback := mutate != nil
+	if mutate == nil {
+		mutate = func(_ string, _, _ []byte, _, _ os.FileMode, apply func(func() error) error) error { return apply(nil) }
+	}
 	rollback := func() {
+		if externalRollback {
+			return
+		}
 		for i := len(undos) - 1; i >= 0; i-- {
 			u := undos[i]
 			pl := plans[u.idx]
@@ -1128,7 +1136,10 @@ func executePlans(root *os.Root, plans []filePlan, backupExisting bool) error {
 			if perm == 0 {
 				perm = DefaultFilePerm
 			}
-			if err := atomicWrite(root, pl.rel, pl.newContent, perm); err != nil {
+			apply := func(verify func() error) error {
+				return atomicWriteChecked(root, pl.rel, pl.newContent, perm, verify)
+			}
+			if err := mutate(pl.rel, pl.existing, pl.newContent, pl.mode, perm, apply); err != nil {
 				rollback()
 				return errors.New("atomic_write_failed")
 			}
@@ -1156,7 +1167,15 @@ func executePlans(root *os.Root, plans []filePlan, backupExisting bool) error {
 				rollback()
 				return errors.New("delete_target_not_regular")
 			}
-			if err := root.Remove(pl.rel); err != nil {
+			apply := func(verify func() error) error {
+				if verify != nil {
+					if err := verify(); err != nil {
+						return err
+					}
+				}
+				return root.Remove(pl.rel)
+			}
+			if err := mutate(pl.rel, pl.existing, nil, pl.mode, 0, apply); err != nil {
 				rollback()
 				return errors.New("delete_failed")
 			}
@@ -1234,6 +1253,10 @@ func ensureParentDirs(root *os.Root, rel string) error {
 }
 
 func atomicWrite(root *os.Root, rel string, data []byte, perm os.FileMode) error {
+	return atomicWriteChecked(root, rel, data, perm, nil)
+}
+
+func atomicWriteChecked(root *os.Root, rel string, data []byte, perm os.FileMode, verify func() error) error {
 	if !validRelTarget(rel) {
 		return errors.New("target_path_invalid")
 	}
@@ -1296,6 +1319,12 @@ func atomicWrite(root *os.Root, rel string, data []byte, perm os.FileMode) error
 	} else if !errors.Is(err, os.ErrNotExist) {
 		_ = root.Remove(tmpRel)
 		return err
+	}
+	if verify != nil {
+		if err := verify(); err != nil {
+			_ = root.Remove(tmpRel)
+			return err
+		}
 	}
 	if err := root.Rename(tmpRel, rel); err != nil {
 		_ = root.Remove(tmpRel)

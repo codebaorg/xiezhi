@@ -58,7 +58,11 @@ func bindArchitecture(opts Options, configPath, policyDigest string) (string, fu
 	if err != nil {
 		return "", cleanup, err
 	}
-	source, err := architecture.Read(configPath)
+	lockedConfig, ok := pack.FilePath(rulespack.RelArchUnitConfig)
+	if !ok {
+		return "", cleanup, errors.New("architecture_binding_rules_missing")
+	}
+	source, err := architecture.Read(lockedConfig)
 	if err != nil {
 		return "", cleanup, err
 	}

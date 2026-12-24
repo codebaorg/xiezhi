@@ -1,9 +1,11 @@
 package setupcmd
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 
 	"xiezhi/internal/initcmd"
@@ -74,17 +76,42 @@ func capture(root *os.Root, paths []string) (map[string]original, error) {
 	return out, nil
 }
 
-func restore(root *os.Root, files map[string]original) error {
+func (f original) equal(other original) bool {
+	return (f.data == nil) == (other.data == nil) && bytes.Equal(f.data, other.data) &&
+		(f.data == nil || runtime.GOOS == "windows" || f.perm == other.perm)
+}
+
+func (f original) matches(root *os.Root, path string) bool {
+	data, mode, err := readOriginal(root, path)
+	return err == nil && f.equal(original{data, mode})
+}
+
+func (f original) verify(root *os.Root, path string) error {
+	if !f.matches(root, path) {
+		return errors.New("setup_target_changed")
+	}
+	return nil
+}
+
+type mutation struct {
+	path          string
+	before, after original
+}
+
+func restore(root *os.Root, writes []mutation) error {
 	var first error
-	for p, f := range files {
+	for i := len(writes) - 1; i >= 0; i-- {
+		w := writes[i]
 		var err error
-		if f.data == nil {
-			err = root.Remove(p)
-			if errors.Is(err, os.ErrNotExist) {
-				err = nil
-			}
-		} else {
-			err = initcmd.WriteControlledFile(root, p, f.data, f.perm)
+		switch {
+		case !w.after.matches(root, w.path):
+			err = errors.New("setup_rollback_target_changed")
+		case w.before.data == nil:
+			err = root.Remove(w.path)
+		default:
+			err = initcmd.WriteControlledFile(root, w.path, w.before.data, w.before.perm, func() error {
+				return w.after.verify(root, w.path)
+			})
 		}
 		if err != nil && first == nil {
 			first = err

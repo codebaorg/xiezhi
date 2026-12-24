@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"xiezhi/internal/architecture"
@@ -56,11 +57,17 @@ type State struct {
 	Client         string            `json:"client"`
 	Hooks          map[string]string `json:"hooks"`
 	BindingSHA256  string            `json:"binding_sha256,omitempty"`
+	BindingOwned   bool              `json:"binding_owned,omitempty"`
 }
 
 func (r Result) JSON() []byte { b, _ := json.MarshalIndent(r, "", "  "); return append(b, '\n') }
 func (r Result) Human() string {
-	return fmt.Sprintf("xzhi setup mode=%s status=%s git_hooks=%s architecture=%s agent_hosts=UNVERIFIED\n", r.Mode, r.Status, r.Readiness["git_hooks"], r.Readiness["architecture"]) + r.Error + "\n"
+	summary := fmt.Sprintf("xzhi setup mode=%s status=%s git_hooks=%s architecture=%s agent_hosts=UNVERIFIED\n", r.Mode, r.Status, r.Readiness["git_hooks"], r.Readiness["architecture"]) + r.Error + "\n"
+	if r.Candidate != nil {
+		b, _ := json.MarshalIndent(r.Candidate, "", "  ")
+		summary += "Architecture candidate (requires confirmation)\n" + string(b) + "\n"
+	}
+	return summary
 }
 
 func cleanEnv() []string {
@@ -79,7 +86,22 @@ func hookDir(ctx context.Context, repo string) error {
 	if err != nil || !fi.IsDir() || safeio.IsReparsePoint(fi) {
 		return errors.New("shared_or_nonstandard_git_directory")
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", repo, "config", "--get", "core.hooksPath")
+	cmd := exec.CommandContext(ctx, "git", "-C", repo, "worktree", "list", "--porcelain", "-z")
+	cmd.Env = cleanEnv()
+	worktrees, err := cmd.Output()
+	if err != nil {
+		return errors.New("worktree_lookup_failed")
+	}
+	count := 0
+	for _, field := range bytes.Split(worktrees, []byte{0}) {
+		if bytes.HasPrefix(field, []byte("worktree ")) {
+			count++
+		}
+	}
+	if count != 1 {
+		return errors.New("shared_or_nonstandard_git_directory")
+	}
+	cmd = exec.CommandContext(ctx, "git", "-C", repo, "config", "--get", "core.hooksPath")
 	cmd.Env = cleanEnv()
 	if out, err := cmd.Output(); err == nil || len(out) > 0 {
 		return errors.New("custom_hooks_path_requires_manual_integration")
@@ -113,12 +135,19 @@ func hookDir(ctx context.Context, repo string) error {
 }
 
 func ReadState(repo string) (State, error) {
-	var s State
 	data, err := architecture.Read(filepath.Join(repo, StatePath))
 	if err != nil {
-		return s, err
+		return State{}, err
 	}
+	return parseState(data)
+}
+
+func parseState(data []byte) (State, error) {
+	var s State
 	if err := strictjson.UnmarshalStrict(data, strictjson.Options{MaxBytes: architecture.MaxBytes, MaxDepth: 8, MaxElements: 128}, &s); err != nil || s.SchemaVersion != 1 || len(s.Hooks) != 3 || (s.Client != "claude" && s.Client != "codex" && s.Client != "all") {
+		return s, errors.New("setup_state_invalid")
+	}
+	if s.BindingOwned && !xzruntime.ValidToolSHA256(s.BindingSHA256) {
 		return s, errors.New("setup_state_invalid")
 	}
 	for _, e := range events {
@@ -179,25 +208,28 @@ func Run(ctx context.Context, o Options) (res Result) {
 		}
 		defer safeio.UnlockFile(lock)
 	}
+	managedPaths := []string{architecture.FileName}
+	for _, event := range events {
+		managedPaths = append(managedPaths, ".git/hooks/"+event)
+	}
+	managedPaths = append(managedPaths, StatePath)
+	snapshots, err := capture(root, managedPaths)
+	if err != nil {
+		return fail("setup_snapshot_failed")
+	}
 	var old State
-	hadState := false
-	if _, err := root.Lstat(StatePath); err == nil {
-		old, err = ReadState(repo)
+	hadState := snapshots[StatePath].data != nil
+	if hadState {
+		old, err = parseState(snapshots[StatePath].data)
 		if err != nil {
 			return fail("setup_state_invalid")
 		}
-		hadState = true
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fail("setup_state_unreadable")
 	}
 	if hadState && o.Mode != "uninstall" && old.Client != o.Client {
 		return fail("setup_client_change_requires_uninstall")
 	}
 	for _, event := range events {
-		b, _, err := readOriginal(root, ".git/hooks/"+event)
-		if err != nil {
-			return fail("hook_not_regular")
-		}
+		b := snapshots[".git/hooks/"+event].data
 		if b != nil && (!hadState || architecture.Digest(b) != old.Hooks[event]) {
 			return fail("existing_hook_conflict")
 		}
@@ -299,16 +331,32 @@ func Run(ctx context.Context, o Options) (res Result) {
 		return fail("sync_preflight_failed")
 	}
 	var binding []byte
+	originalBinding := snapshots[architecture.FileName].data
+	cmd := exec.CommandContext(ctx, "git", "-C", repo, "ls-files", "-z", "--", architecture.FileName)
+	cmd.Env = cleanEnv()
+	tracked, err := cmd.Output()
+	if err != nil {
+		return fail("architecture_tracking_lookup_failed")
+	}
+	owned := old.BindingOwned && len(tracked) == 0
+	if owned && architecture.Digest(originalBinding) != old.BindingSHA256 {
+		return fail("architecture_binding_drift")
+	}
 	if o.Mode != "uninstall" {
-		p := o.Architecture
-		if p == "" {
-			p = filepath.Join(repo, architecture.FileName)
-		}
-		if _, e := os.Lstat(p); e == nil {
-			binding, err = architecture.Read(p)
+		binding = originalBinding
+		if o.Architecture != "" {
+			binding, err = architecture.Read(o.Architecture)
 			if err != nil {
 				return fail(err.Error())
 			}
+			if !bytes.Equal(binding, originalBinding) {
+				if (originalBinding != nil || len(tracked) != 0) && !owned {
+					return fail("architecture_binding_conflict")
+				}
+				owned = true
+			}
+		}
+		if binding != nil {
 			b, e := architecture.Parse(binding)
 			if e != nil {
 				return fail(e.Error())
@@ -331,8 +379,6 @@ func Run(ctx context.Context, o Options) (res Result) {
 			res.BindingSHA256 = architecture.Digest(binding)
 			res.PolicyDigest = architecture.PolicyDigest(pack.ManifestSHA256, res.BindingSHA256)
 			res.Readiness["architecture"] = "CONFIGURED"
-		} else if o.Architecture != "" || !errors.Is(e, os.ErrNotExist) {
-			return fail("architecture_file_unreadable")
 		} else {
 			candidate, e := architecture.Scan(repo)
 			if e != nil {
@@ -340,24 +386,19 @@ func Run(ctx context.Context, o Options) (res Result) {
 			}
 			res.Candidate = &candidate
 		}
-	} else if old.BindingSHA256 != "" {
-		b, _, e := readOriginal(root, architecture.FileName)
-		if e != nil || architecture.Digest(b) != old.BindingSHA256 {
-			return fail("architecture_binding_drift")
-		}
 	}
 	desired := map[string][]byte{}
 	if o.Mode != "uninstall" {
 		for _, event := range events {
 			desired[".git/hooks/"+event] = hookScript(o.Launcher, repo, event)
 		}
-		state := State{SchemaVersion: 1, Manifest: o.Manifest, ManifestSHA256: architecture.Digest(manifestData), RulesPack: o.RulesPack, RulesSHA256: pack.ManifestSHA256, Client: o.Client, Hooks: map[string]string{}, BindingSHA256: res.BindingSHA256}
+		state := State{SchemaVersion: 1, Manifest: o.Manifest, ManifestSHA256: architecture.Digest(manifestData), RulesPack: o.RulesPack, RulesSHA256: pack.ManifestSHA256, Client: o.Client, Hooks: map[string]string{}, BindingSHA256: res.BindingSHA256, BindingOwned: owned}
 		for _, event := range events {
 			state.Hooks[event] = architecture.Digest(desired[".git/hooks/"+event])
 		}
 		desired[StatePath], _ = json.MarshalIndent(state, "", "  ")
 		desired[StatePath] = append(desired[StatePath], '\n')
-		if binding != nil {
+		if owned {
 			desired[architecture.FileName] = binding
 		}
 	} else {
@@ -365,7 +406,7 @@ func Run(ctx context.Context, o Options) (res Result) {
 			desired[".git/hooks/"+event] = nil
 		}
 		desired[StatePath] = nil
-		if old.BindingSHA256 != "" {
+		if owned {
 			desired[architecture.FileName] = nil
 		}
 	}
@@ -382,15 +423,13 @@ func Run(ctx context.Context, o Options) (res Result) {
 			res.Changed = true
 		}
 	}
+	needsWrite := func(p string, data []byte) bool {
+		before := snapshots[p]
+		return (before.data == nil) != (data == nil) || !bytes.Equal(before.data, data) ||
+			(data != nil && runtime.GOOS != "windows" && strings.HasPrefix(p, ".git/hooks/") && before.perm&0o111 == 0)
+	}
 	for p, data := range desired {
-		paths = append(paths, p)
-		old, _, e := readOriginal(root, p)
-		if e != nil {
-			return fail("setup_target_invalid")
-		}
-		if !bytes.Equal(old, data) {
-			res.Changed = true
-		}
+		res.Changed = res.Changed || needsWrite(p, data)
 	}
 	if o.Mode == "dry-run" {
 		res.Status = "preview"
@@ -409,23 +448,38 @@ func Run(ctx context.Context, o Options) (res Result) {
 		if res.Changed || res.Candidate != nil {
 			res.Status = "incomplete"
 			res.ExitCode = 1
-		} else {
-			res.Readiness["git_hooks"] = "READY"
 		}
 		return res
 	}
-	snapshots, err := capture(root, paths)
+	planned, err := capture(root, paths)
 	if err != nil {
 		return fail("setup_snapshot_failed")
 	}
+	for p, snapshot := range planned {
+		snapshots[p] = snapshot
+	}
+	var writes []mutation
 	success := false
 	defer func() {
 		if !success {
-			if err := restore(root, snapshots); err != nil {
+			if err := restore(root, writes); err != nil {
 				res.Error = "setup_rollback_failed"
 			}
 		}
 	}()
+	mutate := func(p string, before, after []byte, beforeMode, afterMode os.FileMode, apply func(func() error) error) error {
+		expected, ok := snapshots[p]
+		if !ok || !expected.equal(original{before, beforeMode}) || !expected.matches(root, p) {
+			return errors.New("setup_target_changed")
+		}
+		if err := apply(func() error { return expected.verify(root, p) }); err != nil {
+			return err
+		}
+		writes = append(writes, mutation{p, expected, original{after, afterMode}})
+		return nil
+	}
+	initOpts.Mutate = mutate
+	syncOpts.Mutate = mutate
 	initOpts.PlanOnly = false
 	ir = initcmd.Run(initOpts)
 	res.Init = &ir
@@ -438,26 +492,32 @@ func Run(ctx context.Context, o Options) (res Result) {
 	if sr.ExitCode != 0 {
 		return fail("sync_apply_failed")
 	}
-	for p, data := range desired {
-		before, _, e := readOriginal(root, p)
-		if e != nil {
-			return fail("setup_target_changed")
-		}
-		if bytes.Equal(before, data) {
+	for _, p := range managedPaths {
+		data, ok := desired[p]
+		if !ok {
 			continue
 		}
-		if data == nil {
-			if e := root.Remove(p); e != nil && !errors.Is(e, os.ErrNotExist) {
-				return fail("setup_remove_failed")
+		before := snapshots[p]
+		if !before.matches(root, p) {
+			return fail("setup_target_changed")
+		}
+		if !needsWrite(p, data) {
+			continue
+		}
+		perm := os.FileMode(0o600)
+		if strings.HasPrefix(p, ".git/hooks/") {
+			perm = 0o755
+		}
+		if e := mutate(p, before.data, data, before.perm, perm, func(verify func() error) error {
+			if data == nil {
+				if err := verify(); err != nil {
+					return err
+				}
+				return root.Remove(p)
 			}
-		} else {
-			perm := os.FileMode(0o600)
-			if strings.HasPrefix(p, ".git/hooks/") {
-				perm = 0o755
-			}
-			if e := initcmd.WriteControlledFile(root, p, data, perm); e != nil {
-				return fail("setup_write_failed")
-			}
+			return initcmd.WriteControlledFile(root, p, data, perm, verify)
+		}); e != nil {
+			return fail("setup_write_failed")
 		}
 	}
 	success = true
@@ -487,6 +547,11 @@ func RunHook(ctx context.Context, repo, event string, args []string, stdin io.Re
 	}
 	real, code := initcmd.ResolveRepoRoot(repo)
 	if code != "" {
+		return 2
+	}
+	current, code := initcmd.ResolveRepoRoot("")
+	if code != "" || !safeio.IsWithinRoot(real, current) || !safeio.IsWithinRoot(current, real) {
+		fmt.Fprintln(stderr, "xzhi: Git hook invoked from a different checkout")
 		return 2
 	}
 	p, err := xzruntime.ResolveManifestPath("")

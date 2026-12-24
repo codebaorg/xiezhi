@@ -68,6 +68,7 @@ const (
 
 // Options controls one `xzhi init` invocation.
 type Options struct {
+	Mutate         safeio.FileMutation
 	Client         string
 	PlanOnly       bool
 	Repo           string
@@ -295,7 +296,7 @@ func Run(opts Options) Result {
 			}
 			return res
 		}
-		if execErr := pl.execute(plans, true); execErr != nil {
+		if execErr := pl.execute(plans, true, opts.Mutate); execErr != nil {
 			res.Status = "error"
 			res.ExitCode = 2
 			res.Errors = append(res.Errors, execErr.Error())
@@ -329,7 +330,7 @@ func Run(opts Options) Result {
 			}
 			return res
 		}
-		if execErr := pl.execute(plans, false); execErr != nil {
+		if execErr := pl.execute(plans, false, opts.Mutate); execErr != nil {
 			res.Status = "error"
 			res.ExitCode = 2
 			res.Errors = append(res.Errors, execErr.Error())

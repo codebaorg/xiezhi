@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -42,6 +44,18 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def gate_report(result, stage):
+    output = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", result.stdout + "\n" + result.stderr)
+    for match in re.finditer(r"\{", output):
+        try:
+            value, _ = json.JSONDecoder().raw_decode(output[match.start():])
+        except ValueError:
+            continue
+        if value.get("stage") == stage and "gate_status" in value:
+            return value
+    raise AssertionError(f"Missing {stage} gate report: {output}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundle", type=Path)
@@ -66,7 +80,7 @@ def main():
     cli = lambda *argv, codes=(0,): run([launcher, *argv], codes=codes)
 
     with tempfile.TemporaryDirectory(prefix="xzhi product smoke ") as tmp:
-        base = Path(tmp)
+        base = Path(tmp).resolve()
         repo = base / "sample repo"
         run(["git", "init", "-q", "-b", "main", repo])
         git = lambda *argv, codes=(0,), stdin=None: run(["git", "-C", repo, *argv], codes=codes, stdin=stdin)
@@ -106,7 +120,7 @@ def main():
         leak.write_text("token = " + token + "\n", encoding="utf-8")
         git("add", "leak.txt")
         blocked = git("commit", "-qm", "test: synthetic detection fixture", codes=(1,))
-        assert "gate_status" in blocked.stdout + blocked.stderr
+        assert gate_report(blocked, "pre-commit")["gate_status"] == "VIOLATION"
         git("reset", "-q", "--", "leak.txt")
         leak.unlink()
         print("PASS: bundled Gitleaks blocks a synthetic token through real pre-commit")
@@ -118,17 +132,20 @@ def main():
         oid = git("hash-object", "-w", "--stdin", stdin="target.txt").stdout.strip()
         git("update-index", "--cacheinfo", f"120000,{oid},type.txt")
         typed_commit = git("commit", "-qm", "test: type change", codes=(0, 1, 2, 3))
-        assert 'gate_status' in typed_commit.stdout + typed_commit.stderr, "pure T skipped xzhi"
+        gate_report(typed_commit, "pre-commit")
         git("reset", "--hard", "HEAD")
         remote = base / "remote.git"
         run(["git", "init", "--bare", "-q", remote])
         git("remote", "add", "origin", str(remote))
-        git("push", "-q", "origin", "HEAD:refs/heads/main")
+        pushed = gate_report(git("push", "-q", "origin", "HEAD:refs/heads/main"), "pre-push")
+        assert pushed["reason"] == "inspected"
+        assert any(ref["remote_ref"] == "refs/heads/main" and ref["executed_count"] > 0
+                   for ref in pushed["checks"]), pushed
         print("PASS: pure type-change hook executes and real pre-push preserves stdin")
 
         classes = repo / "target/classes"
         classes.mkdir(parents=True)
-        run(["javac", "-d", classes, *[source / rel for rel in sources]])
+        run(["javac", "--release", "21", "-d", classes, *[source / rel for rel in sources]])
         head = git("rev-parse", "HEAD").stdout.strip()
         plan = {"schema_version": 1, "run_id": "product-smoke", "stage": "ci",
                 "subject": {"kind": "commit_range", "object_format": "sha1", "target_sha": head},
@@ -158,7 +175,15 @@ def main():
         if os.name == "nt":
             wrapper = ["pwsh", "-NoProfile", "-File", scripts / "setup.ps1", "-Repo", repo, "-Architecture", confirmed]
         else:
+            rules_root = base / "rules"
+            installed_rules = rules_root / "releases" / json.loads((rules / "rules-manifest.json").read_bytes())["rules_version"]
+            shutil.copytree(rules, installed_rules)
+            current = rules_root / "current"
+            current.symlink_to(installed_rules.relative_to(rules_root), target_is_directory=True)
+            wrapper_env["XZHI_RULES_CURRENT"] = str(current)
             wrapper = ["bash", scripts / "setup.sh", repo, "--architecture", confirmed]
+        run([*wrapper, "-DryRun" if os.name == "nt" else "--dry-run"], codes=(1,), env=wrapper_env)
+        assert not (repo / ".git/hooks/pre-commit").exists()
         run(wrapper, env=wrapper_env)
         cli("setup", "--repo", repo, "--uninstall", "--json")
         print("PASS: native shell onboarding wrapper")

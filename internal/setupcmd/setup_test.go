@@ -1,6 +1,7 @@
 package setupcmd
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,6 +11,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"xiezhi/internal/architecture"
 )
 
 func fixture(t *testing.T) Options {
@@ -51,7 +54,10 @@ func fixture(t *testing.T) Options {
 	}
 	rules := t.TempDir()
 	files := []any{}
-	for rel, content := range map[string]string{"gitleaks/default.toml": "[extend]\nuseDefault = true\n", "gitleaks/approved.ignore": "", "sync/AGENTS.block.md": "# Shared rules\n"} {
+	for rel, content := range map[string]string{"gitleaks/default.toml": "[extend]\nuseDefault = true\n", "gitleaks/approved.ignore": "", "sync/AGENTS.block.md": "# Shared rules\n",
+		architecture.PolicyName:       `{"schema_version":1,"prefixes":{"org.template":"base_packages","org.template.domain":"domain_packages","org.template.infra":"infra_packages"}}`,
+		"archunit/default-rules.json": `{"schema_version":1,"base_package":"org.template","domain_packages":["org.template.domain"],"service_packages":[],"infra_packages":["org.template.infra"],"forbidden_domain_imports":["org.template.infra"],"check_cycles":true}`,
+	} {
 		p := filepath.Join(rules, rel)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
@@ -145,5 +151,112 @@ func TestSetupUninstallRejectsEditedHook(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(o.Repo, ".claude/settings.json")); err != nil {
 		t.Fatal("partial uninstall")
+	}
+}
+
+func TestSetupBindingOwnership(t *testing.T) {
+	binding := []byte(`{"schema_version":1,"base_packages":["org.demo"],"domain_packages":["org.demo.domain"],"service_packages":["org.demo.service"],"infra_packages":["org.demo.infra"]}`)
+	for _, existing := range []string{"manual", "tracked", "absent"} {
+		t.Run(existing, func(t *testing.T) {
+			o := fixture(t)
+			dest := filepath.Join(o.Repo, architecture.FileName)
+			if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if existing != "absent" {
+				if err := os.WriteFile(dest, binding, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if existing == "tracked" {
+				if out, err := exec.Command("git", "-C", o.Repo, "add", "--", architecture.FileName).CombinedOutput(); err != nil {
+					t.Fatalf("git add: %v %s", err, out)
+				}
+			}
+			o.Architecture = filepath.Join(t.TempDir(), "approved.json")
+			if err := os.WriteFile(o.Architecture, append(bytes.Clone(binding), '\n'), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if existing != "absent" {
+				if r := Run(context.Background(), o); r.Error != "architecture_binding_conflict" {
+					t.Fatalf("overwrites an existing binding: %+v", r)
+				}
+				o.Architecture = ""
+			}
+			if r := Run(context.Background(), o); r.ExitCode != 0 {
+				t.Fatalf("apply: %+v", r)
+			}
+			o.Mode = "uninstall"
+			if r := Run(context.Background(), o); r.ExitCode != 0 {
+				t.Fatalf("uninstall: %+v", r)
+			}
+			got, err := os.ReadFile(dest)
+			if (existing == "absent" && !os.IsNotExist(err)) ||
+				(existing != "absent" && (err != nil || !bytes.Equal(got, binding))) {
+				t.Fatalf("binding after uninstall: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestSetupRejectsPrimaryCheckoutWithLinkedWorktree(t *testing.T) {
+	o := fixture(t)
+	linked := filepath.Join(t.TempDir(), "linked")
+	for _, args := range [][]string{
+		{"-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "--allow-empty", "-m", "fixture"},
+		{"worktree", "add", "--detach", linked, "HEAD"},
+	} {
+		if out, err := exec.Command("git", append([]string{"-C", o.Repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	for _, repo := range []string{o.Repo, linked} {
+		o.Repo = repo
+		if r := Run(context.Background(), o); r.Error != "shared_or_nonstandard_git_directory" {
+			t.Fatalf("accepted shared hooks: %+v", r)
+		}
+	}
+}
+
+func TestSetupRepairsHookMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix executable permission")
+	}
+	o := fixture(t)
+	Run(context.Background(), o)
+	precommit := filepath.Join(o.Repo, ".git/hooks/pre-commit")
+	if err := os.Chmod(precommit, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o.Mode = "check"
+	if r := Run(context.Background(), o); r.Readiness["git_hooks"] == "READY" || !r.Changed {
+		t.Fatalf("reports a disabled hook ready: %+v", r)
+	}
+	o.Mode = "apply"
+	Run(context.Background(), o)
+	fi, err := os.Stat(precommit)
+	if err != nil || fi.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("hook is still disabled: %v, %v", fi, err)
+	}
+}
+
+func TestSetupRollbackPreservesInterveningEdit(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	before := original{[]byte("before"), 0o600}
+	after := original{[]byte("after"), 0o600}
+	for path, data := range map[string][]byte{"managed": after.data, "edited": []byte("manual")} {
+		if err := root.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := restore(root, []mutation{{"managed", before, after}, {"edited", original{}, after}}); err == nil {
+		t.Fatal("expected rollback conflict for intervening edit")
+	}
+	if !before.matches(root, "managed") || !(original{[]byte("manual"), 0o600}).matches(root, "edited") {
+		t.Fatal("rollback did not restore managed data and preserve manual data")
 	}
 }

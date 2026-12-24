@@ -19,16 +19,16 @@ if (-not $Version -and -not $env:XZHI_RUNTIME_CURRENT) {
 $launcher = Join-Path $Base "runtime\releases\$Version\bin\xzhi-launcher.exe"
 if ($env:XZHI_RUNTIME_CURRENT) { $launcher = Join-Path $env:XZHI_RUNTIME_CURRENT "bin\xzhi-launcher.exe" }
 $rulesRoot = Join-Path $Base "rules"
-$rulesPack = $env:XZHI_RULES_CURRENT
-if (-not $rulesPack) {
+$rulesArgs = @()
+if (-not (Test-Path Env:XZHI_RULES_CURRENT) -and -not (Test-Path Env:XZHI_RULES_PACK)) {
   $raw = & $launcher rules list --root $rulesRoot --json
   if ($LASTEXITCODE -ne 0) { throw "rules list failed" }
   $rulesVersion = ($raw | ConvertFrom-Json).current_version
   if (-not $rulesVersion) { throw "No active rules version" }
-  $rulesPack = Join-Path $rulesRoot "releases\$rulesVersion"
+  $rulesArgs = @("--rules-pack", (Join-Path $rulesRoot "releases\$rulesVersion"))
 }
 $mode = if ($DryRun) { "--dry-run" } elseif ($Check) { "--check" } elseif ($Uninstall) { "--uninstall" } else { "--apply" }
-$setupArgs = @("setup", "--repo", $Repo, "--client", $Client, "--rules-pack", $rulesPack, $mode)
+$setupArgs = @("setup", "--repo", $Repo, "--client", $Client, $mode) + $rulesArgs
 foreach ($entry in @{
   "--gitleaks-bin" = $GitleaksBin; "--gitleaks-sha256" = $GitleaksSha256
   "--gitleaks-config" = $GitleaksConfig; "--gitleaks-ignore" = $GitleaksIgnore

@@ -76,7 +76,7 @@ func TestCLIFlagsAndExitCodes(t *testing.T) {
 	// Explicit empty CI path flag values fail closed with rc=2 (same as --config="").
 	for _, flagName := range []string{
 		"repo", "manifest", "jre21-home", "pmd-bin", "pmd-ruleset", "spotless-jar",
-		"formatter-xml", "archunit-jar", "archunit-config", "archunit-baseline",
+		"formatter-xml", "archunit-jar", "archunit-config", "archunit-baseline", "archunit-bindings", "archunit-bindings-sha256",
 		"build-bin", "build-jdk", "maven-repo-local",
 	} {
 		out.Reset()
@@ -767,4 +767,23 @@ func TestCLIRulesSubcommandHelpReturnsZero(t *testing.T) {
 
 func cliInitTrust(repo string) []string {
 	return []string{"--xzhi-bin", filepath.Join(repo, "xzhi"), "--config-path", filepath.Join(repo, ".xiezhi", "config.yaml"), "--gitleaks-bin", filepath.Join(repo, "gitleaks"), "--gitleaks-sha256", strings.Repeat("a", 64), "--gitleaks-config", filepath.Join(repo, "gitleaks.toml"), "--gitleaks-ignore", filepath.Join(repo, "approved.ignore")}
+}
+
+func TestCheckRejectsDuplicateTrustedSources(t *testing.T) {
+	for _, flag := range []string{"manifest", "archunit-bindings", "archunit-bindings-sha256"} {
+		var out, stderr bytes.Buffer
+		code := run([]string{"check", "--stage=ci", "--" + flag + "=first", "--" + flag + "=second"}, strings.NewReader(""), &out, &stderr)
+		if code != 2 || !strings.Contains(out.String(), "invalid_check_flags") {
+			t.Fatalf("duplicate %s: exit %d, %s", flag, code, out.String())
+		}
+	}
+}
+
+func TestSetupFalseFlagsDefaultToPreview(t *testing.T) {
+	var out, stderr bytes.Buffer
+	code := run([]string{"setup", "--uninstall=false", "--apply=false", "--repo", t.TempDir(), "--json"},
+		strings.NewReader(""), &out, &stderr)
+	if code != 2 || !strings.Contains(out.String(), `"mode": "dry-run"`) {
+		t.Fatalf("false flags: exit %d, %s", code, out.String())
+	}
 }

@@ -105,25 +105,32 @@ actual rule coverage is established by running CI, not doctor. Agent readiness
 requires current real-host receipts. Missing or stale evidence is UNVERIFIED.
 
 `scripts/host-acceptance.py` prepares a disposable fixture and wraps the generated
-hooks to record bounded event metadata and add a random proof marker to valid hook
-feedback. It never stores raw payloads or transcripts and never repairs invalid
-hook protocol. A host must actually run the command and consume its feedback.
-The receipt identifies the instrumented fixture definitions; it is not a receipt
-for another business repository's hook definitions.
+hooks to record bounded event metadata. A valid hook response must include the
+fixture's JSON syntax finding before the harness adds an event-specific proof
+marker. Each run uses a fresh marker. PostToolUse proof must appear in an
+assistant response and Stop proof in a host-rendered warning. Raw hook output
+events and transcripts do not count. The receipt covers the instrumented fixture
+definitions.
 
 For each client, OS and architecture:
 
 1. Run `prepare --bundle <installed-bundle> --rules <pack> --archive <original-archive>
-   --client claude|codex --out <new-fixture-directory>`.
+   --client claude|codex --out <new-fixture-directory>`. The harness compares the
+   installed launcher and tools to the original archive.
 2. Run `run --out <fixture-directory> --phase untrusted` before granting trust.
-3. Open that repository in the real client and complete normal project/Hook trust.
-4. Run phase `trusted`, then phase `changed`. Review changed definitions through
-   the client's normal mechanism, then run phase `trusted` again.
-
-Codex separately reviews changed Hook definitions. Claude trusts the project;
-changed definitions invalidate previous xiezhi evidence even when the host does
-not ask again. No bypass flags are used. Client authentication and normal trust
-are operator prerequisites; unavailable credentials or runners remain UNVERIFIED.
+   Claude opens its normal interactive client. Decline the project trust prompt,
+   exit, and confirm that you observed it. Codex runs the edit with hooks
+   untrusted and checks that the edit succeeds without hook execution.
+3. For Codex, open the repository and complete normal project/Hook trust.
+   Run phase `trusted` to record the initial successful edit and both findings.
+   On Claude this phase first opens the interactive client so you can observe
+   and accept the project trust prompt before the headless edit.
+4. Run phase `changed` before accepting the changed definitions. Codex must
+   finish the edit while skipping the changed hooks. Claude's trust is at the
+   project level, so its changed hooks must run with both findings.
+5. Complete any required definition review in the client, then run phase
+   `trusted` again to produce a receipt. If the client version, fixture inputs
+   or harness changes, start with a fresh fixture.
 
 Receipts bind runtime manifest, original runtime archive, rules, bindings, exact
 Hook definition, harness, client version, OS and architecture. Replays, missing

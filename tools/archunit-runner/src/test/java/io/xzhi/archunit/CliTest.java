@@ -60,7 +60,7 @@ class CliTest {
 
     private void compile(Path classesDir, String classpath, Map<String, String> sources) throws IOException {
         Path sourceDir = Files.createTempDirectory(tempDir, "src-");
-        List<String> args = new ArrayList<>();
+        List<String> args = new ArrayList<>(List.of("--release", "21"));
         Files.createDirectories(classesDir);
         args.add("-d");
         args.add(classesDir.toString());

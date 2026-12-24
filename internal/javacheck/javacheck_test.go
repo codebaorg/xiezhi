@@ -912,19 +912,37 @@ func TestArchUnitStates(t *testing.T) {
 	})
 }
 
-func TestArchUnitV2RejectsZeroRuleCoveragePass(t *testing.T) {
-	repo, jre, jar, cfg, classes, _ := setupArchUnit(t)
-	runner := &fakeRunner{fn: func(ctx context.Context, spec executil.Spec) (executil.Result, error) {
-		report, _ := argPrefix(spec.Args, "--report=")
-		data := `{"schema_version":2,"tool":"archunit-runner","status":"PASS","executed_count":5,"rule_coverage":{"package_cycle":5,"domain_forbidden_dependency":0},"violations":[],"missing_shards":[],"reason":"all_rules_passed"}`
-		if err := os.WriteFile(report, []byte(data), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		return executil.Result{ExitCode: 0}, nil
-	}}
-	r := RunArchUnit(context.Background(), ArchUnitOptions{Common: Common{Runner: runner, JRE21Home: jre}, RepoRoot: repo, JarPath: jar, ConfigPath: cfg, ClassesDirs: []string{classes}})
-	if r.Status != verdict.StatusUncovered || r.Reason != "archunit_no_classes_in_rule_scope" {
-		t.Fatalf("zero scope not guarded: %+v", r)
+func TestArchUnitV2RequiresCompleteRuleCoverage(t *testing.T) {
+	for _, tc := range []struct {
+		name, coverage, config string
+		status                 verdict.Status
+	}{
+		{"zero count", `{"package_cycle":5,"domain_forbidden_dependency":0}`, "", verdict.StatusUncovered},
+		{"omitted rule", `{"package_cycle":5}`, "", verdict.StatusUncovered},
+		{"null count", `{"package_cycle":null,"domain_forbidden_dependency":5}`, "", verdict.StatusError},
+		{"all rules", `{"package_cycle":5,"domain_forbidden_dependency":4}`, "", verdict.StatusPass},
+		{"only enabled rule", `{"package_cycle":5}`,
+			`{"schema_version":1,"base_package":"com.example","forbidden_domain_imports":[]}`, verdict.StatusPass},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, jre, jar, cfg, classes, _ := setupArchUnit(t)
+			if tc.config != "" {
+				writeFile(t, cfg, tc.config, 0o644)
+			}
+			runner := &fakeRunner{fn: func(ctx context.Context, spec executil.Spec) (executil.Result, error) {
+				report, _ := argPrefix(spec.Args, "--report=")
+				data := `{"schema_version":2,"tool":"archunit-runner","status":"PASS","executed_count":5,"rule_coverage":` +
+					tc.coverage + `,"violations":[],"missing_shards":[],"reason":"all_rules_passed"}`
+				if err := os.WriteFile(report, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return executil.Result{ExitCode: 0}, nil
+			}}
+			r := RunArchUnit(context.Background(), ArchUnitOptions{Common: Common{Runner: runner, JRE21Home: jre}, RepoRoot: repo, JarPath: jar, ConfigPath: cfg, ClassesDirs: []string{classes}})
+			if r.Status != tc.status || r.CoverageVerified != (tc.status == verdict.StatusPass) {
+				t.Fatalf("coverage: %+v", r)
+			}
+		})
 	}
 }
 
