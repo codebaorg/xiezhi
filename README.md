@@ -2,7 +2,7 @@
 
 企业级 AI 研发治理 CLI（零第三方 Go 依赖，**业务 `pom.xml` 零治理依赖**）。统一提供工具链自检、双 Agent（Claude Code / Codex）Hooks、Git Hooks、安全格式化修复、规则包/Skills/只读 MCP 分发、新项目骨架生成与四态 CI 裁决。
 
-- **当前运行包版本**：[`v0.3.6`](https://github.com/codebaorg/xiezhi/releases/tag/v0.3.6)（`darwin-arm64`、`linux-amd64`、`linux-arm64`、`windows-amd64`，内置 `xzhi`、`xzhi-launcher`、私有精简 JRE 21、`spotless-cli.jar`、`archunit-runner.jar` 与 `manifest.json`）
+- **当前运行包版本**：[`v0.3.7`](https://github.com/codebaorg/xiezhi/releases/tag/v0.3.7)（`darwin-arm64`、`linux-amd64`、`linux-arm64`、`windows-amd64`，内置 `xzhi`、`xzhi-launcher`、私有精简 JRE 21、PMD `7.7.0`、`spotless-cli.jar`、`archunit-runner.jar` 与 `manifest.json`）
 - **当前规则包版本**：[`codebaorg/xzhi-rules v2026.12.1`](https://github.com/codebaorg/xzhi-rules/releases/tag/v2026.12.1)（公开仓）
 
 ---
@@ -39,7 +39,7 @@ pwsh -File scripts/setup.ps1 -Repo C:\path\to\your-repo
 
 ```bash
 set -euo pipefail
-VER=0.3.6
+VER=0.3.7
 RULES_VER=2026.12.1
 BASE="${XZHI_BASE:-$HOME/opt/xzhi}"
 
@@ -97,7 +97,7 @@ alias xzhi="$XZHI_RUNTIME_CURRENT/bin/xzhi-launcher"
 
 ```powershell
 $ErrorActionPreference = "Stop"
-$Ver = "0.3.6"; $RulesVer = "2026.12.1"; $Base = "C:\xzhi"
+$Ver = "0.3.7"; $RulesVer = "2026.12.1"; $Base = "C:\xzhi"
 $RtPkg = "xzhi-runtime-$Ver-windows-amd64.zip"
 $RulesPkg = "xzhi-rules-$RulesVer.tar.gz"
 $Dl = Join-Path $env:TEMP "xzhi-dl-$Ver"

@@ -5,7 +5,7 @@ set -euo pipefail
 # Usage: bash scripts/install.sh
 # Env overrides: XZHI_VERSION, XZHI_RULES_VERSION, XZHI_BASE
 
-VER="${XZHI_VERSION:-0.3.6}"
+VER="${XZHI_VERSION:-0.3.7}"
 RULES_VER="${XZHI_RULES_VERSION:-2026.12.1}"
 BASE="${XZHI_BASE:-$HOME/opt/xzhi}"
 
