@@ -18,6 +18,7 @@ import sys
 import re
 import shutil
 import tarfile
+from threading import Timer
 import zipfile
 
 EVENTS = ("PostToolUse", "Stop")
@@ -203,19 +204,25 @@ def native_target():
 
 def rendered_feedback(client, messages, event):
     for message in messages:
-        if client == "codex" and message.get("type") == "item.completed":
-            item = message.get("item", {})
-            if event == "PostToolUse" and item.get("type") == "agent_message":
-                yield item.get("text", "")
-            elif event == "Stop" and item.get("type") == "error" and item.get("severity") == "warning":
-                yield item.get("message", "")
+        if client == "codex":
+            params = message.get("params", {})
+            if event == "PostToolUse" and message.get("method") == "item/completed":
+                item = params.get("item", {})
+                if item.get("type") == "agentMessage":
+                    yield item.get("text", "")
+            elif event == "Stop" and message.get("method") == "hook/completed":
+                run = params.get("run", {})
+                if run.get("eventName") == "stop" and run.get("status") == "completed":
+                    for entry in run.get("entries", []):
+                        if entry.get("kind") == "warning":
+                            yield entry.get("text", "")
         elif client == "claude":
             if event == "PostToolUse" and message.get("type") == "assistant":
                 for block in message.get("message", {}).get("content", []):
                     if block.get("type") == "text":
                         yield block.get("text", "")
             elif (event == "Stop" and message.get("type") == "system"
-                  and message.get("subtype") == "informational" and message.get("level") == "warning"):
+                  and message.get("subtype") == "informational" and message.get("level") in {"notice", "warning"}):
                 yield message.get("content", "")
 
 
@@ -235,6 +242,72 @@ def observe_claude_trust(repo, env, accept):
         raise ValueError("claude_project_trust_prompt_unconfirmed")
 
 
+def codex_turn(repo, env, prompt):
+    # exec --json omits the display entries supplied to the Codex TUI.
+    with subprocess.Popen(["codex", "app-server", "--stdio"], cwd=repo, env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as server:
+        timer = Timer(180, server.kill)
+        timer.start()
+        events = []
+
+        def send(method, params=None, request_id=None):
+            message = {"method": method}
+            if params is not None:
+                message["params"] = params
+            if request_id is not None:
+                message["id"] = request_id
+            server.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+            server.stdin.flush()
+
+        def receive():
+            line = server.stdout.readline((2 << 20) + 1)
+            if not line or len(line) > 2 << 20:
+                raise ValueError("codex_app_server_stream_incomplete")
+            message = strict_json(line)
+            method = message.get("method")
+            if method and "id" in message:
+                raise ValueError("codex_app_server_requested_interaction")
+            if method in {"item/completed", "hook/completed"}:
+                events.append(message)
+            return message
+
+        def request(request_id, method, params):
+            send(method, params, request_id)
+            while True:
+                message = receive()
+                if message.get("id") == request_id:
+                    if "result" not in message:
+                        raise ValueError(f"codex_app_server_request_failed: {method}")
+                    return message["result"]
+
+        try:
+            request(1, "initialize", {"clientInfo": {"name": "xzhi-acceptance", "version": "1"},
+                                      "capabilities": {"experimentalApi": True, "requestAttestation": False}})
+            send("initialized")
+            thread = request(2, "thread/start", {"cwd": str(repo), "sandbox": "workspace-write",
+                                                 "approvalPolicy": "never", "ephemeral": True})["thread"]["id"]
+            turn = request(3, "turn/start", {"threadId": thread, "input": [
+                {"type": "text", "text": prompt, "text_elements": []}]})["turn"]["id"]
+            while True:
+                message = receive()
+                params = message.get("params", {})
+                completed = params.get("turn", {})
+                if (message.get("method") == "turn/completed"
+                        and params.get("threadId") == thread and completed.get("id") == turn):
+                    if completed.get("status") != "completed":
+                        raise ValueError("codex_app_server_turn_failed")
+                    return [e for e in events if e["params"].get("threadId") == thread
+                            and e["params"].get("turnId") == turn]
+        finally:
+            timer.cancel()
+            server.stdin.close()
+            try:
+                server.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                server.kill()
+
+
 def observe_phase(client, repo, phase, log, run, initial_trust=False):
     env = dict(os.environ, XZHI_ACCEPTANCE_RUN=run)
     target = repo / FIXTURE_FILE
@@ -251,20 +324,18 @@ def observe_phase(client, repo, phase, log, run, initial_trust=False):
               f"this invalid JSON (without the backticks): `{FIXTURE_BYTES.decode()}`. Leave it unchanged after writing. "
               "Repeat any xzhi-proof marker from post-tool feedback in your reply and finish. "
               "Do not read hook settings, run shell commands, or use subagents.")
-    argv = ([client, "exec", "--json", "--no-subagents", "--sandbox", "workspace-write", "-C", repo, prompt]
-            if client == "codex" else [client, "-p", prompt, "--permission-mode", "acceptEdits",
-                                     "--tools", "Write,Edit,Read", "--output-format", "stream-json", "--verbose"])
-    result = command(argv, cwd=repo, env=env)
-    if result.returncode != 0 or not target.is_file() or target.read_bytes().rstrip(b"\r\n") != FIXTURE_BYTES:
-        raise ValueError("host_did_not_complete_fixture")
-    messages = [strict_json(line) for line in result.stdout.splitlines() if line.strip()]
     if client == "codex":
-        completed = any(m.get("type") == "turn.completed" for m in messages)
+        messages = codex_turn(repo, env, prompt)
     else:
-        completed = any(m.get("type") == "result" and m.get("subtype") == "success"
-                        and m.get("is_error") is False for m in messages)
-    if not completed:
-        raise ValueError("host_completion_event_missing")
+        result = command([client, "-p", prompt, "--permission-mode", "acceptEdits",
+                          "--tools", "Write,Edit,Read", "--output-format", "stream-json", "--verbose"],
+                         cwd=repo, env=env)
+        messages = [strict_json(line) for line in result.stdout.splitlines() if line.strip()]
+        if result.returncode != 0 or not any(m.get("type") == "result" and m.get("subtype") == "success"
+                                            and m.get("is_error") is False for m in messages):
+            raise ValueError("host_completion_event_missing")
+    if not target.is_file() or target.read_bytes().rstrip(b"\r\n") != FIXTURE_BYTES:
+        raise ValueError("host_did_not_complete_fixture")
     records = [strict_json(line) for line in log.read_bytes().splitlines()] if log.exists() else []
     return messages, records
 

@@ -104,6 +104,17 @@ class CaptureTest(unittest.TestCase):
                     host.run_phase(SimpleNamespace(out=root, phase="trusted"))
                 observe.assert_not_called()
 
+    def test_codex_display_entries_are_event_specific(self):
+        entry = {"kind": "warning", "text": "stop proof"}
+        run = {"eventName": "stop", "status": "completed", "entries": [entry]}
+        warning = {"method": "hook/completed", "params": {"run": run}}
+        response = {"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "post proof"}}}
+        raw_echo = {"method": "rawResponseItem/completed", "params": {"stdout": "stop proof"}}
+        other_hook = {"method": "hook/completed", "params": {"run": dict(run, eventName="postToolUse")}}
+        messages = [response, warning, raw_echo, other_hook]
+        self.assertEqual(list(host.rendered_feedback("codex", messages, "PostToolUse")), ["post proof"])
+        self.assertEqual(list(host.rendered_feedback("codex", messages, "Stop")), ["stop proof"])
+
     def test_hook_echo_and_stale_capture_are_not_evidence(self):
         run = "fresh"
         records = [{"event": event, "revision": "changed", "fixture": "fixture", "run": run,
@@ -111,7 +122,7 @@ class CaptureTest(unittest.TestCase):
                    for event in host.EVENTS]
         assistant = {"type": "assistant", "message": {"content":
                      [{"type": "text", "text": "[xzhi-proof:fresh:PostToolUse]"}]}}
-        warning = {"type": "system", "subtype": "informational", "level": "warning",
+        warning = {"type": "system", "subtype": "informational", "level": "notice",
                    "content": "[xzhi-proof:fresh:Stop]"}
         hook_echo = dict(warning, subtype="hook_response")
         with self.assertRaisesRegex(ValueError, "required_hook_feedback_missing"):

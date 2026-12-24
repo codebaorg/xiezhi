@@ -108,8 +108,10 @@ requires current real-host receipts. Missing or stale evidence is UNVERIFIED.
 hooks to record bounded event metadata. A valid hook response must include the
 fixture's JSON syntax finding before the harness adds an event-specific proof
 marker. Each run uses a fresh marker. PostToolUse proof must appear in an
-assistant response and Stop proof in a host-rendered warning. Raw hook output
-events and transcripts do not count. The receipt covers the instrumented fixture
+assistant response and Stop proof in a host display entry. For Codex the
+harness reads the app-server notifications used by the terminal UI. For Claude
+it reads informational notices from the CLI stream. Raw hook output events and
+transcripts do not count. The receipt covers the instrumented fixture
 definitions.
 
 For each client, OS and architecture:
