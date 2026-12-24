@@ -96,17 +96,20 @@ func (p *planner) planAll() ([]filePlan, string) {
 	}
 	plans = append(plans, plan)
 
-	plan, ioErr = p.planJSONHooks(claudeHooksSpec(p.paths))
-	if ioErr != nil {
-		return nil, ioErr.Error()
+	if p.opts.Client != "codex" {
+		plan, ioErr = p.planJSONHooks(claudeHooksSpec(p.paths))
+		if ioErr != nil {
+			return nil, ioErr.Error()
+		}
+		plans = append(plans, plan)
 	}
-	plans = append(plans, plan)
-
-	plan, ioErr = p.planJSONHooks(codexHooksSpec(p.paths))
-	if ioErr != nil {
-		return nil, ioErr.Error()
+	if p.opts.Client != "claude" {
+		plan, ioErr = p.planJSONHooks(codexHooksSpec(p.paths))
+		if ioErr != nil {
+			return nil, ioErr.Error()
+		}
+		plans = append(plans, plan)
 	}
-	plans = append(plans, plan)
 
 	// Dry-run/apply/check share the same backup-directory preflight so that
 	// dry-run cannot report a misleading "ok" when .xiezhi or .xiezhi/backups is
@@ -502,6 +505,11 @@ func atomicWrite(root *os.Root, rel string, data []byte, perm os.FileMode) error
 		return err
 	}
 	return nil
+}
+
+// WriteControlledFile reuses init's confined, no-symlink atomic writer for setup.
+func WriteControlledFile(root *os.Root, rel string, data []byte, perm os.FileMode) error {
+	return atomicWrite(root, rel, data, perm)
 }
 
 func randomHex(n int) (string, error) {

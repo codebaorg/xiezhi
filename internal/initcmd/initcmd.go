@@ -68,6 +68,8 @@ const (
 
 // Options controls one `xzhi init` invocation.
 type Options struct {
+	Client         string
+	PlanOnly       bool
 	Repo           string
 	Mode           Mode
 	XzhiBin        string
@@ -226,6 +228,18 @@ func Run(opts Options) Result {
 		conflicts = []string{}
 	}
 	res.Conflicts = conflicts
+	if opts.PlanOnly {
+		for _, plan := range plans {
+			res.Files = append(res.Files, plan.toResult())
+		}
+		res.Status = "ok"
+		res.ExitCode = 0
+		if len(conflicts) > 0 {
+			res.Status = "conflict"
+			res.ExitCode = 1
+		}
+		return res
+	}
 
 	switch mode {
 	case ModeDryRun:
@@ -350,6 +364,9 @@ func defaultNotes(repoRoot string) []string {
 }
 
 func validateOptions(opts Options) string {
+	if opts.Client != "" && opts.Client != "all" && opts.Client != "claude" && opts.Client != "codex" {
+		return "invalid_init_client"
+	}
 	pathArgs := []struct {
 		name  string
 		value string
@@ -522,6 +539,9 @@ func minimalGitEnv() []string {
 func pathWithinRoot(target, root string) bool {
 	return safeio.IsWithinRoot(root, target)
 }
+
+// ResolveRepoRoot shares init's isolated Git lookup with setup and readiness.
+func ResolveRepoRoot(repo string) (string, string) { return resolveRepoRoot(repo) }
 
 func resolveHookPaths(opts Options) hookPaths {
 	pick := func(v, placeholder string) string {

@@ -95,6 +95,7 @@ const (
 
 // Options controls one `xzhi sync` invocation.
 type Options struct {
+	PlanOnly    bool
 	Repo        string
 	Source      string
 	Client      Client
@@ -477,6 +478,18 @@ func Run(ctx context.Context, opts Options) Result {
 
 	conflicts := collectConflicts(plans)
 	res.Conflicts = conflicts
+	if opts.PlanOnly {
+		for _, plan := range plans {
+			res.Files = append(res.Files, plan.toAction())
+		}
+		res.Status = "ok"
+		res.ExitCode = 0
+		if len(conflicts) > 0 {
+			res.Status = "error"
+			res.ExitCode = 2
+		}
+		return res
+	}
 
 	switch mode {
 	case ModeDryRun:

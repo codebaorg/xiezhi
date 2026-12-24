@@ -22,12 +22,13 @@ import (
 	"xiezhi/internal/newcmd"
 	"xiezhi/internal/rulespack"
 	xzruntime "xiezhi/internal/runtime"
+	"xiezhi/internal/setupcmd"
 	"xiezhi/internal/synccmd"
 	"xiezhi/internal/verdict"
 )
 
 // Version is overridden at release build time via -ldflags "-X main.Version=<ver>".
-var Version = "0.2.0-phase2"
+var Version = "0.4.0-dev"
 
 var stageAllowedFlags = map[string]map[string]bool{
 	"post-tool":  {"stage": true, "client": true, "repo": true, "config": true, "json": true},
@@ -51,7 +52,7 @@ func main() {
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|check|adjudicate|init|fix|sync|rules|new|migrate> [flags]")
+		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|setup|check|adjudicate|init|fix|sync|rules|new|migrate> [flags]")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -68,6 +69,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdAdjudicate(args[1:], stdout, stderr)
 	case "init":
 		return cmdInit(args[1:], stdout, stderr)
+	case "setup":
+		return cmdSetup(args[1:], ctx, stdout, stderr)
+	case "hook-run":
+		return cmdHookRun(args[1:], ctx, stdin, stdout, stderr)
 	case "fix":
 		return cmdFix(args[1:], ctx, stdout, stderr)
 	case "sync":
@@ -404,6 +409,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	repo := fs.String("repo", "", "target repository path (default current directory; resolved to real git root)")
+	client := fs.String("client", "all", "agent clients: all, claude, codex")
 	dryRun := fs.Bool("dry-run", false, "preview planned changes without writing (default mode)")
 	apply := fs.Bool("apply", false, "atomically apply controlled changes with backups; refuse on conflict")
 	check := fs.Bool("check", false, "drift detection: exit 0 consistent, 1 drift or missing")
@@ -446,7 +452,17 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		mode = initcmd.ModeDryRun
 	}
 
+	if *apply && (*xzhiBin == "" || *glBin == "" || *glSHA == "" || *glCfg == "" || *glIgnore == "" || *cfgPath == "") {
+		r := initcmd.Result{SchemaVersion: 1, Mode: initcmd.ModeApply, Status: "error", ExitCode: 2, Errors: []string{"trusted_init_parameters_required_use_setup"}}
+		if *jsonOut {
+			_, _ = stdout.Write(r.JSON())
+		} else {
+			_, _ = io.WriteString(stdout, r.Human())
+		}
+		return 2
+	}
 	res := initcmd.Run(initcmd.Options{
+		Client:         *client,
 		Repo:           *repo,
 		Mode:           mode,
 		XzhiBin:        *xzhiBin,
@@ -462,6 +478,64 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		_, _ = io.WriteString(stdout, res.Human())
 	}
 	return res.ExitCode
+}
+
+func cmdSetup(args []string, ctx context.Context, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	o := setupcmd.Options{Version: Version}
+	fs.StringVar(&o.Repo, "repo", "", "target Git repository")
+	fs.StringVar(&o.Manifest, "manifest", "", "trusted runtime manifest")
+	fs.StringVar(&o.RulesPack, "rules-pack", "", "verified rules pack")
+	fs.StringVar(&o.Launcher, "xzhi-bin", "", "trusted launcher path")
+	fs.StringVar(&o.Client, "client", "all", "all, claude or codex")
+	fs.StringVar(&o.Architecture, "architecture", "", "explicitly confirmed architecture bindings")
+	fs.StringVar(&o.GitleaksBin, "gitleaks-bin", "", "override trusted Gitleaks path")
+	fs.StringVar(&o.GitleaksSHA256, "gitleaks-sha256", "", "override Gitleaks digest")
+	fs.StringVar(&o.GitleaksConfig, "gitleaks-config", "", "override trusted Gitleaks config")
+	fs.StringVar(&o.GitleaksIgnore, "gitleaks-ignore", "", "override approved ignore set")
+	jsonOut := fs.Bool("json", false, "structured readiness output")
+	for _, mode := range []string{"dry-run", "apply", "check", "uninstall"} {
+		fs.Bool(mode, false, "setup mode")
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 0 {
+		return 2
+	}
+	count := 0
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "dry-run", "apply", "check", "uninstall":
+			count++
+			o.Mode = f.Name
+		}
+	})
+	if count > 1 {
+		return 2
+	}
+	r := setupcmd.Run(ctx, o)
+	if *jsonOut {
+		_, _ = stdout.Write(r.JSON())
+	} else {
+		_, _ = io.WriteString(stdout, r.Human())
+	}
+	return r.ExitCode
+}
+
+func cmdHookRun(args []string, ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("hook-run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	repo := fs.String("repo", "", "repository")
+	event := fs.String("event", "", "Git event")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	return setupcmd.RunHook(ctx, *repo, *event, fs.Args(), stdin, stdout, stderr)
 }
 
 func cmdFix(args []string, ctx context.Context, stdout, stderr io.Writer) int {
