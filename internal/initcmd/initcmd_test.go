@@ -1089,6 +1089,8 @@ func TestIsManagedCommandPrecision(t *testing.T) {
 		{"placeholder_claude", `"<trusted-xzhi>" check --stage=post-tool --client=claude --config "<trusted-config>"`, claudeSpec, true},
 		{"basename_claude", `/usr/local/bin/xzhi check --stage=stop --client=claude --config /etc/x.yaml`, claudeSpec, true},
 		{"basename_exe_codex", `/usr/local/bin/xzhi.exe check --stage=post-tool --client=codex`, codexSpec, true},
+		{"basename_launcher_claude", `/opt/xzhi/runtime/current/bin/xzhi-launcher check --stage=post-tool --client=claude`, claudeSpec, true},
+		{"basename_launcher_exe_codex", `/usr/local/bin/xzhi-launcher.exe check --stage=stop --client=codex`, codexSpec, true},
 		{"path_contains_xzhi_script", `/workspace/xzhi-demo-repo/scripts/custom-lint.sh check --stage=post-tool --client=claude`, claudeSpec, false},
 		{"basename_xzhi_no_check", `/workspace/xzhi-demo-repo/scripts/xzhi --version`, claudeSpec, false},
 		{"basename_xzhi_wrong_stage", `/workspace/xzhi-demo-repo/scripts/xzhi check --stage=ci --client=claude`, claudeSpec, false},
@@ -1098,6 +1100,29 @@ func TestIsManagedCommandPrecision(t *testing.T) {
 		if got := isManagedCommand(tc.cmd, tc.spec); got != tc.want {
 			t.Fatalf("%s: isManagedCommand(%q)=%v want %v", tc.name, tc.cmd, got, tc.want)
 		}
+	}
+
+	winCases := []struct {
+		name string
+		cmd  string
+		spec hooksSpec
+		want bool
+	}{
+		{"win_upper_slash", `"C:/Tools/XZHI-LAUNCHER.EXE" check --stage=stop --client=claude`, claudeSpec, true},
+		{"win_backslash_quoted", `"C:\Tools\xzhi-launcher.exe" check --stage=stop --client=claude`, claudeSpec, true},
+		{"win_backslash_spaces", `"C:\Program Files\xzhi\bin\XZHI-LAUNCHER.EXE" check --stage=post-tool --client=codex`, codexSpec, true},
+		{"win_unquoted_backslash", `C:\xzhi\bin\xzhi-launcher.exe check --stage=stop --client=codex`, codexSpec, true},
+		{"win_extra_suffix_rejected", `"C:\Tools\xzhi-launcher-extra.exe" check --stage=stop --client=claude`, claudeSpec, false},
+		{"win_custom_exe_case_fold", `"D:\Custom\MY-BIN.EXE" check --stage=stop --client=claude`, hooksSpec{client: "claude", exes: []string{"d:/custom/my-bin.exe"}}, true},
+		{"win_wrong_client_rejected", `"C:\Tools\xzhi-launcher.exe" check --stage=stop --client=codex`, claudeSpec, false},
+	}
+	for _, tc := range winCases {
+		if got := isManagedCommandForOS(tc.cmd, tc.spec, "windows"); got != tc.want {
+			t.Fatalf("%s: isManagedCommandForOS(%q, windows)=%v want %v", tc.name, tc.cmd, got, tc.want)
+		}
+	}
+	if isManagedCommandForOS(`/opt/XZHI-LAUNCHER check --stage=stop --client=claude`, claudeSpec, "linux") {
+		t.Fatal("unix must remain case-sensitive for launcher basename")
 	}
 }
 

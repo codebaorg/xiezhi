@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode/utf8"
 )
@@ -558,6 +559,11 @@ func codexHooksSpec(hp hookPaths) hooksSpec {
 }
 
 func tokenizeShellCommand(s string) []string {
+	return tokenizeShellCommandForOS(s, runtime.GOOS)
+}
+
+func tokenizeShellCommandForOS(s, goos string) []string {
+	isWin := goos == "windows"
 	var tokens []string
 	var cur strings.Builder
 	inSingle, inDouble, esc, has := false, false, false, false
@@ -583,7 +589,15 @@ func tokenizeShellCommand(s string) []string {
 			case '"':
 				inDouble = false
 			case '\\':
-				esc = true
+				if isWin {
+					if i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\') {
+						esc = true
+					} else {
+						cur.WriteByte(c)
+					}
+				} else {
+					esc = true
+				}
 			default:
 				cur.WriteByte(c)
 			}
@@ -592,7 +606,11 @@ func tokenizeShellCommand(s string) []string {
 		}
 		switch c {
 		case '\\':
-			esc = true
+			if isWin {
+				cur.WriteByte(c)
+			} else {
+				esc = true
+			}
 			has = true
 		case '\'':
 			inSingle = true
@@ -620,12 +638,16 @@ func tokenizeShellCommand(s string) []string {
 // isManagedCommand identifies Hook entries whose command is an xzhi command
 // (or the xzhi check hook protocol) so manual/third-party hooks are preserved.
 func isManagedCommand(cmd string, spec hooksSpec) bool {
-	tokens := tokenizeShellCommand(cmd)
+	return isManagedCommandForOS(cmd, spec, runtime.GOOS)
+}
+
+func isManagedCommandForOS(cmd string, spec hooksSpec, goos string) bool {
+	tokens := tokenizeShellCommandForOS(cmd, goos)
 	if len(tokens) < 2 {
 		return false
 	}
 	exe := tokens[0]
-	if !isTrustedXzhiExe(exe, spec) {
+	if !isTrustedXzhiExeForOS(exe, spec, goos) {
 		return false
 	}
 	if tokens[1] != "check" {
@@ -645,14 +667,36 @@ func isManagedCommand(cmd string, spec hooksSpec) bool {
 }
 
 // isTrustedXzhiExe matches only the controlled xzhi executable identities:
-// the placeholder, basenames `xzhi` / `xzhi.exe`, or the exact configured
-// trusted binary paths. It never matches arbitrary path substrings.
+// the placeholder, basenames `xzhi` / `xzhi.exe` / `xzhi-launcher` /
+// `xzhi-launcher.exe`, or the exact configured trusted binary paths. It never
+// matches arbitrary path substrings.
 func isTrustedXzhiExe(exe string, spec hooksSpec) bool {
+	return isTrustedXzhiExeForOS(exe, spec, runtime.GOOS)
+}
+
+func isTrustedXzhiExeForOS(exe string, spec hooksSpec, goos string) bool {
 	if exe == "<trusted-xzhi>" {
 		return true
 	}
+	if goos == "windows" {
+		norm := strings.ReplaceAll(exe, `\`, "/")
+		if idx := strings.LastIndexByte(norm, '/'); idx >= 0 {
+			norm = norm[idx+1:]
+		}
+		switch strings.ToLower(norm) {
+		case "xzhi", "xzhi.exe", "xzhi-launcher", "xzhi-launcher.exe":
+			return true
+		}
+		wantNorm := strings.ReplaceAll(exe, "/", `\`)
+		for _, e := range spec.exes {
+			if e != "" && strings.EqualFold(wantNorm, strings.ReplaceAll(e, "/", `\`)) {
+				return true
+			}
+		}
+		return false
+	}
 	base := filepath.Base(exe)
-	if base == "xzhi" || base == "xzhi.exe" {
+	if base == "xzhi" || base == "xzhi.exe" || base == "xzhi-launcher" || base == "xzhi-launcher.exe" {
 		return true
 	}
 	for _, e := range spec.exes {
