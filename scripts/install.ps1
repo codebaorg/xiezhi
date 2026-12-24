@@ -3,10 +3,10 @@
   One-command installer for xiezhi runtime + rules pack on Windows (PowerShell 7).
 .EXAMPLE
   pwsh -File scripts/install.ps1
-  pwsh -File scripts/install.ps1 -Version 0.3.5 -RulesVersion 2026.12.1 -Base C:\xzhi
+  pwsh -File scripts/install.ps1 -Version 0.3.6 -RulesVersion 2026.12.1 -Base C:\xzhi
 #>
 param(
-  [string]$Version = "0.3.5",
+  [string]$Version = "0.3.6",
   [string]$RulesVersion = "2026.12.1",
   [string]$Base = "C:\xzhi",
   [string]$RuntimeUrl = "",
