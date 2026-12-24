@@ -1,0 +1,122 @@
+name: Promote Verified Candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_tag:
+        description: Published runtime candidate, such as v0.4.0-rc.1
+        required: true
+      evidence_run_id:
+        description: Successful protected Real CLI Host Acceptance workflow run
+        required: true
+      rules_manifest_sha256:
+        description: Approved rules manifest digest used by the host fixtures
+        required: true
+      bindings_sha256:
+        description: Approved generic fixture binding digest
+        required: true
+      rules_tag:
+        description: Published compatible stable rules tag
+        required: true
+        default: v2026.12.2
+
+permissions:
+  contents: write
+  actions: read
+  pull-requests: write
+
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CANDIDATE: ${{ inputs.candidate_tag }}
+      EVIDENCE_RUN: ${{ inputs.evidence_run_id }}
+      RULES_SHA: ${{ inputs.rules_manifest_sha256 }}
+      BINDINGS_SHA: ${{ inputs.bindings_sha256 }}
+      RULES_TAG: ${{ inputs.rules_tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25.x'
+      - name: Check candidate and protected evidence provenance
+        shell: bash
+        run: |
+          set -eu
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$CANDIDATE" > "$RUNNER_TEMP/candidate.json"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$EVIDENCE_RUN" > "$RUNNER_TEMP/evidence-run.json"
+          MAIN_SHA="$(git rev-parse HEAD)"
+          TAG_SHA="$(gh api "repos/$GITHUB_REPOSITORY/commits/$CANDIDATE" --jq .sha)"
+          STABLE_TAG="$(python scripts/release-gate.py --candidate "$RUNNER_TEMP/candidate.json" --evidence-run "$RUNNER_TEMP/evidence-run.json" --main-sha "$MAIN_SHA" --tag-sha "$TAG_SHA")"
+          echo "STABLE_TAG=$STABLE_TAG" >> "$GITHUB_ENV"
+          gh release download "$CANDIDATE" --repo "$GITHUB_REPOSITORY" --dir dist
+          gh run download "$EVIDENCE_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'host-evidence-*' --dir receipts
+          gh api "repos/codebaorg/xzhi-rules/releases/tags/$RULES_TAG" > "$RUNNER_TEMP/rules-release.json"
+          gh release download "$RULES_TAG" --repo codebaorg/xzhi-rules --dir rules-dist
+      - name: Verify all archive bytes and eight real-host receipts
+        shell: bash
+        run: |
+          set -eu
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, json, os, shutil
+          import re, tarfile
+          version = os.environ['STABLE_TAG'][1:]
+          targets = ('darwin-arm64','linux-amd64','linux-arm64','windows-amd64')
+          digests = {}
+          expected = set()
+          for target in targets:
+              name = f'xzhi-runtime-{version}-{target}' + ('.zip' if target.startswith('windows') else '.tar.gz')
+              archive = Path('dist') / name
+              sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+              assert Path(str(archive)+'.sha256').read_text() == f'{sha}  {name}\n'
+              expected.update((name, name+'.sha256'))
+              digests[target] = sha
+          assert {p.name for p in Path('dist').iterdir()} == expected
+          Path('artifact-digests.json').write_text(json.dumps(digests))
+          rules_tag=os.environ['RULES_TAG']
+          assert re.fullmatch(r'v\d+\.\d+\.\d+',rules_tag)
+          release=json.loads((Path(os.environ['RUNNER_TEMP'])/'rules-release.json').read_text())
+          assert not release['draft'] and not release['prerelease']
+          rules=Path('rules-dist')/f'xzhi-rules-{rules_tag[1:]}.tar.gz'
+          assert Path(str(rules)+'.sha256').read_text().split()[0] == hashlib.sha256(rules.read_bytes()).hexdigest()
+          with tarfile.open(rules) as tf:
+              data=tf.extractfile(f'xzhi-rules-{rules_tag[1:]}/rules-manifest.json').read()
+              assert hashlib.sha256(data).hexdigest() == os.environ['RULES_SHA']
+          out = Path('verified-receipts'); out.mkdir()
+          for path in Path('receipts').rglob('*.json'):
+              dest = out/path.name
+              assert not dest.exists(), 'duplicate receipt'
+              shutil.copyfile(path, dest)
+          PY
+          HARNESS_SHA="$(sha256sum scripts/host-acceptance.py | cut -d ' ' -f 1)"
+          go run ./cmd/xzhi acceptance --evidence-dir verified-receipts --artifact-digests artifact-digests.json --rules-sha256 "$RULES_SHA" --bindings-sha256 "$BINDINGS_SHA" --harness-sha256 "$HARNESS_SHA" --json
+      - name: Publish exact verified bytes without rebuilding
+        shell: bash
+        run: |
+          set -eu
+          printf 'Verified candidate %s. Real CLI evidence: https://github.com/%s/actions/runs/%s\n' "$CANDIDATE" "$GITHUB_REPOSITORY" "$EVIDENCE_RUN" > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$STABLE_TAG" dist/* --target "$GITHUB_SHA" --title "$STABLE_TAG" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
+      - name: Prepare stable-default update for review
+        shell: bash
+        run: |
+          set -eu
+          git switch -c "chore/defaults-$STABLE_TAG"
+          python - <<'PY'
+          import os,re
+          from pathlib import Path
+          version=os.environ['STABLE_TAG'][1:]
+          current=re.search(r'XZHI_VERSION:-([^}]+)',Path('scripts/install.sh').read_text()).group(1)
+          old_rules=re.search(r'XZHI_RULES_VERSION:-([^}]+)',Path('scripts/install.sh').read_text()).group(1)
+          new_rules=os.environ['RULES_TAG'][1:]
+          for name in ('scripts/install.sh','scripts/install.ps1','README.md','.github/workflows/windows-rules-smoke.yml'):
+              p=Path(name); p.write_text(p.read_text().replace(current,version).replace(old_rules,new_rules))
+          PY
+          git add scripts/install.sh scripts/install.ps1 README.md .github/workflows/windows-rules-smoke.yml
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "chore(release): update stable runtime defaults"
+          git push origin HEAD
+          printf 'Update installation defaults to the verified stable runtime %s.\n' "$STABLE_TAG" > "$RUNNER_TEMP/defaults-pr.md"
+          gh pr create --base main --title "chore(release): update defaults to $STABLE_TAG" --body-file "$RUNNER_TEMP/defaults-pr.md"

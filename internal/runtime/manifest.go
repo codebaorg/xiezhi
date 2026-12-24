@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"unicode/utf8"
 
@@ -204,6 +205,7 @@ func validateToolPath(path string) error {
 	if !filepath.IsAbs(path) {
 		return ErrManifestInvalidPath
 	}
+	if goruntime.GOOS=="windows" && safeio.ValidateWindowsAbsPath(path)!=nil { return ErrManifestInvalidPath }
 	normalized := strings.ReplaceAll(path, "\\", "/")
 	for _, seg := range strings.Split(normalized, "/") {
 		if seg == "." || seg == ".." {

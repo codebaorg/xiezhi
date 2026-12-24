@@ -19,3 +19,13 @@ func TestInitApplyRejectsIncompleteTrustWithoutWrites(t *testing.T) {
 		t.Fatal("incomplete init wrote hooks")
 	}
 }
+
+func TestSetupRejectsEmptyOrDuplicateTrustedSources(t *testing.T) {
+	for _, args := range [][]string{{"setup", "--manifest="}, {"setup", "--rules-pack="}, {"setup", "--architecture="}, {"setup", "--manifest=a", "--manifest=b"}} {
+		var out, stderr bytes.Buffer
+		code := run(args, strings.NewReader(""), &out, &stderr)
+		if code != 2 || (!strings.Contains(out.String(), "invalid_setup_trusted_source") && stderr.Len() == 0) {
+			t.Fatalf("explicit source silently substituted: %v rc=%d %s", args, code, out.String())
+		}
+	}
+}

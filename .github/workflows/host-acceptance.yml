@@ -1,0 +1,37 @@
+name: Real CLI Host Acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_tag:
+        description: Published runtime candidate tag with normally trusted prepared fixtures
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  real-hosts:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [darwin-arm64, linux-amd64, linux-arm64, windows-amd64]
+    runs-on: [self-hosted, xzhi-acceptance, '${{ matrix.target }}']
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run both real clients against normally trusted fixtures
+        shell: bash
+        env:
+          ACCEPTANCE_ROOT: ${{ vars.XZHI_ACCEPTANCE_ROOT }}
+          CANDIDATE_TAG: ${{ inputs.candidate_tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          test -n "$ACCEPTANCE_ROOT" || { echo "UNVERIFIED: acceptance runner is not prepared"; exit 1; }
+          python scripts/host-acceptance.py collect --root "$ACCEPTANCE_ROOT" --tag "$CANDIDATE_TAG" --target "$TARGET" --out "$RUNNER_TEMP/host-evidence"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: host-evidence-${{ matrix.target }}
+          path: ${{ runner.temp }}/host-evidence/*.json
+          if-no-files-found: error

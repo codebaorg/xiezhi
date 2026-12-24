@@ -30,8 +30,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-          $runtimeVer = $env:RUNTIME_TAG.TrimStart("v")
-          $rulesVer = $env:RULES_TAG.TrimStart("v")
+          $runtimeVer = ($env:RUNTIME_TAG.TrimStart("v") -split '-rc\.')[0]
+          $rulesVer = ($env:RULES_TAG.TrimStart("v") -split '-rc\.')[0]
           # Note: Use an ASCII path with spaces for the full smoke including Java `spotless-cli.jar`
           # because OpenJDK java.exe on en-US Windows (Cp1252) mangles CJK argv characters into '?'.
           # (Pure-Go doctor/rules/new/sync already passed with CJK paths in runs #51403448155/#51403859437.)
@@ -353,7 +353,14 @@ jobs:
           $uRepo = Join-Path $base "uninstall smoke"
           New-Item -ItemType Directory -Path $uRepo -Force | Out-Null
           git init -b main $uRepo | Out-Null
-          $uApplyOut = & $launcher init --repo $uRepo --apply --xzhi-bin $launcher --json
+          $uTrustArgs = @("--xzhi-bin", $launcher)
+          if ($newTools.Contains("gitleaks")) {
+            $uTrustArgs += @("--config-path", (Join-Path $uRepo ".xiezhi\config.yaml"),
+              "--gitleaks-bin", $newTools["gitleaks"].path, "--gitleaks-sha256", $newTools["gitleaks"].sha256,
+              "--gitleaks-config", (Join-Path $packReal "gitleaks\default.toml"),
+              "--gitleaks-ignore", (Join-Path $packReal "gitleaks\approved.ignore"))
+          }
+          $uApplyOut = & $launcher init --repo $uRepo --apply @uTrustArgs --json
           if ($LASTEXITCODE -ne 0) { throw "uninstall smoke init --apply failed: $LASTEXITCODE ($uApplyOut)" }
           foreach ($rel in @(".xiezhi\config.yaml", "lefthook.yml", ".claude\settings.json", ".codex\hooks.json")) {
             if (-not (Test-Path -LiteralPath (Join-Path $uRepo $rel))) { throw "expected $rel after init --apply" }
@@ -367,7 +374,7 @@ jobs:
           New-Item -ItemType Directory -Path (Join-Path $uRepo ".claude") -Force | Out-Null
           $manualClaude = '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo manual"}]}]}}' + "`n"
           [System.IO.File]::WriteAllText((Join-Path $uRepo ".claude\settings.json"), $manualClaude, $utf8NoBom)
-          $uMixApply = & $launcher init --repo $uRepo --apply --xzhi-bin $launcher --json
+          $uMixApply = & $launcher init --repo $uRepo --apply @uTrustArgs --json
           if ($LASTEXITCODE -ne 0) { throw "uninstall smoke mixed init --apply failed: $LASTEXITCODE ($uMixApply)" }
           $uMixDel = & $launcher init --repo $uRepo --uninstall --json
           if ($LASTEXITCODE -ne 0) { throw "uninstall smoke mixed init --uninstall failed: $LASTEXITCODE ($uMixDel)" }

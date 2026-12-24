@@ -184,6 +184,11 @@ func TestDoctorExplicitManifestOptions(t *testing.T) {
 
 	// Valid explicit manifest verifies both manifest and rule_runner_jdk even when XZHI_JRE21_HOME is unset.
 	rep := RunWithOptions(context.Background(), nil, Options{ManifestPath: manifestPath})
+	t.Setenv("XZHI_MANIFEST", manifestPath)
+	bound := RunWithOptions(context.Background(), nil, Options{})
+	if got := findToolCheck(t, bound, "jre21"); got.Status != "OK" {
+		t.Fatalf("launcher-bound manifest must discover its own JRE: %+v", got)
+	}
 	if m := findToolCheck(t, rep, "manifest"); m.Status != "OK" || m.DiscoveredPath != manifestPath {
 		t.Fatalf("expected explicit manifest OK, got %+v", m)
 	}

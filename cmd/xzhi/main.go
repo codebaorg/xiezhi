@@ -53,7 +53,7 @@ func main() {
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|setup|check|adjudicate|init|fix|sync|rules|new|migrate> [flags]")
+		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|setup|acceptance|check|adjudicate|init|fix|sync|rules|new|migrate> [flags]")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -72,6 +72,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdInit(args[1:], stdout, stderr)
 	case "setup":
 		return cmdSetup(args[1:], ctx, stdout, stderr)
+	case "acceptance":
+		return cmdAcceptance(args[1:], stdout, stderr)
 	case "hook-run":
 		return cmdHookRun(args[1:], ctx, stdin, stdout, stderr)
 	case "fix":
@@ -115,6 +117,10 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "output JSON")
 	strict := fs.Bool("strict", false, "exit 1 unless git, manifest, jre21, pmd, spotless_cli, and archunit_runner are all OK")
+	repo := fs.String("repo", "", "repository readiness")
+	stage := fs.String("stage", "", "pre-commit, ci or agent readiness")
+	rules := fs.String("rules-pack", "", "verified rules pack for readiness")
+	evidence := fs.String("evidence-dir", "", "real CLI host evidence directory")
 	var manifestFlag multiOnceFlag
 	fs.Var(&manifestFlag, "manifest", "explicit trusted manifest.json path to verify")
 	if err := fs.Parse(args); err != nil {
@@ -128,7 +134,10 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 		fmt.Fprintln(stderr, "error: --manifest cannot be empty")
 		return 2
 	}
-	rep := doctor.RunWithOptions(ctx, nil, doctor.Options{ManifestPath: manifestFlag.val})
+	if *stage != "" && *stage != "pre-commit" && *stage != "ci" && *stage != "agent" {
+		return 2
+	}
+	rep := doctor.RunWithOptions(ctx, nil, doctor.Options{ManifestPath: manifestFlag.val, Repo: *repo, Stage: *stage, RulesPack: *rules, Version: Version, EvidenceDir: *evidence})
 	code := 0
 	var strictFailed []string
 	if *strict {
@@ -147,6 +156,11 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 	}
 	for _, c := range rep.CommandChecks {
 		_, _ = fmt.Fprintf(stdout, "cmd:%-12s %-11s %s %s\n", c.Name, c.Status, c.DiscoveredPath, c.Note)
+	}
+	for _, name := range []string{"git_hooks", "architecture", "claude", "codex"} {
+		if item, ok := rep.Readiness[name]; ok {
+			_, _ = fmt.Fprintf(stdout, "%-16s %-11s %s\n", name, item.Status, item.Reason)
+		}
 	}
 	if len(strictFailed) > 0 {
 		_, _ = fmt.Fprintf(stderr, "doctor --strict failed: %s\n", strings.Join(strictFailed, ", "))
@@ -489,12 +503,13 @@ func cmdSetup(args []string, ctx context.Context, stdout, stderr io.Writer) int 
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	o := setupcmd.Options{Version: Version}
+	var manifestSource, rulesSource, architectureSource multiOnceFlag
 	fs.StringVar(&o.Repo, "repo", "", "target Git repository")
-	fs.StringVar(&o.Manifest, "manifest", "", "trusted runtime manifest")
-	fs.StringVar(&o.RulesPack, "rules-pack", "", "verified rules pack")
+	fs.Var(&manifestSource, "manifest", "trusted runtime manifest")
+	fs.Var(&rulesSource, "rules-pack", "verified rules pack")
 	fs.StringVar(&o.Launcher, "xzhi-bin", "", "trusted launcher path")
 	fs.StringVar(&o.Client, "client", "all", "all, claude or codex")
-	fs.StringVar(&o.Architecture, "architecture", "", "explicitly confirmed architecture bindings")
+	fs.Var(&architectureSource, "architecture", "explicitly confirmed architecture bindings")
 	fs.StringVar(&o.GitleaksBin, "gitleaks-bin", "", "override trusted Gitleaks path")
 	fs.StringVar(&o.GitleaksSHA256, "gitleaks-sha256", "", "override Gitleaks digest")
 	fs.StringVar(&o.GitleaksConfig, "gitleaks-config", "", "override trusted Gitleaks config")
@@ -512,6 +527,14 @@ func cmdSetup(args []string, ctx context.Context, stdout, stderr io.Writer) int 
 	if fs.NArg() != 0 {
 		return 2
 	}
+	for _, source := range []multiOnceFlag{manifestSource, rulesSource, architectureSource} {
+		if source.dup || (source.set && source.val == "") {
+			return writeMachineErr(stdout, "invalid_setup_trusted_source")
+		}
+	}
+	o.Manifest = manifestSource.val
+	o.RulesPack = rulesSource.val
+	o.Architecture = architectureSource.val
 	count := 0
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {

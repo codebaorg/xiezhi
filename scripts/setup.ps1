@@ -11,19 +11,24 @@ param(
 )
 $ErrorActionPreference = "Stop"
 if (@($DryRun, $Check, $Uninstall).Where({ $_ }).Count -gt 1) { throw "setup modes are mutually exclusive" }
-if (-not $Version) {
+if (-not $Version -and -not $env:XZHI_RUNTIME_CURRENT) {
   $latest = Get-ChildItem -LiteralPath (Join-Path $Base "runtime\releases") -Directory | Sort-Object Name -Descending | Select-Object -First 1
   if (-not $latest) { throw "No runtime installed" }
   $Version = $latest.Name
 }
 $launcher = Join-Path $Base "runtime\releases\$Version\bin\xzhi-launcher.exe"
+if ($env:XZHI_RUNTIME_CURRENT) { $launcher = Join-Path $env:XZHI_RUNTIME_CURRENT "bin\xzhi-launcher.exe" }
 $rulesRoot = Join-Path $Base "rules"
-$raw = & $launcher rules list --root $rulesRoot --json
-if ($LASTEXITCODE -ne 0) { throw "rules list failed" }
-$rulesVersion = ($raw | ConvertFrom-Json).current_version
-if (-not $rulesVersion) { throw "No active rules version" }
+$rulesPack = $env:XZHI_RULES_CURRENT
+if (-not $rulesPack) {
+  $raw = & $launcher rules list --root $rulesRoot --json
+  if ($LASTEXITCODE -ne 0) { throw "rules list failed" }
+  $rulesVersion = ($raw | ConvertFrom-Json).current_version
+  if (-not $rulesVersion) { throw "No active rules version" }
+  $rulesPack = Join-Path $rulesRoot "releases\$rulesVersion"
+}
 $mode = if ($DryRun) { "--dry-run" } elseif ($Check) { "--check" } elseif ($Uninstall) { "--uninstall" } else { "--apply" }
-$setupArgs = @("setup", "--repo", $Repo, "--client", $Client, "--rules-pack", (Join-Path $rulesRoot "releases\$rulesVersion"), $mode)
+$setupArgs = @("setup", "--repo", $Repo, "--client", $Client, "--rules-pack", $rulesPack, $mode)
 foreach ($entry in @{
   "--gitleaks-bin" = $GitleaksBin; "--gitleaks-sha256" = $GitleaksSha256
   "--gitleaks-config" = $GitleaksConfig; "--gitleaks-ignore" = $GitleaksIgnore

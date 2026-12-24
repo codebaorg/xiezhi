@@ -25,3 +25,6 @@ replay_pid*
 
 # Standalone Java tool build outputs (M3 tools/spotless-cli & tools/archunit-runner)
 tools/*/target/
+__pycache__/
+.acceptance-rules/
+dist/

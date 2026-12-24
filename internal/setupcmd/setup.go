@@ -22,7 +22,7 @@ import (
 	"xiezhi/internal/synccmd"
 )
 
-const StatePath = ".xiezhi/setup-state.json"
+const StatePath = ".git/xzhi-setup-state.json"
 
 var events = []string{"pre-commit", "commit-msg", "pre-push"}
 
@@ -145,6 +145,9 @@ func Run(ctx context.Context, o Options) (res Result) {
 	fail := func(code string) Result { res.Error = code; res.Status = "error"; res.ExitCode = 2; return res }
 	if o.Mode != "dry-run" && o.Mode != "apply" && o.Mode != "check" && o.Mode != "uninstall" {
 		return fail("invalid_setup_mode")
+	}
+	if code := initcmd.ValidateHookOptions(initcmd.Options{Client: o.Client, XzhiBin: o.Launcher, GitleaksBin: o.GitleaksBin, GitleaksSHA256: o.GitleaksSHA256, GitleaksConfig: o.GitleaksConfig, GitleaksIgnore: o.GitleaksIgnore}); code != "" {
+		return fail(code)
 	}
 	repo, code := initcmd.ResolveRepoRoot(o.Repo)
 	if code != "" {
@@ -400,6 +403,9 @@ func Run(ctx context.Context, o Options) (res Result) {
 	if o.Mode == "check" {
 		res.Status = "ready"
 		res.ExitCode = 0
+		if !res.Changed {
+			res.Readiness["git_hooks"] = "READY"
+		}
 		if res.Changed || res.Candidate != nil {
 			res.Status = "incomplete"
 			res.ExitCode = 1
@@ -495,7 +501,7 @@ func RunHook(ctx context.Context, repo, event string, args []string, stdin io.Re
 	if !ok || xzruntime.VerifyTool(tool) != nil {
 		return 2
 	}
-	argv := []string{"run"}
+	argv := []string{"run", "--no-auto-install"}
 	if event == "pre-commit" {
 		argv = append(argv, "--force")
 	}
@@ -503,7 +509,7 @@ func RunHook(ctx context.Context, repo, event string, args []string, stdin io.Re
 	argv = append(argv, args...)
 	cmd := exec.CommandContext(ctx, tool.Path, argv...)
 	cmd.Dir = real
-	cmd.Env = append(cleanEnv(), "LEFTHOOK_BIN="+tool.Path)
+	cmd.Env = append(cleanEnv(), "LEFTHOOK_BIN="+tool.Path, "LEFTHOOK_CONFIG="+filepath.Join(real, initcmd.LefthookRel))
 	if index, set := os.LookupEnv("GIT_INDEX_FILE"); set {
 		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
 	}

@@ -20,7 +20,8 @@ import (
 
 // Options configures `xzhi doctor` discovery and verification.
 type Options struct {
-	ManifestPath string
+	ManifestPath                                 string
+	Repo, Stage, RulesPack, Version, EvidenceDir string
 }
 
 // ToolCheck describes the discovery result for one local tool.
@@ -36,12 +37,14 @@ type ToolCheck struct {
 
 // Report is the structured output of `xzhi doctor`.
 type Report struct {
-	OS            string      `json:"os"`
-	Arch          string      `json:"arch"`
-	Tools         []ToolCheck `json:"tools"`
-	Manifest      ToolCheck   `json:"manifest"`
-	DetectedJDKs  []string    `json:"detected_jdks"`
-	CommandChecks []ToolCheck `json:"command_checks"`
+	Stage         string               `json:"stage,omitempty"`
+	Readiness     map[string]Readiness `json:"readiness,omitempty"`
+	OS            string               `json:"os"`
+	Arch          string               `json:"arch"`
+	Tools         []ToolCheck          `json:"tools"`
+	Manifest      ToolCheck            `json:"manifest"`
+	DetectedJDKs  []string             `json:"detected_jdks"`
+	CommandChecks []ToolCheck          `json:"command_checks"`
 }
 
 type probeSpec struct {
@@ -77,9 +80,19 @@ func RunWithOptions(ctx context.Context, runner executil.Runner, opts Options) R
 		tools = append(tools, probeTool(ctx, runner, s))
 	}
 	manifestCheck, manifest := probeManifest(opts.ManifestPath)
+	if manifest != nil {
+		for i := range tools {
+			name := tools[i].Name
+			if name == "gitleaks" || name == "lefthook" {
+				if _, ok := manifest.Tools[name]; ok {
+					tools[i] = probeManifestTool(manifest, manifestCheck.Status, name, name, tools[i].RequiredForStage, "manifest version and SHA-256 verified", "manifest tool missing")
+				}
+			}
+		}
+	}
 	tools = append(tools,
 		manifestCheck,
-		probePrivateJRE21(manifest, opts.ManifestPath != ""),
+		probePrivateJRE21(manifest, manifest != nil),
 		probeManifestTool(manifest, manifestCheck.Status, "pmd", "pmd", "ci", "manifest 已核验入口文件版本与 SHA-256（未覆盖 lib/conf 安装后修改）", "manifest 未包含 pmd；默认 CI 将报 UNCOVERED，可显式传 --pmd-bin"),
 		probeManifestTool(manifest, manifestCheck.Status, "spotless_cli", "spotless_cli", "ci", "manifest 已核验版本与 SHA-256", "manifest 未包含 spotless_cli；默认 CI 将报 UNCOVERED"),
 		probeManifestTool(manifest, manifestCheck.Status, "archunit_runner", "archunit_runner", "ci", "manifest 已核验版本与 SHA-256", "manifest 未包含 archunit_runner；默认 CI 将报 UNCOVERED"),
@@ -90,7 +103,8 @@ func RunWithOptions(ctx context.Context, runner executil.Runner, opts Options) R
 		inspectCommandOnly("xzhi", "如存在非预期同名程序，请使用受信任绝对路径"),
 	}
 
-	return Report{
+	report := Report{
+		Stage:         opts.Stage,
 		OS:            runtime.GOOS,
 		Arch:          runtime.GOARCH,
 		Tools:         tools,
@@ -98,6 +112,10 @@ func RunWithOptions(ctx context.Context, runner executil.Runner, opts Options) R
 		DetectedJDKs:  discoverJDKs(),
 		CommandChecks: cmdChecks,
 	}
+	if opts.Repo != "" || opts.Stage != "" {
+		repositoryReadiness(ctx, runner, opts, &report)
+	}
+	return report
 }
 
 func probeTool(ctx context.Context, runner executil.Runner, s probeSpec) ToolCheck {
@@ -437,6 +455,9 @@ func probeManifestTool(manifest *xzruntime.Manifest, manifestStatus, displayName
 // (git + the five runtime bundle items) whose status is not OK.
 func StrictFailures(rep Report) []string {
 	required := []string{"manifest", "jre21", "pmd", "spotless_cli", "archunit_runner", "git"}
+	if rep.Stage == "pre-commit" {
+		required = []string{"manifest", "gitleaks", "lefthook", "git"}
+	}
 	statusByName := make(map[string]string, len(rep.Tools))
 	for _, t := range rep.Tools {
 		statusByName[t.Name] = t.Status
@@ -444,6 +465,21 @@ func StrictFailures(rep Report) []string {
 	var failed []string
 	for _, name := range required {
 		if statusByName[name] != "OK" {
+			failed = append(failed, name)
+		}
+	}
+	ready := []string{}
+	switch rep.Stage {
+	case "pre-commit":
+		ready = []string{"git_hooks"}
+	case "ci":
+		ready = []string{"architecture"}
+	case "agent":
+		ready = []string{"git_hooks", "architecture", "claude", "codex"}
+	}
+	for _, name := range ready {
+		status := rep.Readiness[name].Status
+		if status != "READY" && status != "CONFIGURED" {
 			failed = append(failed, name)
 		}
 	}

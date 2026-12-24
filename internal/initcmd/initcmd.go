@@ -391,6 +391,9 @@ func validateOptions(opts Options) string {
 	return ""
 }
 
+// ValidateHookOptions checks shell/path inputs before setup reads external files.
+func ValidateHookOptions(opts Options) string { return validateOptions(opts) }
+
 // validHookPathArg accepts absolute paths that are safe inside a double-quoted
 // hook command. Spaces and single quotes are allowed; `$`, backtick, `"`,
 // newlines and control characters are rejected. On Unix, backslash is rejected
