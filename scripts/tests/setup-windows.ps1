@@ -141,3 +141,6 @@ func main() {
   $env:XZHI_SETUP_TEST_LOG = $savedLog
   if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }
+
+# Expected Git failures above leave LASTEXITCODE nonzero; all assertions passed.
+exit 0
