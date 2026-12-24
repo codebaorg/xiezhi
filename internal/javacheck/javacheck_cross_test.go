@@ -2,6 +2,7 @@ package javacheck
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,6 +13,29 @@ import (
 	"xiezhi/internal/safeio"
 	"xiezhi/internal/verdict"
 )
+
+func TestResolveWithinRepoAbsoluteDirectory(t *testing.T) {
+	repo := t.TempDir()
+	dir := filepath.Join(repo, "source directory")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{dir, filepath.ToSlash(dir), "source directory"} {
+		abs, rel, err := resolveWithinRepo(repo, raw, true)
+		if err != nil || abs != dir || rel != "source directory" {
+			t.Fatalf("resolve %q: abs=%q rel=%q err=%v", raw, abs, rel, err)
+		}
+	}
+	invalid := []string{t.TempDir(), dir + "/../source directory"}
+	if runtime.GOOS == "windows" {
+		invalid = append(invalid, filepath.VolumeName(dir)+"source directory", `\source directory`)
+	}
+	for _, raw := range invalid {
+		if _, _, err := resolveWithinRepo(repo, raw, true); !errors.Is(err, ErrPathInvalid) {
+			t.Fatalf("resolve %q: got %v, want ErrPathInvalid", raw, err)
+		}
+	}
+}
 
 func envToMap(env []string) map[string]string {
 	m := make(map[string]string, len(env))

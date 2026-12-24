@@ -436,8 +436,11 @@ func resolveWithinRepo(repoRoot, raw string, wantDir bool) (abs, relPOSIX string
 		}
 	}
 	normalized := strings.ReplaceAll(raw, "\\", "/")
-	if strings.HasPrefix(normalized, "/") {
+	if filepath.IsAbs(raw) {
 		// Absolute path: reject any "."/".." segment before cleaning.
+		if filepath.VolumeName(raw) != "" && safeio.ValidateWindowsAbsPath(raw) != nil {
+			return "", "", ErrPathInvalid
+		}
 		for _, seg := range strings.Split(normalized, "/") {
 			if seg == "." || seg == ".." {
 				return "", "", ErrPathInvalid
@@ -453,6 +456,9 @@ func resolveWithinRepo(repoRoot, raw string, wantDir bool) (abs, relPOSIX string
 		}
 		relPOSIX = filepath.ToSlash(rel)
 	} else {
+		if filepath.VolumeName(raw) != "" || strings.HasPrefix(normalized, "/") {
+			return "", "", ErrPathInvalid
+		}
 		// Relative path: split raw on / or \ to catch traversal before Join/Clean.
 		segs := strings.FieldsFunc(normalized, func(r rune) bool { return r == '/' || r == '\\' })
 		if len(segs) == 0 {
@@ -487,7 +493,7 @@ func resolveWithinRepo(repoRoot, raw string, wantDir bool) (abs, relPOSIX string
 			}
 			return "", "", ErrFileUnreadable
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if safeio.IsReparsePoint(fi) {
 			return "", "", ErrSymlink
 		}
 		if i < len(parts)-1 {
