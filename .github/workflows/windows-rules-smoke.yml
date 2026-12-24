@@ -6,7 +6,7 @@ on:
       runtime_tag:
         description: "xiezhi runtime release tag"
         required: false
-        default: "v0.3.3"
+        default: "v0.3.4"
       rules_tag:
         description: "xzhi-rules release tag"
         required: false
@@ -25,7 +25,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RULES_TOKEN: ${{ secrets.XZHI_RULES_TOKEN }}
-          RUNTIME_TAG: ${{ inputs.runtime_tag || 'v0.3.3' }}
+          RUNTIME_TAG: ${{ inputs.runtime_tag || 'v0.3.4' }}
           RULES_TAG: ${{ inputs.rules_tag || 'v2026.12.1' }}
         run: |
           $ErrorActionPreference = "Stop"

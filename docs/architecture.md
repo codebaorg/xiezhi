@@ -1,6 +1,6 @@
 # xiezhi（`xzhi`）企业级 AI 研发基础设施架构与技术选型（v4.1 含 PoC A/B 实测结论）
 
-> 状态：在 v4（`gpt-6.3-astra` 两轮审核收口 R01–R13）基础上，**已合入 Phase 0 离线原型验收（第 9 轮批准）、本地 PoC A/B 真实工具联调结论、「`xzhi` 独立下发精简 JRE 21」与「`spotless-lib` 独立 CLI（fat JAR）格式化方案」决策**。**尚未启动 Phase 1 开发**。  
+> 状态：在 v4（`gpt-6.3-astra` 两轮审核收口 R01–R13）与 v4.1（Phase 0 / PoC A/B 实测结论）基础上，**Phase 1（M1–M4）、Phase 2 本地轨道（M1–M4）、`windows-amd64` 适配（W1–W3 + 统一 `xzhi-launcher` + OpenJDK Windows `Cp1252` 方案 A）及 E1（真实 `claude 2.1.357` 回放）均已完成并发布至 `v0.3.4`**；**E2（真实内网 GitLab）、E3（内网老仓 PoC A / `受控知识平台`）、E4（PoC C / L2 / L3）及 Phase 3–4 仍待外部环境准入**。  
 > 适用范围：Java/Spring Boot 试点起步，面向 Java/Spring Boot 存量与新建项目  
 > 命令入口：`xiezhi`（统一简写命令：**`xzhi`**；本机当前 PATH 未检出同名命令，禁止使用与 XZ Utils 冲突的 `xz`）
 
@@ -383,9 +383,10 @@ agent_hooks:
 | **Gitleaks 8.30.1** | 实测 `pre-commit` 端到端 **138–156ms**（零泄露）；默认放行 `# gitleaks:allow`；受限环境下 `git` 报错输出 stderr（如 `xcrun_db` `EPERM`）可导致 Gitleaks 静默返回 `exit 0` + `[]` | 已在 [runner.go](file:///Users/qiao/IdeaProjects/xiezhi/internal/gitleaks/runner.go) 默认开启 `--no-color`、ANSI 剥离后 stderr `ERR [git]` / `ERR ` / `FTL ` / 截断拦截，并在 `runPreCommit` 默认启用 `IgnoreGitleaksAllow: true` |
 | **Lefthook 2.3.3** | `pre-push` 缺 `use_stdin: true` 会收到 0 字节输入并假放行 `rc=0`；纯类型变更（`T`）提交时默认执行 `--diff-filter=ACMRD`（不含 `T`），会跳过 `pre-commit` | 已新增模板 [lefthook.yml](file:///Users/qiao/IdeaProjects/xiezhi/templates/lefthook.yml) 并显式配置 `use_stdin: true`；**Phase 1 需处理纯 `T` 跳过缺口**（如 `lefthook run --force pre-commit`）与含空格路径占位符转义 |
 | **`codex-cli 0.179.0` 真实 Hook 回放** | 未信任项目 `.codex/hooks.json` 拒执行（`hook_calls=0`，`--dangerously-bypass-hook-trust` 不绕过项目级信任）；`PostToolUse`：`apply_patch` **141.5ms**、`Bash` **3.4ms** 均单 JSON/零 stderr/路径脱敏；`Stop` 默认模式 **26.0ms** 零续跑；显式续跑（`allow_continue=true`）第 1 次 `decision:block` 后 Codex 保持同 `session_id`/`turn_id` 并置 `stop_hook_active=true`，未提交修复 `bad.json` 后第 2 次返回 `{}` 并清账；实测 `Stop` 不含 `tool_use_id`/`parent_turn_id` 且 `transcript_path` 可为 `null` | `xzhi` 现有解析与单 scope 账本已兼容真实 Codex `0.179.0` 协议；Phase 1 生成 `.codex/hooks.json` 时建议按需收敛 `PostToolUse` `matcher`（如 `apply_patch`），避免只读 `Bash` 频繁触发 |
+| **`claude 2.1.357` 真实 Hook 与 TUI 信任回放（E1）** | 经 DeepSeek Anthropic 端点（`deepseek-flash[1m]`）捕获 8 次真实 Hook（全部 `rc=0`、`stderr=0 B`）：`PostToolUse`（`Write` **6.4ms** / `Edit` **4.0ms**）与默认 `Stop`（**26.3–27.2ms**，仅 `systemMessage`、零续跑）正常；**发现真实字段差异：Claude `2.1.357` 仅发 `prompt_id` 而无 `turn_id`**，兼容后显式有界续跑实测第 1 次 `decision:block`（**37.3ms**）→ 第 2 次 `stop_hook_active=true`（**27.1ms**）`no_progress` 收口；`CLAUDE.md`（`@AGENTS.md`）自动导入生效。**交互式 TUI 实测**：未信任目录弹 `Trust this folder?`（默认 `No, exit`，`hook_fired=False`）；接受后仅写目录级 `hasTrustDialogAccepted: true`（无 Hook 内容摘要），**修改 `.claude/settings.json` 命令后重启无重审提示并静默执行（`hook_fired=True`）** | 已在 `internal/hooks/parse.go`（`v0.3.4`）仅对 `client=="claude"` 增加 `turn_id` 为空回退读取 `prompt_id`；因 Claude 信任粒度为目录级且不做配置变更重审，**`.claude/settings.json` 须受 Code Review 与 `xzhi` 独立信任根保护** |
+| **`windows-amd64` 适配与双包发布（`v0.3.4`）** | `windows-latest`（`GetACP()=1252`）实跑 `CGO_ENABLED=1 go test -race -count=1 ./...` **21/21 包全绿**；4 平台统一封装 `bin/xzhi-launcher`（支持 `XZHI_RUNTIME_CURRENT` / `XZHI_RULES_CURRENT`）；实测 OpenJDK `java.exe` 在 `Cp1252` 下中文 JAR/XML 暂存至 ASCII `tempDir` 后可成功执行，中文 `repoRoot` / `TEMP` / Temurin JRE 21 目录均准确报错 `java_non_ascii_path_unsupported`（`rc=2`） | 已完成 4 平台 Release 矩阵（`darwin-arm64` / `linux-amd64` / `linux-arm64` / `windows-amd64`）与真实公开 `xzhi-rules v2026.12.1` 端到端烟测；系统级 `GBK/936` 与 `UTF-8/65001` 主机 ACP 切换需重启 OS，仍待独立环境验证 |
 
 ### 11.3 尚未实测（进入后续阶段前补齐）
-- 真实 `claude` CLI Hook 端到端回放（本机未安装）。
-- 真实 GitLab CI 受保护合并阻断演练（含缺流水线/缺模块/伪造报告）。
-- 真实内网多模块老仓（含私有 Parent、Profile、Lombok、JDK 8）PoC A 复验。
-- PoC C（RPC `test` / `staging` 测试 / 预发环境只读预检与受控真写）。
+- 真实 GitLab CI 受保护合并阻断演练（E2，本地 `xzhi adjudicate` 8/8 矩阵已模拟通过，缺内网 GitLab 与受保护分支权限；另仓库尚无 `.gitlab-ci.yml` 模板与 `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` 空值回退实现）。
+- 真实内网多模块老仓（含私有 Parent、Profile、Lombok、JDK 8）PoC A 复验与 `受控知识平台` 隔离核验（E3）。
+- PoC C（RPC `test` / `staging` 测试 / 预发环境只读预检与受控真写）及 L2 / L3 试点（E4）。
