@@ -20,6 +20,7 @@ param(
 
   [string]$Jre21Dir = "",
   [string]$JdkHome = "",
+  [string]$PmdDir = "",
   [string]$InstallPrefix = "",
   [switch]$BuildJavaTools,
   [switch]$SkipJavaTools
@@ -322,6 +323,39 @@ try {
     $ToolsIncluded = $true
   }
 
+  # 3b. Optional standalone PMD CLI directory (bin\pmd.bat, conf\, lib\).
+  # NOTE: manifest.json pins bin\pmd.bat SHA-256 (same directory-trust model as
+  # rule_runner_jdk's bin\java.exe). It does not detect same-user post-install
+  # changes inside lib\ or conf\.
+  $PmdIncluded = $false
+  if (-not [string]::IsNullOrWhiteSpace($PmdDir)) {
+    Assert-NoControlChars $PmdDir "-PmdDir"
+    if (-not (Test-Path -LiteralPath $PmdDir -PathType Container)) {
+      Fail "-PmdDir must be an existing directory"
+    }
+    Assert-NoReparsePoint $PmdDir "-PmdDir"
+    $srcPmdBat = Join-Path $PmdDir "bin\pmd.bat"
+    if (-not (Test-Path -LiteralPath $srcPmdBat -PathType Leaf)) {
+      Fail "-PmdDir missing regular file bin\pmd.bat"
+    }
+    foreach ($req in @("conf", "lib")) {
+      if (-not (Test-Path -LiteralPath (Join-Path $PmdDir $req) -PathType Container)) {
+        Fail "-PmdDir missing directory $req"
+      }
+    }
+    $srcPmdCores = @(Get-ChildItem -LiteralPath (Join-Path $PmdDir "lib") -File -Filter "pmd-core-*.jar")
+    if ($srcPmdCores.Count -ne 1) {
+      Fail "-PmdDir\lib must contain exactly one pmd-core-<version>.jar (found $($srcPmdCores.Count))"
+    }
+    Assert-TreeNoReparsePoints $PmdDir
+    $stagePmd = Join-Path $StageDir "tools\pmd"
+    New-Item -ItemType Directory -Path $stagePmd -Force | Out-Null
+    Get-ChildItem -LiteralPath $PmdDir -Force | ForEach-Object {
+      Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stagePmd $_.Name) -Recurse -Force
+    }
+    $PmdIncluded = $true
+  }
+
   # 4. Copy templates (regular non-reparse files only)
   $templatesSrc = Join-Path $RepoRoot "templates"
   if (Test-Path -LiteralPath $templatesSrc -PathType Container) {
@@ -384,6 +418,28 @@ try {
       "      `"version`": `"$(Json-Escape $archunitVer)`",`n" +
       "      `"path`": `"$(Json-Escape $archunitInstallPath)`",`n" +
       "      `"sha256`": `"$archunitSha`"`n" +
+      "    }"
+    )
+  }
+
+  if ($PmdIncluded) {
+    $pmdBin = Join-Path $StageDir "tools\pmd\bin\pmd.bat"
+    $pmdCores = @(Get-ChildItem -LiteralPath (Join-Path $StageDir "tools\pmd\lib") -File -Filter "pmd-core-*.jar")
+    if ($pmdCores.Count -ne 1) {
+      Fail "tools\pmd\lib must contain exactly one pmd-core-<version>.jar (found $($pmdCores.Count))"
+    }
+    $pmdCore = $pmdCores[0]
+    $pmdVer = $pmdCore.Name.Substring("pmd-core-".Length, $pmdCore.Name.Length - "pmd-core-".Length - ".jar".Length)
+    if ([string]::IsNullOrEmpty($pmdVer) -or $pmdVer -notmatch '^[A-Za-z0-9._+-]+$') {
+      Fail "invalid PMD version parsed from $($pmdCore.Name)"
+    }
+    $pmdSha = Get-LowerSha256 $pmdBin
+    $pmdInstallPath = "$InstallPrefix\tools\pmd\bin\pmd.bat"
+    $toolEntries.Add(
+      "    `"pmd`": {`n" +
+      "      `"version`": `"$(Json-Escape $pmdVer)`",`n" +
+      "      `"path`": `"$(Json-Escape $pmdInstallPath)`",`n" +
+      "      `"sha256`": `"$pmdSha`"`n" +
       "    }"
     )
   }

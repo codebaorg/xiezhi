@@ -784,15 +784,17 @@ func TestArchUnitStates(t *testing.T) {
 
 	t.Run("executed zero and missing shards are UNCOVERED", func(t *testing.T) {
 		cases := []struct {
-			name   string
-			rc     int
-			report string
-			want   string
-			shards int
+			name     string
+			rc       int
+			report   string
+			want     string
+			wantExec int64
+			shards   int
 		}{
-			{"executed zero pass", 0, makeReport("PASS", 0, nil, nil, "all_rules_passed"), "archunit_zero_executed", 0},
-			{"executed zero uncovered", 3, makeReport("UNCOVERED", 0, nil, nil, "classes_dir_empty"), "archunit_zero_executed", 0},
-			{"missing shards", 3, makeReport("UNCOVERED", 4, nil, []map[string]string{{"rule_id": "domain_forbidden_dependency"}, {"rule_id": "package_cycle"}}, "missing_baseline_shards"), "archunit_missing_baseline_shards", 2},
+			{"executed zero pass", 0, makeReport("PASS", 0, nil, nil, "all_rules_passed"), "archunit_zero_executed", 0, 0},
+			{"executed zero uncovered", 3, makeReport("UNCOVERED", 0, nil, nil, "classes_dir_empty"), "archunit_zero_executed", 0, 0},
+			{"zero scope uncovered keeps executed count", 3, makeReport("UNCOVERED", 4, nil, nil, "no_classes_in_rule_scope"), "archunit_no_classes_in_rule_scope", 4, 0},
+			{"missing shards", 3, makeReport("UNCOVERED", 4, nil, []map[string]string{{"rule_id": "domain_forbidden_dependency"}, {"rule_id": "package_cycle"}}, "missing_baseline_shards"), "archunit_missing_baseline_shards", 4, 2},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -806,8 +808,8 @@ func TestArchUnitStates(t *testing.T) {
 					Common: Common{Runner: runner, JRE21Home: jre}, RepoRoot: repo, CheckID: "archunit",
 					JarPath: jar, ClassesDirs: []string{classes}, ConfigPath: config,
 				})
-				if res.Status != verdict.StatusUncovered || res.Reason != tc.want || len(res.MissingShards) != tc.shards {
-					t.Fatalf("expected UNCOVERED %s shards=%d, got %+v", tc.want, tc.shards, res)
+				if res.Status != verdict.StatusUncovered || res.Reason != tc.want || res.ExecutedCount != tc.wantExec || len(res.MissingShards) != tc.shards {
+					t.Fatalf("expected UNCOVERED %s exec=%d shards=%d, got %+v", tc.want, tc.wantExec, tc.shards, res)
 				}
 			})
 		}

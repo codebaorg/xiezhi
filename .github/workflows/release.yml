@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+env:
+  PMD_VERSION: "7.7.0"
+  PMD_URL: "https://github.com/pmd/pmd/releases/download/pmd_releases/7.7.0/pmd-dist-7.7.0-bin.zip"
+  PMD_SHA256: "be8bf68f6c1d66984bd9645a93e631b78a1c2f42f5f0f8719082fead67553940"
+
 jobs:
   build:
     name: Build (${{ matrix.target_os }}-${{ matrix.target_arch }})
@@ -77,6 +82,21 @@ jobs:
             --jdk-home "${JAVA_HOME}" \
             --out "${RUNNER_TEMP}/jre-21"
 
+      - name: Download and verify PMD CLI (Unix)
+        if: runner.os != 'Windows'
+        shell: sh
+        run: |
+          set -eu
+          PMD_ZIP="${RUNNER_TEMP}/pmd-dist-${PMD_VERSION}-bin.zip"
+          curl -fsSL -o "$PMD_ZIP" "$PMD_URL"
+          if command -v sha256sum >/dev/null 2>&1; then
+            printf '%s  %s\n' "$PMD_SHA256" "$PMD_ZIP" | sha256sum -c -
+          else
+            printf '%s  %s\n' "$PMD_SHA256" "$PMD_ZIP" | shasum -a 256 -c -
+          fi
+          rm -rf "${RUNNER_TEMP}/pmd" && mkdir -p "${RUNNER_TEMP}/pmd"
+          unzip -q "$PMD_ZIP" -d "${RUNNER_TEMP}/pmd"
+
       - name: Package offline runtime bundle (Unix)
         if: runner.os != 'Windows'
         env:
@@ -91,20 +111,37 @@ jobs:
             --os "${{ matrix.target_os }}" \
             --arch "${{ matrix.target_arch }}" \
             --jre21-dir "${RUNNER_TEMP}/jre-21" \
+            --pmd-dir "${RUNNER_TEMP}/pmd/pmd-bin-${PMD_VERSION}" \
             --build-java-tools \
             --out dist
 
-      - name: Verify bundle SHA-256 checksum (Unix)
+      - name: Verify bundle SHA-256 checksum and PMD smoke (Unix)
         if: runner.os != 'Windows'
         shell: sh
         run: |
+          set -eu
           ARCHIVE="dist/xzhi-runtime-${{ steps.meta.outputs.version }}-${{ matrix.target_os }}-${{ matrix.target_arch }}.tar.gz"
           tar -tzf "$ARCHIVE" | grep -q '/bin/xzhi-launcher$' || { echo "missing bin/xzhi-launcher in $ARCHIVE" >&2; exit 1; }
+          tar -tzf "$ARCHIVE" | grep -q '/tools/pmd/bin/pmd$' || { echo "missing tools/pmd/bin/pmd in $ARCHIVE" >&2; exit 1; }
           if command -v sha256sum >/dev/null 2>&1; then
             (cd dist && sha256sum -c "$(basename "$ARCHIVE").sha256")
           else
             (cd dist && shasum -a 256 -c "$(basename "$ARCHIVE").sha256")
           fi
+          # Verify bundled PMD runs on the bundled trimmed JRE 21 in a path with spaces.
+          SMOKE="${RUNNER_TEMP}/xzhi unix smoke"
+          rm -rf "$SMOKE" && mkdir -p "$SMOKE/bundle" "$SMOKE/src"
+          tar -xzf "$ARCHIVE" -C "$SMOKE/bundle" --strip-components=1
+          printf 'public class Sample { boolean eq(String a, String b) { return a == b; } }\n' > "$SMOKE/src/Sample.java"
+          printf '<?xml version="1.0"?><ruleset name="s" xmlns="http://pmd.sourceforge.net/ruleset/2.0.0"><description>s</description><rule ref="category/java/errorprone.xml/CompareObjectsWithEquals"/></ruleset>\n' > "$SMOKE/ruleset.xml"
+          set +e
+          env -i JAVA_HOME="$SMOKE/bundle/jre-21" PATH="$SMOKE/bundle/jre-21/bin:/usr/bin:/bin" \
+            "$SMOKE/bundle/tools/pmd/bin/pmd" check --no-progress -d "$SMOKE/src" -R "$SMOKE/ruleset.xml" -f xml -r "$SMOKE/report.xml"
+          PMD_RC=$?
+          set -e
+          [ "$PMD_RC" -eq 4 ] || { echo "expected PMD rc=4 on violation, got $PMD_RC" >&2; exit 1; }
+          grep -q 'CompareObjectsWithEquals' "$SMOKE/report.xml" || { echo "PMD report missing finding" >&2; exit 1; }
+          rm -rf "$SMOKE"
 
       # --- Windows build/package/verify/smoke ---
       - name: Verify Go vet and tests (Windows)
@@ -131,6 +168,22 @@ jobs:
           }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Download and verify PMD CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pmdZip = Join-Path $env:RUNNER_TEMP "pmd-dist-$($env:PMD_VERSION)-bin.zip"
+          Invoke-WebRequest -Uri $env:PMD_URL -OutFile $pmdZip
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $pmdZip).Hash.ToLowerInvariant()
+          if ($actual -cne $env:PMD_SHA256) {
+            throw "PMD zip SHA-256 mismatch: got $actual want $($env:PMD_SHA256)"
+          }
+          $pmdOut = Join-Path $env:RUNNER_TEMP "pmd"
+          if (Test-Path -LiteralPath $pmdOut) { Remove-Item -LiteralPath $pmdOut -Recurse -Force }
+          New-Item -ItemType Directory -Path $pmdOut -Force | Out-Null
+          Expand-Archive -LiteralPath $pmdZip -DestinationPath $pmdOut -Force
+
       - name: Package offline runtime bundle (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -143,6 +196,7 @@ jobs:
           ./scripts/package-bundle.ps1 `
             -Version "${{ steps.meta.outputs.version }}" `
             -JdkHome $env:JAVA_HOME `
+            -PmdDir (Join-Path $env:RUNNER_TEMP "pmd\pmd-bin-$($env:PMD_VERSION)") `
             -BuildJavaTools `
             -OutDir dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -262,8 +316,8 @@ jobs:
           [System.IO.File]::WriteAllText($manifestPath, $dupJson, $utf8NoBom)
           Assert-LauncherRejected @("version") "duplicate-key manifest"
 
-          # 5. tampered xzhi.exe / spotless_cli / rule_runner_jdk SHA-256 rejected (exit 2, 0-byte stdout)
-          foreach ($tamperKey in @("xzhi", "spotless_cli", "rule_runner_jdk")) {
+          # 5. tampered xzhi.exe / spotless_cli / rule_runner_jdk / pmd SHA-256 rejected (exit 2, 0-byte stdout)
+          foreach ($tamperKey in @("xzhi", "spotless_cli", "rule_runner_jdk", "pmd")) {
             $badTools = [ordered]@{}
             foreach ($k in $newTools.Keys) {
               $sha = $newTools[$k].sha256
@@ -301,6 +355,32 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "second xzhi.exe migrate --apply failed: $LASTEXITCODE" }
           $mig2 = $mig2Raw | ConvertFrom-Json
           if ($mig2.changed -ne $false) { throw "second migrate --apply was not idempotent: $mig2Raw" }
+
+          # 7. Bundled PMD runs on bundled trimmed JRE 21 in an ASCII+space path.
+          $pmdSmoke = Join-Path $env:RUNNER_TEMP "xzhi pmd smoke"
+          if (Test-Path -LiteralPath $pmdSmoke) { Remove-Item -LiteralPath $pmdSmoke -Recurse -Force }
+          New-Item -ItemType Directory -Path $pmdSmoke -Force | Out-Null
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $pmdSmoke -Force
+          $pmdBundle = Join-Path $pmdSmoke "xzhi-runtime-$ver-windows-amd64"
+          $pmdSrc = Join-Path $pmdSmoke "src"
+          New-Item -ItemType Directory -Path $pmdSrc -Force | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $pmdSrc "Sample.java"), "public class Sample { boolean eq(String a, String b) { return a == b; } }`n", $utf8NoBom)
+          $pmdRule = Join-Path $pmdSmoke "ruleset.xml"
+          [System.IO.File]::WriteAllText($pmdRule, '<?xml version="1.0"?><ruleset name="s" xmlns="http://pmd.sourceforge.net/ruleset/2.0.0"><description>s</description><rule ref="category/java/errorprone.xml/CompareObjectsWithEquals"/></ruleset>', $utf8NoBom)
+          $pmdRep = Join-Path $pmdSmoke "report.xml"
+          $prevJH = $env:JAVA_HOME; $prevPath = $env:PATH
+          try {
+            $env:JAVA_HOME = Join-Path $pmdBundle "jre-21"
+            $env:PATH = (Join-Path $pmdBundle "jre-21\bin") + ";$env:SystemRoot\System32;$env:SystemRoot"
+            & (Join-Path $pmdBundle "tools\pmd\bin\pmd.bat") check --no-progress -d $pmdSrc -R $pmdRule -f xml -r $pmdRep
+            $pmdRC = $LASTEXITCODE
+          } finally {
+            $env:JAVA_HOME = $prevJH; $env:PATH = $prevPath
+          }
+          if ($pmdRC -ne 4) { throw "expected PMD rc=4 on violation, got $pmdRC" }
+          $pmdRepTxt = [System.IO.File]::ReadAllText($pmdRep, $utf8NoBom)
+          if (-not $pmdRepTxt.Contains("CompareObjectsWithEquals")) { throw "PMD report missing finding: $pmdRepTxt" }
+          Remove-Item -LiteralPath $pmdSmoke -Recurse -Force
 
           Write-Host "Windows smoke test passed in $smokeRoot"
 

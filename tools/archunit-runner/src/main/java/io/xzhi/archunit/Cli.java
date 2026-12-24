@@ -228,11 +228,16 @@ final class Cli {
         }
 
         TreeSet<Report.Violation> current = new TreeSet<>();
+        boolean missingRuleScope = false;
         if (activeRules.contains(ArchConfig.RULE_DOMAIN_FORBIDDEN)) {
-            evaluateDomainRule(config, classes, current);
+            if (evaluateDomainRule(config, classes, current) == 0) {
+                missingRuleScope = true;
+            }
         }
         if (activeRules.contains(ArchConfig.RULE_PACKAGE_CYCLE)) {
-            evaluateCycleRule(config, classes, current);
+            if (evaluateCycleRule(config, classes, current) == 0) {
+                missingRuleScope = true;
+            }
         }
 
         List<Report.Violation> unfrozen = new ArrayList<>();
@@ -246,12 +251,15 @@ final class Cli {
             unfrozen.add(v);
         }
         report.violations.addAll(unfrozen);
-        if (unfrozen.isEmpty()) {
-            report.status = "PASS";
-            report.reason = "all_rules_passed";
-        } else {
+        if (!unfrozen.isEmpty()) {
             report.status = "VIOLATION";
             report.reason = baseline != null ? "unfrozen_violations_detected" : "violations_detected";
+        } else if (missingRuleScope) {
+            report.status = "UNCOVERED";
+            report.reason = "no_classes_in_rule_scope";
+        } else {
+            report.status = "PASS";
+            report.reason = "all_rules_passed";
         }
         return emit(report, reportPath, out, err);
     }
@@ -345,12 +353,14 @@ final class Cli {
         };
     }
 
-    private static void evaluateDomainRule(ArchConfig config, JavaClasses classes,
+    private static int evaluateDomainRule(ArchConfig config, JavaClasses classes,
             Set<Report.Violation> out) {
+        int matched = 0;
         for (JavaClass cls : classes) {
             if (!inAnyPackage(cls.getPackageName(), config.domainPackages)) {
                 continue;
             }
+            matched++;
             for (Dependency dependency : cls.getDirectDependenciesFromSelf()) {
                 JavaClass target = normalizeTarget(dependency.getTargetClass());
                 if (target == null || target.getName().equals(cls.getName())) {
@@ -363,16 +373,19 @@ final class Cli {
                         cls.getName() + " -> " + target.getName()));
             }
         }
+        return matched;
     }
 
-    private static void evaluateCycleRule(ArchConfig config, JavaClasses classes,
+    private static int evaluateCycleRule(ArchConfig config, JavaClasses classes,
             Set<Report.Violation> out) {
         String base = config.basePackage;
+        int matched = 0;
         Map<String, TreeSet<String>> graph = new TreeMap<>();
         Set<String> nodes = new TreeSet<>();
         for (JavaClass cls : classes) {
             String pkg = cls.getPackageName();
             if (inPackageScope(pkg, base)) {
+                matched++;
                 nodes.add(pkg);
                 graph.computeIfAbsent(pkg, k -> new TreeSet<>());
             }
@@ -448,6 +461,7 @@ final class Cli {
         for (String message : messages) {
             out.add(new Report.Violation(ArchConfig.RULE_PACKAGE_CYCLE, message));
         }
+        return matched;
     }
 
     private static void finishOrder(String start, Map<String, TreeSet<String>> graph, Set<String> visited,

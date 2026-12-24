@@ -4,7 +4,7 @@
 # Usage:
 #   scripts/package-bundle.sh --version <ver> --out <dir> \
 #     [--os <darwin|linux>] [--arch <arm64|amd64>] \
-#     [--jre21-dir <dir>] [--install-prefix <abs-dir>] \
+#     [--jre21-dir <dir>] [--pmd-dir <dir>] [--install-prefix <abs-dir>] \
 #     [--skip-java-tools] [--build-java-tools]
 #
 # Produces ONLY the generic runtime bundle (never mixes private enterprise rules):
@@ -20,6 +20,7 @@ OUT_DIR=""
 TARGET_OS=""
 TARGET_ARCH=""
 JRE21_DIR=""
+PMD_DIR=""
 INSTALL_PREFIX=""
 SKIP_JAVA_TOOLS=0
 BUILD_JAVA_TOOLS=0
@@ -34,6 +35,7 @@ Options:
   --os <darwin|linux>        Target GOOS (default: host go env GOOS)
   --arch <arm64|amd64>       Target GOARCH (default: host go env GOARCH)
   --jre21-dir <dir>          Pre-built trimmed JRE 21 directory to include
+  --pmd-dir <dir>            Extracted official PMD CLI directory (bin/, conf/, lib/)
   --install-prefix <abs-dir> Absolute path recorded in manifest.json tool entries
                              (default: /opt/xzhi/runtime/releases/<ver>)
   --skip-java-tools          Skip packaging spotless-cli.jar and archunit-runner.jar
@@ -87,6 +89,15 @@ while [ "$#" -gt 0 ]; do
       ;;
     --jre21-dir=*)
       JRE21_DIR="${1#--jre21-dir=}"
+      shift
+      ;;
+    --pmd-dir)
+      [ "$#" -ge 2 ] || usage
+      PMD_DIR="$2"
+      shift 2
+      ;;
+    --pmd-dir=*)
+      PMD_DIR="${1#--pmd-dir=}"
       shift
       ;;
     --install-prefix)
@@ -311,6 +322,55 @@ if [ "$SKIP_JAVA_TOOLS" -eq 0 ]; then
   TOOLS_INCLUDED=1
 fi
 
+# 3b. Optional standalone PMD CLI directory (bin/, conf/, lib/).
+# NOTE: manifest.json pins the SHA-256 of bin/pmd (matching rule_runner_jdk's
+# bin/java model). It verifies the pinned archive at release time and the
+# entrypoint script, not same-user post-install modification of lib/ or conf/.
+PMD_INCLUDED=0
+if [ -n "$PMD_DIR" ]; then
+  reject_unsafe_path "$PMD_DIR" "--pmd-dir"
+  if [ -L "$PMD_DIR" ] || [ ! -d "$PMD_DIR" ]; then
+    printf 'error: --pmd-dir must be a real directory: %s\n' "$PMD_DIR" >&2
+    exit 2
+  fi
+  if [ -L "${PMD_DIR}/bin/pmd" ] || [ ! -f "${PMD_DIR}/bin/pmd" ]; then
+    printf 'error: --pmd-dir missing regular file bin/pmd\n' >&2
+    exit 2
+  fi
+  for req in "conf" "lib"; do
+    if [ -L "${PMD_DIR}/${req}" ] || [ ! -d "${PMD_DIR}/${req}" ]; then
+      printf 'error: --pmd-dir missing directory %s\n' "$req" >&2
+      exit 2
+    fi
+  done
+  PMD_CORE_COUNT="$(find "${PMD_DIR}/lib" -maxdepth 1 -type f -name 'pmd-core-*.jar' | wc -l | tr -d ' ')"
+  if [ "$PMD_CORE_COUNT" -ne 1 ]; then
+    printf 'error: --pmd-dir/lib must contain exactly one pmd-core-<version>.jar (found %s)\n' "$PMD_CORE_COUNT" >&2
+    exit 2
+  fi
+  mkdir -p -- "${STAGE_DIR}/tools/pmd"
+  python3 - "$PMD_DIR" "${STAGE_DIR}/tools/pmd" <<'PY'
+import os, shutil, stat, sys
+src_root, dst_root = sys.argv[1:3]
+for cur_dir, dirnames, filenames in os.walk(src_root, followlinks=False):
+    rel_dir = os.path.relpath(cur_dir, src_root)
+    dst_dir = dst_root if rel_dir == "." else os.path.join(dst_root, rel_dir)
+    os.makedirs(dst_dir, exist_ok=True)
+    for d in dirnames:
+        full_d = os.path.join(cur_dir, d)
+        if os.path.islink(full_d):
+            sys.exit(f"refusing symlink directory in pmd: {os.path.relpath(full_d, src_root)}")
+    for name in filenames:
+        src_p = os.path.join(cur_dir, name)
+        st = os.lstat(src_p)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            sys.exit(f"refusing symlink or non-regular file in pmd: {os.path.relpath(src_p, src_root)}")
+        shutil.copy2(src_p, os.path.join(dst_dir, name))
+PY
+  chmod 0755 "${STAGE_DIR}/tools/pmd/bin/pmd"
+  PMD_INCLUDED=1
+fi
+
 # 4. Copy templates (regular non-symlink files only).
 for f in "${REPO_ROOT}/templates"/*; do
   [ -e "$f" ] || continue
@@ -327,16 +387,17 @@ for f in "${REPO_ROOT}/templates"/*; do
 done
 
 # 5. Generate strict schema_version=1 manifest.json (compatible with internal/runtime.LoadManifest).
-XZHI_REPO_ROOT="$REPO_ROOT" python3 - "$STAGE_DIR" "$VERSION" "$INSTALL_PREFIX" "$JRE_INCLUDED" "$TOOLS_INCLUDED" <<'PY'
+XZHI_REPO_ROOT="$REPO_ROOT" python3 - "$STAGE_DIR" "$VERSION" "$INSTALL_PREFIX" "$JRE_INCLUDED" "$TOOLS_INCLUDED" "$PMD_INCLUDED" <<'PY'
 import hashlib
 import json
 import os
 import stat
 import sys
 
-stage_dir, version, install_prefix, jre_inc, tools_inc = sys.argv[1:6]
+stage_dir, version, install_prefix, jre_inc, tools_inc, pmd_inc = sys.argv[1:7]
 jre_included = jre_inc == "1"
 tools_included = tools_inc == "1"
+pmd_included = pmd_inc == "1"
 
 # Verify zero symlinks anywhere inside the staged bundle before packaging.
 for cur_dir, dirnames, filenames in os.walk(stage_dir, followlinks=False):
@@ -410,6 +471,27 @@ if tools_included:
         "version": archunit_ver,
         "path": f"{install_prefix}/tools/archunit-runner.jar",
         "sha256": sha256_file(os.path.join(stage_dir, "tools", "archunit-runner.jar")),
+    }
+
+if pmd_included:
+    pmd_bin = os.path.join(stage_dir, "tools", "pmd", "bin", "pmd")
+    lib_dir = os.path.join(stage_dir, "tools", "pmd", "lib")
+    cores = sorted(
+        f for f in os.listdir(lib_dir)
+        if f.startswith("pmd-core-") and f.endswith(".jar") and os.path.isfile(os.path.join(lib_dir, f))
+    )
+    if len(cores) != 1:
+        print(f"error: expected exactly one pmd-core-*.jar in tools/pmd/lib, found {len(cores)}", file=sys.stderr)
+        sys.exit(2)
+    pmd_ver = cores[0][len("pmd-core-"):-len(".jar")]
+    import re
+    if not pmd_ver or not re.fullmatch(r"[A-Za-z0-9._+-]+", pmd_ver):
+        print(f"error: invalid PMD version parsed from {cores[0]!r}", file=sys.stderr)
+        sys.exit(2)
+    tools["pmd"] = {
+        "version": pmd_ver,
+        "path": f"{install_prefix}/tools/pmd/bin/pmd",
+        "sha256": sha256_file(pmd_bin),
     }
 
 manifest = {

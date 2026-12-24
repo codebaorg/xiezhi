@@ -104,7 +104,7 @@ java -jar archunit-runner.jar \
 - `executed_count`：ArchUnit 实际导入的类数量（`JavaClasses.size()`）。
 - `violations`：无基线时为全部当前违规；有基线时为未冻结的新增违规。
 - `missing_shards`：缺失的基线分片 `rule_id`（仅在 `--baseline-dir` 提供时可能非空）。
-- `reason` 取值：`all_rules_passed`、`violations_detected`、`unfrozen_violations_detected`、`classes_dir_missing`、`classes_dir_empty`、`no_classes_imported`、`missing_baseline_shards`、`invalid_arguments`、`invalid_config`、`config_unreadable`、`class_import_failed`、`baseline_dir_invalid`、`baseline_shard_unreadable`、`report_inside_baseline_dir`、`report_target_symlink`、`report_parent_symlink`、`report_target_not_regular`、`report_parent_not_directory`、`missing_classes`、`missing_config`、`missing_report`、`invalid_report_path`、`report_write_failed`。
+- `reason` 取值：`all_rules_passed`、`violations_detected`、`unfrozen_violations_detected`、`classes_dir_missing`、`classes_dir_empty`、`no_classes_imported`、`no_classes_in_rule_scope`（任意启用规则在当前导入类中命中 0 个类时返回 `UNCOVERED`；`executed_count` 仍保留导入类总数，存在未冻结违规时仍优先返回 `VIOLATION`）、`missing_baseline_shards`、`invalid_arguments`、`invalid_config`、`config_unreadable`、`class_import_failed`、`baseline_dir_invalid`、`baseline_shard_unreadable`、`report_inside_baseline_dir`、`report_target_symlink`、`report_parent_symlink`、`report_target_not_regular`、`report_parent_not_directory`、`missing_classes`、`missing_config`、`missing_report`、`invalid_report_path`、`report_write_failed`。
 
 ## 自动化测试
 

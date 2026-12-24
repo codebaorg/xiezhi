@@ -435,4 +435,104 @@ class CliTest {
         assertEquals("report_parent_symlink", Report.writeAtomic(linkParent.resolve("r.json"), report));
         assertFalse(Files.exists(realParent.resolve("r.json")));
     }
+
+    @Test
+    void activeRuleZeroScopeCoverageMatrix() throws Exception {
+        // 1. All active rules miss (imported classes are outside base_package & domain_packages) -> UNCOVERED (executed_count kept).
+        Path otherClasses = tempDir.resolve("scope-other-classes");
+        Map<String, String> otherSrc = new LinkedHashMap<>();
+        otherSrc.put("org/other/Foo.java", "package org.other;\npublic class Foo {}\n");
+        compile(otherClasses, null, otherSrc);
+        Path defaultCfg = writeConfig(CONFIG);
+        Path rep1 = tempDir.resolve("out/scope-all-zero.json");
+        Result r1 = runCli("--classes=" + otherClasses, "--config=" + defaultCfg, "--report=" + rep1);
+        assertEquals(3, r1.rc(), r1.err());
+        String j1 = Files.readString(rep1, StandardCharsets.UTF_8);
+        assertTrue(j1.contains("\"status\": \"UNCOVERED\""), j1);
+        assertTrue(j1.contains("\"executed_count\": 1"), j1);
+        assertTrue(j1.contains("\"reason\": \"no_classes_in_rule_scope\""), j1);
+
+        // 2. Cycle rule covered, domain rule misses -> UNCOVERED (scheme A).
+        Path noDomainClasses = tempDir.resolve("scope-nodomain-classes");
+        Map<String, String> noDomainSrc = new LinkedHashMap<>();
+        noDomainSrc.put("com/example/app/service/AppSvc.java",
+                "package com.example.app.service;\npublic class AppSvc {}\n");
+        compile(noDomainClasses, null, noDomainSrc);
+        Path rep2 = tempDir.resolve("out/scope-nodomain.json");
+        Result r2 = runCli("--classes=" + noDomainClasses, "--config=" + defaultCfg, "--report=" + rep2);
+        assertEquals(3, r2.rc(), r2.err());
+        String j2 = Files.readString(rep2, StandardCharsets.UTF_8);
+        assertTrue(j2.contains("\"reason\": \"no_classes_in_rule_scope\""), j2);
+
+        // 3. Cycle-only active & covered -> PASS.
+        Path cycleOnlyCfg = writeConfig("""
+                {
+                  "schema_version": 1,
+                  "base_package": "com.example.app",
+                  "domain_packages": [],
+                  "check_cycles": true
+                }
+                """);
+        Path rep3 = tempDir.resolve("out/scope-cycle-only.json");
+        Result r3 = runCli("--classes=" + noDomainClasses, "--config=" + cycleOnlyCfg, "--report=" + rep3);
+        assertEquals(0, r3.rc(), r3.err());
+        assertTrue(Files.readString(rep3, StandardCharsets.UTF_8).contains("\"status\": \"PASS\""));
+
+        // 4. Domain covered (outside base_package), cycle rule active & misses -> UNCOVERED.
+        Path splitDomainClasses = tempDir.resolve("scope-split-classes");
+        Map<String, String> splitSrc = new LinkedHashMap<>();
+        splitSrc.put("org/model/Item.java", "package org.model;\npublic class Item {}\n");
+        compile(splitDomainClasses, null, splitSrc);
+        Path splitCfg = writeConfig("""
+                {
+                  "schema_version": 1,
+                  "base_package": "com.example.app",
+                  "domain_packages": ["org.model"],
+                  "forbidden_domain_imports": ["org.infra"],
+                  "check_cycles": true
+                }
+                """);
+        Path rep4 = tempDir.resolve("out/scope-split-both.json");
+        Result r4 = runCli("--classes=" + splitDomainClasses, "--config=" + splitCfg, "--report=" + rep4);
+        assertEquals(3, r4.rc(), r4.err());
+        assertTrue(Files.readString(rep4, StandardCharsets.UTF_8).contains("\"reason\": \"no_classes_in_rule_scope\""));
+
+        // 5. Domain-only active & covered (zero dependencies still counts as matched) -> PASS.
+        Path domainOnlyCfg = writeConfig("""
+                {
+                  "schema_version": 1,
+                  "base_package": "com.example.app",
+                  "domain_packages": ["org.model"],
+                  "forbidden_domain_imports": ["org.infra"],
+                  "check_cycles": false
+                }
+                """);
+        Path rep5 = tempDir.resolve("out/scope-domain-only.json");
+        Result r5 = runCli("--classes=" + splitDomainClasses, "--config=" + domainOnlyCfg, "--report=" + rep5);
+        assertEquals(0, r5.rc(), r5.err());
+        assertTrue(Files.readString(rep5, StandardCharsets.UTF_8).contains("\"status\": \"PASS\""));
+
+        // 6. Real violation takes precedence over missing cycle scope -> VIOLATION.
+        Path splitViolClasses = tempDir.resolve("scope-split-viol-classes");
+        Map<String, String> splitViolSrc = new LinkedHashMap<>();
+        splitViolSrc.put("org/infra/Helper.java", "package org.infra;\npublic class Helper {}\n");
+        splitViolSrc.put("org/model/BadItem.java",
+                "package org.model;\nimport org.infra.Helper;\npublic class BadItem { Helper h; }\n");
+        compile(splitViolClasses, null, splitViolSrc);
+        Path rep6 = tempDir.resolve("out/scope-viol-priority.json");
+        Result r6 = runCli("--classes=" + splitViolClasses, "--config=" + splitCfg, "--report=" + rep6);
+        assertEquals(1, r6.rc(), r6.err());
+        assertTrue(Files.readString(rep6, StandardCharsets.UTF_8).contains("\"status\": \"VIOLATION\""));
+
+        // 7. Frozen violation (would otherwise PASS) + missing cycle scope -> UNCOVERED.
+        Path baseline = Files.createDirectories(tempDir.resolve("scope-baseline"));
+        Files.writeString(baseline.resolve("domain_forbidden_dependency.txt"),
+                "org.model.BadItem -> org.infra.Helper\n", StandardCharsets.UTF_8);
+        Files.writeString(baseline.resolve("package_cycle.txt"), "", StandardCharsets.UTF_8);
+        Path rep7 = tempDir.resolve("out/scope-frozen-uncovered.json");
+        Result r7 = runCli("--classes=" + splitViolClasses, "--config=" + splitCfg,
+                "--baseline-dir=" + baseline, "--report=" + rep7);
+        assertEquals(3, r7.rc(), r7.err());
+        assertTrue(Files.readString(rep7, StandardCharsets.UTF_8).contains("\"reason\": \"no_classes_in_rule_scope\""));
+    }
 }
