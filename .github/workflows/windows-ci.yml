@@ -22,6 +22,9 @@ jobs:
           cache: false
       - name: Go vet (windows/amd64)
         run: go vet ./...
+      - name: PowerShell setup regression checks
+        shell: pwsh
+        run: ./scripts/tests/setup-windows.ps1
       - name: Native Windows tests (race when gcc + libsynchronization.a available)
         shell: pwsh
         run: |
