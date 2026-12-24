@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"encoding/json"
+	"xiezhi/internal/architecture"
 	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 	"xiezhi/internal/verdict"
@@ -41,6 +43,7 @@ type archunitReportWire struct {
 	Violations    *[]archunitViolationWire `json:"violations"`
 	MissingShards *[]string                `json:"missing_shards"`
 	Reason        *string                  `json:"reason"`
+	RuleCoverage  *map[string]int64        `json:"rule_coverage"`
 }
 
 // RunArchUnit executes archunit-runner.jar on the private JRE 21 against the
@@ -177,7 +180,7 @@ func RunArchUnit(ctx context.Context, opts ArchUnitOptions) Result {
 	}, &wire); err != nil {
 		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_report_invalid", 0, 0)
 	}
-	if wire.SchemaVersion == nil || *wire.SchemaVersion != 1 ||
+	if wire.SchemaVersion == nil || (*wire.SchemaVersion != 1 && *wire.SchemaVersion != 2) ||
 		wire.Tool == nil || *wire.Tool != "archunit-runner" ||
 		wire.Status == nil || wire.ExecutedCount == nil ||
 		wire.Violations == nil || wire.MissingShards == nil || wire.Reason == nil {
@@ -185,6 +188,34 @@ func RunArchUnit(ctx context.Context, opts ArchUnitOptions) Result {
 	}
 	if *wire.ExecutedCount < 0 {
 		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_report_invalid", 0, 0)
+	}
+	zeroScope := false
+	if *wire.SchemaVersion == 2 {
+		if wire.RuleCoverage == nil {
+			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_report_invalid", 0, 0)
+		}
+		zeroScope = len(*wire.RuleCoverage) == 0
+		for id, count := range *wire.RuleCoverage {
+			if (id != "domain_forbidden_dependency" && id != "package_cycle") || count < 0 || count > *wire.ExecutedCount {
+				return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_report_invalid", 0, 0)
+			}
+			if count == 0 {
+				zeroScope = true
+			}
+		}
+	}
+	finish := func(r Result) Result {
+		if wire.RuleCoverage != nil {
+			r.RuleCoverage = *wire.RuleCoverage
+			r.CoverageVerified = *wire.SchemaVersion == 2 && len(r.RuleCoverage) > 0 && !zeroScope
+			b, _ := json.Marshal(struct {
+				CheckID, Module string
+				Count           int64
+				Coverage        map[string]int64
+			}{r.CheckID, r.Module, r.ExecutedCount, r.RuleCoverage})
+			r.EvidenceRef = "archunit:" + architecture.Digest(b)
+		}
+		return r
 	}
 	expectedRC := map[string]int{"PASS": 0, "VIOLATION": 1, "ERROR": 2, "UNCOVERED": 3}
 	wantRC, okStatus := expectedRC[*wire.Status]
@@ -243,8 +274,11 @@ func RunArchUnit(ctx context.Context, opts ArchUnitOptions) Result {
 			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, "archunit_zero_executed", 0, 0)
 		}
 		code := sanitizeReportReason(*wire.Reason, "uncovered")
-		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, "archunit_"+code, *wire.ExecutedCount, 0)
+		return finish(newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, "archunit_"+code, *wire.ExecutedCount, 0))
 	case "PASS":
+		if *wire.SchemaVersion == 2 && zeroScope {
+			return finish(newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, "archunit_no_classes_in_rule_scope", *wire.ExecutedCount, 0))
+		}
 		if *wire.ExecutedCount == 0 {
 			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, "archunit_zero_executed", 0, 0)
 		}
@@ -252,7 +286,7 @@ func RunArchUnit(ctx context.Context, opts ArchUnitOptions) Result {
 			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_report_mismatch", 0, 0)
 		}
 		code := sanitizeReportReason(*wire.Reason, "archunit_passed")
-		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusPass, code, *wire.ExecutedCount, 0)
+		return finish(newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusPass, code, *wire.ExecutedCount, 0))
 	case "VIOLATION":
 		if *wire.ExecutedCount == 0 {
 			return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, "archunit_zero_executed", 0, 0)
@@ -263,7 +297,7 @@ func RunArchUnit(ctx context.Context, opts ArchUnitOptions) Result {
 		code := sanitizeReportReason(*wire.Reason, "archunit_violations_detected")
 		r := newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusViolation, code, *wire.ExecutedCount, 0)
 		r.Findings = findings
-		return r
+		return finish(r)
 	default:
 		return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusError, "archunit_report_mismatch", 0, 0)
 	}

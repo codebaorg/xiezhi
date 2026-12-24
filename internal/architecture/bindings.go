@@ -138,7 +138,7 @@ func Apply(config, declaration []byte, b Bindings) ([]byte, error) {
 	if err := decode(config, &cfg); err != nil {
 		return nil, err
 	}
-	if cfg.SchemaVersion != 1 || cfg.BasePackage == "" || cfg.CheckCycles == nil {
+	if cfg.SchemaVersion != 1 || cfg.BasePackage == "" || cfg.CheckCycles == nil || cfg.DomainPackages == nil || cfg.ServicePackages == nil || cfg.InfraPackages == nil || cfg.ForbiddenDomainImports == nil {
 		return nil, errors.New("architecture_binding_policy_invalid")
 	}
 	if p.Prefixes[cfg.BasePackage] != "base_packages" {

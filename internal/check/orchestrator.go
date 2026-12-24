@@ -34,43 +34,45 @@ const (
 
 // Options holds validated CLI flags for `xzhi check`.
 type Options struct {
-	Stage              string
-	Client             string // claude | codex (for post-tool / stop)
-	RepoPath           string
-	CallerCWD          string
-	ConfigPath         string
-	PlanPath           string
-	ResultsOutPath     string
-	MsgFile            string
-	IndexFile          string
-	GitleaksBin        string
-	GitleaksSHA256     string
-	GitleaksConfig     string
-	GitleaksIgnore     string
-	LedgerDir          string
-	AllowContinue      bool
-	AllowContinueSet   bool // True when caller explicitly passed --allow-continue=true/false
-	MaxContinueRetries int
-	ManifestPath       string
-	RulesPackDir       string
-	RulesVersion       string
-	RulesSHA256        string
-	XzhiVersion        string
-	JRE21Home          string
-	PMDBin             string
-	PMDRuleset         string
-	SpotlessJar        string
-	FormatterXML       string
-	ArchUnitJar        string
-	ArchUnitConfig     string
-	ArchUnitBaseline   string
-	BuildBin           string
-	BuildJDK           string
-	MavenRepoLocal     string
-	CompileOK          bool
-	CompileOKSet       bool
-	Runner             executil.Runner
-	Stdin              io.Reader
+	Stage                  string
+	Client                 string // claude | codex (for post-tool / stop)
+	RepoPath               string
+	CallerCWD              string
+	ConfigPath             string
+	PlanPath               string
+	ResultsOutPath         string
+	MsgFile                string
+	IndexFile              string
+	GitleaksBin            string
+	GitleaksSHA256         string
+	GitleaksConfig         string
+	GitleaksIgnore         string
+	LedgerDir              string
+	AllowContinue          bool
+	AllowContinueSet       bool // True when caller explicitly passed --allow-continue=true/false
+	MaxContinueRetries     int
+	ManifestPath           string
+	RulesPackDir           string
+	RulesVersion           string
+	RulesSHA256            string
+	XzhiVersion            string
+	JRE21Home              string
+	PMDBin                 string
+	PMDRuleset             string
+	SpotlessJar            string
+	FormatterXML           string
+	ArchUnitJar            string
+	ArchUnitConfig         string
+	ArchUnitBaseline       string
+	ArchUnitBindings       string
+	ArchUnitBindingsSHA256 string
+	BuildBin               string
+	BuildJDK               string
+	MavenRepoLocal         string
+	CompileOK              bool
+	CompileOKSet           bool
+	Runner                 executil.Runner
+	Stdin                  io.Reader
 }
 
 // Outcome represents the structured output and exit code of any check stage.

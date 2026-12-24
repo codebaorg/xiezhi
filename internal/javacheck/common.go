@@ -133,8 +133,10 @@ type Finding struct {
 // are kept out of the serialized ResultBundle.
 type Result struct {
 	verdict.CheckResult
-	Findings      []Finding `json:"findings,omitempty"`
-	MissingShards []string  `json:"missing_shards,omitempty"`
+	Findings         []Finding        `json:"findings,omitempty"`
+	MissingShards    []string         `json:"missing_shards,omitempty"`
+	RuleCoverage     map[string]int64 `json:"rule_coverage,omitempty"`
+	CoverageVerified bool             `json:"coverage_verified"`
 }
 
 // newResult builds a Result with a generated opaque evidence reference.

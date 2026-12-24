@@ -912,6 +912,22 @@ func TestArchUnitStates(t *testing.T) {
 	})
 }
 
+func TestArchUnitV2RejectsZeroRuleCoveragePass(t *testing.T) {
+	repo, jre, jar, cfg, classes, _ := setupArchUnit(t)
+	runner := &fakeRunner{fn: func(ctx context.Context, spec executil.Spec) (executil.Result, error) {
+		report, _ := argPrefix(spec.Args, "--report=")
+		data := `{"schema_version":2,"tool":"archunit-runner","status":"PASS","executed_count":5,"rule_coverage":{"package_cycle":5,"domain_forbidden_dependency":0},"violations":[],"missing_shards":[],"reason":"all_rules_passed"}`
+		if err := os.WriteFile(report, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return executil.Result{ExitCode: 0}, nil
+	}}
+	r := RunArchUnit(context.Background(), ArchUnitOptions{Common: Common{Runner: runner, JRE21Home: jre}, RepoRoot: repo, JarPath: jar, ConfigPath: cfg, ClassesDirs: []string{classes}})
+	if r.Status != verdict.StatusUncovered || r.Reason != "archunit_no_classes_in_rule_scope" {
+		t.Fatalf("zero scope not guarded: %+v", r)
+	}
+}
+
 func setupEnforcer(t *testing.T) (repo, buildBin, buildJDK string) {
 	t.Helper()
 	repo = t.TempDir()

@@ -230,12 +230,16 @@ final class Cli {
         TreeSet<Report.Violation> current = new TreeSet<>();
         boolean missingRuleScope = false;
         if (activeRules.contains(ArchConfig.RULE_DOMAIN_FORBIDDEN)) {
-            if (evaluateDomainRule(config, classes, current) == 0) {
+            int matched = evaluateDomainRule(config, classes, current);
+            report.ruleCoverage.put(ArchConfig.RULE_DOMAIN_FORBIDDEN, matched);
+            if (matched == 0) {
                 missingRuleScope = true;
             }
         }
         if (activeRules.contains(ArchConfig.RULE_PACKAGE_CYCLE)) {
-            if (evaluateCycleRule(config, classes, current) == 0) {
+            int matched = evaluateCycleRule(config, classes, current);
+            report.ruleCoverage.put(ArchConfig.RULE_PACKAGE_CYCLE, matched);
+            if (matched == 0) {
                 missingRuleScope = true;
             }
         }
@@ -378,13 +382,12 @@ final class Cli {
 
     private static int evaluateCycleRule(ArchConfig config, JavaClasses classes,
             Set<Report.Violation> out) {
-        String base = config.basePackage;
         int matched = 0;
         Map<String, TreeSet<String>> graph = new TreeMap<>();
         Set<String> nodes = new TreeSet<>();
         for (JavaClass cls : classes) {
             String pkg = cls.getPackageName();
-            if (inPackageScope(pkg, base)) {
+            if (inAnyPackage(pkg, config.basePackages)) {
                 matched++;
                 nodes.add(pkg);
                 graph.computeIfAbsent(pkg, k -> new TreeSet<>());
@@ -392,7 +395,7 @@ final class Cli {
         }
         for (JavaClass cls : classes) {
             String origin = cls.getPackageName();
-            if (!inPackageScope(origin, base)) {
+            if (!inAnyPackage(origin, config.basePackages)) {
                 continue;
             }
             for (Dependency dependency : cls.getDirectDependenciesFromSelf()) {
@@ -401,7 +404,7 @@ final class Cli {
                     continue;
                 }
                 String targetPkg = target.getPackageName();
-                if (!inPackageScope(targetPkg, base) || targetPkg.equals(origin)) {
+                if (!inAnyPackage(targetPkg, config.basePackages) || targetPkg.equals(origin)) {
                     continue;
                 }
                 nodes.add(targetPkg);
