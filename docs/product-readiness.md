@@ -8,7 +8,7 @@ Use the existing URL overrides to opt in:
 
 ```bash
 XZHI_VERSION=0.4.0 XZHI_RULES_VERSION=2026.12.2 \
-XZHI_RUNTIME_URL=https://github.com/codebaorg/xiezhi/releases/download/v0.4.0-rc.1 \
+XZHI_RUNTIME_URL=https://github.com/codebaorg/xiezhi/releases/download/v0.4.0-rc.2 \
 XZHI_RULES_URL=https://github.com/codebaorg/xzhi-rules/releases/download/v2026.12.2-rc.1 \
 bash scripts/install.sh
 ```
