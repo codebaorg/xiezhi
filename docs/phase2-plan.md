@@ -12,7 +12,7 @@
 为避免内网环境依赖阻塞本地能力迭代，Phase 2 拆分为**两条解耦轨道**：
 
 1. **本地可独立交付轨道（M1–M4）**：补齐 `architecture.md` 预留的 `xzhi fix`、`xzhi sync`、`xzhi new`/`migrate`、多模块 CI 粒度增强与分发打包闭环。
-2. **外部 / 内网联调轨道（E1–E4）**：补齐真实 `claude` CLI 回放、GitLab CI 受保护合并演练、内网老仓与受控知识平台 / 只读 MCP 核验、以及 PoC C（RPC 环境探针，作为 L3 `smoke` 的硬前置）和 L2/L3 试点。
+2. **外部 / 内网联调轨道（E1、E3–E4）**：补齐真实 `claude` CLI 回放、内网老仓与受控知识平台 / 只读 MCP 核验、以及 PoC C（RPC 环境探针，作为 L3 `smoke` 的硬前置）和 L2/L3 试点（原 E2 GitLab CI 阻断演练已移出范围）。
 
 ### 非目标（严控范围）
 - 不实现 `Semgrep`（Phase 3 按需 CI 引入，默认 `warn`）。
@@ -20,7 +20,7 @@
 - 不引入 `Harbor`（Phase 3/4，待 L3 用例沉淀至 20+ 道后）、`Langfuse`、`Backstage`（Phase 4）。
 - 不在未验证受控知识平台服务端 Scope 隔离前开启跨域检索或自动写入。
 - 不静默修改业务 `pom.xml`、源码、或用户全局 `JAVA_HOME` / `PATH` / `~/.codex` / `~/.claude`。
-- 对本机缺失的外部环境（`claude` CLI、内网 GitLab、RPC 测试环境、受控知识平台）继续诚实标为 `UNCOVERED` / 待验证，绝不伪造 `PASS`。
+- 对本机缺失的外部环境（`claude` CLI、RPC 测试环境、受控知识平台）继续诚实标为 `UNCOVERED` / 待验证，绝不伪造 `PASS`。
 
 ---
 
@@ -111,7 +111,7 @@
 | 编号 | 联调项 | 关键验收标准 | 依赖 / 阻塞关系 |
 | --- | --- | --- | --- |
 | **E1** | **真实 `claude` CLI Hook 端到端回放** | 覆盖 `PostToolUse`（`Edit`/`Write`）、`Stop`（默认零续跑与 `allow_continue=true` 有界续跑 ≤2）、`CLAUDE.md` 按需加载、未信任与变更重审、与 Codex 差异矩阵归档 | 需安装 `claude` CLI |
-| **E2** | **真实 GitLab CI 受保护合并阻断演练** | 合规提交跳过本地预检仍可在 CI 全量通过；必选违规、整条流水线缺失、缺单模块、全部跳过、错误 SHA、旧报告、伪造成功、下游取消/超时均无法合并；`CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` 为空分支覆盖 | 需内网 GitLab 与受保护分支权限 |
+| **E2** | ~~真实 GitLab CI 受保护合并阻断演练~~（**已移出范围**） | `xzhi check --stage=ci` / `adjudicate` 保持 CI 平台无关；平台侧分支保护与计划生成隔离由使用方所在 CI 平台自行保证 | Out of Scope |
 | **E3** | **内网存量老仓 PoC A 复验 + 受控知识平台 & 只读 MCP 评估** | 1 个代表性业务仓 + 1 个历史 JDK 8/私有 Parent/Profile/Lombok 老仓实测 `mvnd`/`Enforcer`/`PMD`/`spotless-cli`/`ArchUnit` 误报率与 P50/P95；实测受控知识平台服务端 Scope 隔离、审核撤回与 ACL；评估 DDL/契约/知识平台只读 MCP 接入方案 | 需内网仓库、制品镜像与知识平台凭证 |
 | **E4** | **PoC C（RPC 环境探针）+ L2 / L3 试点** | **硬前置**：先完成测试 / 预发环境只读预检（身份、路由、制品摘要、只读查询、限定租户 `runId` 清理权限），错环境/错制品零写入拒跑；通过后再执行受控真写（幂等对账、`Awaitility` 同轮稳定窗口、清理观察窗口、脱敏、四类身份分离）；并行评估按影响触发的 L2（`Testcontainers`）内网镜像预热与容器隔离 | **PoC C 通过是启用 L3 `acceptance-test` `smoke` 的硬前置** |
 

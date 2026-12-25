@@ -81,8 +81,8 @@ PY
   --archive "${DL}/${RULES_PKG}" --sha256-file "${DL}/${RULES_PKG}.sha256" \
   --root "${BASE}/rules" --activate --json
 
-# 5. 自检（确认 manifest=OK, jre21=OK；须传规范化真实路径以匹配 xzhi-launcher）
-"${BASE}/runtime/current/bin/xzhi-launcher" doctor --manifest "${RT_REAL}/manifest.json" --json
+# 5. 自检（确认 manifest=OK, jre21=OK；脚本门禁须加 --strict 才对缺项/错摘要返回非 0，检查 pre-commit 依赖需加 --stage pre-commit --strict）
+"${BASE}/runtime/current/bin/xzhi-launcher" doctor --manifest "${RT_REAL}/manifest.json" --strict --json
 ```
 
 配置到 `~/.zshrc` / `~/.bashrc`：
@@ -134,8 +134,8 @@ foreach ($prop in $m.tools.PSObject.Properties) {
 $Launcher = Join-Path $Opt "bin\xzhi-launcher.exe"
 & $Launcher rules install --archive "$Dl\$RulesPkg" --sha256-file "$Dl\$RulesPkg.sha256" --root "$Base\rules" --activate --json
 
-# 4. 自检（确认 manifest=OK, jre21=OK）
-& $Launcher doctor --manifest $Manifest --json
+# 4. 自检（确认 manifest=OK, jre21=OK；脚本门禁须加 --strict）
+& $Launcher doctor --manifest $Manifest --strict --json
 Remove-Item -LiteralPath $Dl -Recurse -Force
 ```
 

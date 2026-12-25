@@ -1,6 +1,6 @@
 # xiezhi（`xzhi`）企业级 AI 研发基础设施架构与技术选型（v4.1 含 PoC A/B 实测结论）
 
-> 状态：在 v4（`gpt-6.3-astra` 两轮审核收口 R01–R13）与 v4.1（Phase 0 / PoC A/B 实测结论）基础上，**Phase 1（M1–M4）、Phase 2 本地轨道（M1–M4）、`windows-amd64` 适配（W1–W3 + 统一 `xzhi-launcher` + OpenJDK Windows `Cp1252` 方案 A）及 E1（真实 `claude 2.1.357` 回放）均已完成并发布至 `v0.3.4`**；**E2（真实内网 GitLab）、E3（内网老仓 PoC A）、E4（PoC C / L2 / L3）及 Phase 3–4 仍待外部环境准入**。  
+> 状态：在 v4（`gpt-6.3-astra` 两轮审核收口 R01–R13）与 v4.1（Phase 0 / PoC A/B 实测结论）基础上，**Phase 1（M1–M4）、Phase 2 本地轨道（M1–M4）、`windows-amd64` 适配（W1–W3 + 统一 `xzhi-launcher` + OpenJDK Windows `Cp1252` 方案 A）及 E1（真实 `claude 2.1.357` 回放）均已完成并发布至 `v0.3.4`**；**E3（内网老仓 PoC A）、E4（PoC C / L2 / L3）及 Phase 3–4 仍待外部环境准入**。GitLab CI 专属阻断演练（原 E2）已移出范围，平台侧分支保护与防篡改 CI 配置由使用方所在 CI 平台自行保证。  
 > 适用范围：Java/Spring Boot 试点起步，面向存量与新建项目  
 > 命令入口：`xiezhi`（统一简写命令：**`xzhi`**；本机当前 PATH 未检出同名命令，禁止使用与 XZ Utils 冲突的 `xz`）
 
@@ -161,7 +161,7 @@ flowchart TB
 - **期望集合先行**：可信控制面在执行前根据 `stage`、受保护策略版本、适用模块与规则，预先生成**期望检查集合**（每条记录含：`run_id`、`target_sha`/`index_id`、差异基点、制品摘要、策略与工具摘要、`check_id`、模块、适用依据、必选/可选、等级 `warn`/`block`、实际数量、状态、原因、证据位置）。
 - **缺席合成**：独立汇总器逐条核对期望集合与实际回传证据；**任何必选项缺失、模块被裁掉、job 未生成、全部跳过、报告损坏或 SHA/策略不匹配，一律由汇总器合成 `UNCOVERED` 或 `ERROR` 并阻断**。MR 无法通过修改 `.xiezhi/config.yaml`、模块清单、测试过滤或报告目录缩减期望集合。
 - **区分状态与动作**：Agent 仅反馈；本地明确哪些必阻断、哪些允许带原因降级移交 CI；受保护 CI 强制要求目标 MR 流水线（或等价外部状态）成功，**禁止无流水线、跳过当成功、可选手动作业代替必选项**。
-- **SHA 取值精度**：严格区分源分支 SHA、合并结果 SHA、差异基点与实际制品；注意普通 MR 管线中 `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` 可能为空，须按流水线类型选择权威变量。
+- **SHA 取值精度**：严格区分源分支 SHA、合并结果 SHA、差异基点与实际制品；按所在 CI 平台与流水线类型选择权威 SHA 变量。
 - **L3 裁决回传**：绑定业务 SHA、制品摘要、验收提交、API 版本与环境，**等待下游实测结果回传**；未触发可选 L2 不得连带跳过必选 L3。
 
 ### 4.4 CLI `stage` 接口契约与退出码（P2 补齐）
@@ -255,7 +255,7 @@ agent_hooks:
 | **2. Agent `Stop`** | 起始快照 + 会话归因 + Git 状态/未跟踪项；归属不确定须显式说明 | **Phase 1 默认 `allow_continue=false`（只 `check`、不静默改写、零续跑）**；普通 `Stop` 采用成功 JSON 面向用户提示，禁混入日志或触发继续的字段（Claude `Stop` 的 `additionalContext` 也可能触发续跑，Codex `block` 理由会变续问，Codex `Stop` 禁输出普通文本）。<br>仅在 PoC B 显式开启续跑分支时验证：`decision=block` + `reason`（或 `exit 2` + stderr），**有效超时 = `min(单步上限, 剩余总预算)`**，宿主 timeout > 内部总预算，取消时收割子进程组 | `2–15s`（热缓存小模块目标）；合并为单次生命周期避免 `test-compile` 后再 `test` |
 | **3. Git `pre-commit`**（`Lefthook` 并行） | 遵守 `GIT_INDEX_FILE`，用 `git diff --cached --name-status -z` 处理 A/C/M/R/D、双路径、特殊文件名、**类型变化、未合并状态、符号链接（不跟随链接读仓外文件）、子模块、删除后重建、未识别重命名** | **双路隔离**：① Go 快路径读取冻结索引导出的 blob；② `Gitleaks` 绑真实仓根/HEAD/索引执行 `git --staged`。<br>禁 `stage_fixed`/stash/自动重加；默认不强塞双 JVM 冷启动。<br>配套 **`commit-msg`** 独立传消息文件参数 | `1–5s`（Go + staged `Gitleaks`） |
 | **4. Git `pre-push`**（`Lefthook`） | `use_stdin: true` 读每组 `(local ref/OID, remote ref/OID)`；处理新分支（明确基点策略）、删除（不编译）、强推、多 ref、远端缺对象 | 非 `HEAD` 或带无关未跟踪文件时优先按 OID 在**一次性隔离目录**检出检查；确需降级须明确写出未覆盖原因与 CI 接管范围（**PoC 必须至少实检一次非 `HEAD` 隔离运行**，禁全降级通过） | `10–45s`（小闭包） |
-| **5. 受保护 GitLab CI** | 指定提交 SHA / 提交区间（浅克隆先补齐历史；覆盖合并提交决议差异）+ 独立控制面期望集合 | **最终权威裁决**：<br>• 禁止无流水线、关键 job 缺失、`allow_failure`<br>• 干净全编译 + 全图 ArchUnit + 真实聚合根 Enforcer + 显式全量 L1<br>• 约定区间 `commit-msg` 与新增提交区间 `Gitleaks`（隔离配置与忽略集）<br>• 禁向不可信构建发放验收凭据<br>• 按需/阶段触发 L2（Phase 2）与 L3（等待下游实测结果） | 分钟级；必选项 `UNCOVERED`/`ERROR` 均阻断 |
+| **5. 受保护 CI（平台无关）** | 指定提交 SHA / 提交区间（浅克隆先补齐历史；覆盖合并提交决议差异）+ 独立控制面期望集合 | **CI 裁决输出（平台侧分支保护由使用方所在 CI 平台负责，属 Out of Scope）**：<br>• 禁止无流水线、关键 job 缺失、`allow_failure`（由平台规则保障）<br>• 干净全编译 + 全图 ArchUnit + 真实聚合根 Enforcer + 显式全量 L1<br>• 约定区间 `commit-msg` 与新增提交区间 `Gitleaks`（隔离配置与忽略集）<br>• 禁向不可信构建发放验收凭据<br>• 按需/阶段触发 L2（Phase 2）与 L3（等待下游实测结果） | 分钟级；必选项 `UNCOVERED`/`ERROR` 均阻断 |
 
 ### `Stop` 续跑分支防死循环原子记账（仅 PoC B 显式开启时启用）
 
@@ -387,6 +387,6 @@ agent_hooks:
 | **`windows-amd64` 适配与双包发布（`v0.3.4`）** | `windows-latest`（`GetACP()=1252`）实跑 `CGO_ENABLED=1 go test -race -count=1 ./...` **21/21 包全绿**；4 平台统一封装 `bin/xzhi-launcher`（支持 `XZHI_RUNTIME_CURRENT` / `XZHI_RULES_CURRENT`）；实测 OpenJDK `java.exe` 在 `Cp1252` 下中文 JAR/XML 暂存至 ASCII `tempDir` 后可成功执行，中文 `repoRoot` / `TEMP` / Temurin JRE 21 目录均准确报错 `java_non_ascii_path_unsupported`（`rc=2`） | 已完成 4 平台 Release 矩阵（`darwin-arm64` / `linux-amd64` / `linux-arm64` / `windows-amd64`）与真实公开 `xzhi-rules v2026.12.1` 端到端烟测；系统级 `GBK/936` 与 `UTF-8/65001` 主机 ACP 切换需重启 OS，仍待独立环境验证 |
 
 ### 11.3 尚未实测（进入后续阶段前补齐）
-- 真实 GitLab CI 受保护合并阻断演练（E2，本地 `xzhi adjudicate` 8/8 矩阵已模拟通过，缺内网 GitLab 与受保护分支权限；另仓库尚无 `.gitlab-ci.yml` 模板与 `CI_MERGE_REQUEST_SOURCE_BRANCH_SHA` 空值回退实现）。
+- （已移出范围 / Out of Scope）原 E2（GitLab CI 受保护合并阻断演练及平台专属变量适配）：`xzhi check --stage=ci` 与 `xzhi adjudicate` 保持 CI 平台无关（本地 `xzhi adjudicate` 8/8 矩阵已通过，假定输入 `plan.json` 可信）；平台侧分支保护、防篡改 CI 配置与缺流水线禁合并由使用方所在 CI 平台自行保证。
 - 真实内网多模块老仓（含私有 Parent、Profile、Lombok、JDK 8）PoC A 复验与受控知识平台隔离核验（E3）。
 - PoC C（RPC 测试 / 预发环境只读预检与受控真写）及 L2 / L3 试点（E4）。
