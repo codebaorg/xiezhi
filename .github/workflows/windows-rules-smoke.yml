@@ -186,10 +186,11 @@ jobs:
           if ($LASTEXITCODE -ne 2) { throw "expected exit 2 for extra file, got $LASTEXITCODE" }
           Write-Host "PASS: Windows rulespack state.json lifecycle (A->B->B->rollback) & extra-file reject"
 
-          # new --apply + git init
+          # minimal fixture + git init
           $repo = Join-Path $base "sample repo"
-          & $launcher new --apply --out $repo --name smoke --group-id com.example.smoke
-          if ($LASTEXITCODE -ne 0) { throw "new --apply failed: $LASTEXITCODE" }
+          New-Item -ItemType Directory -Path $repo -Force | Out-Null
+          $fixturePom = '<?xml version="1.0" encoding="UTF-8"?><project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion><groupId>com.example.smoke</groupId><artifactId>smoke</artifactId><version>0.1.0-SNAPSHOT</version></project>' + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $repo "pom.xml"), $fixturePom, $utf8NoBom)
           git init -b main $repo | Out-Null
           git -C $repo config user.name smoke
           git -C $repo config user.email smoke@example.com

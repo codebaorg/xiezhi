@@ -351,13 +351,16 @@ jobs:
           # Restore valid manifest
           [System.IO.File]::WriteAllText($manifestPath, $rewritten, $utf8NoBom)
 
-          # 6. new --apply + init --apply idempotency + migrate --apply idempotency in space/CJK dir
+          # 6. minimal fixture + init --apply idempotency in space/CJK dir
           # (Note: rules install/switch/rollback, sync, fix, full CI fixture, and real Git push hook
           # require the separate xzhi-rules pack and are tracked outside this self-contained bundle smoke.)
           $sampleDir = Join-Path $smokeRoot "sample-app"
-          & $xzhiExe new --apply --out $sampleDir --name sample-app --group-id com.example.sample
-          if ($LASTEXITCODE -ne 0) { throw "xzhi.exe new --apply failed: $LASTEXITCODE" }
-          if (-not (Test-Path -LiteralPath (Join-Path $sampleDir "pom.xml"))) { throw "pom.xml missing after new --apply" }
+          New-Item -ItemType Directory -Path (Join-Path $sampleDir ".xiezhi") -Force | Out-Null
+          $fixturePom = '<?xml version="1.0" encoding="UTF-8"?><project xmlns="http://maven.apache.org/POM/4.0.0"><modelVersion>4.0.0</modelVersion><groupId>com.example.sample</groupId><artifactId>sample-app</artifactId><version>0.1.0-SNAPSHOT</version></project>' + "`n"
+          $fixtureCfg = "schema_version: 1`nglob_engine: doublestar`nproject:`n  name: `"sample-app`"`nrules:`n  gitleaks: block`n  fastcheck: warn`n  commit_msg: block`n  pmd: warn`n  spotless: warn`n  archunit: warn`n  enforcer: warn`n"
+          [System.IO.File]::WriteAllText((Join-Path $sampleDir "pom.xml"), $fixturePom, $utf8NoBom)
+          [System.IO.File]::WriteAllText((Join-Path $sampleDir ".xiezhi\config.yaml"), $fixtureCfg, $utf8NoBom)
+          if (-not (Test-Path -LiteralPath (Join-Path $sampleDir "pom.xml"))) { throw "pom.xml missing in smoke fixture" }
 
           git init $sampleDir | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "git init failed: $LASTEXITCODE" }
@@ -372,13 +375,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "second xzhi.exe init --apply failed: $LASTEXITCODE" }
           $init2 = $init2Raw | ConvertFrom-Json
           if ($init2.changed -ne $false) { throw "second init --apply was not idempotent: $init2Raw" }
-
-          & $xzhiExe migrate --repo $sampleDir --apply --json | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "first xzhi.exe migrate --apply failed: $LASTEXITCODE" }
-          $mig2Raw = & $xzhiExe migrate --repo $sampleDir --apply --json
-          if ($LASTEXITCODE -ne 0) { throw "second xzhi.exe migrate --apply failed: $LASTEXITCODE" }
-          $mig2 = $mig2Raw | ConvertFrom-Json
-          if ($mig2.changed -ne $false) { throw "second migrate --apply was not idempotent: $mig2Raw" }
 
           # 7. Bundled PMD runs on bundled trimmed JRE 21 in an ASCII+space path.
           $pmdSmoke = Join-Path $env:RUNNER_TEMP "xzhi pmd smoke"

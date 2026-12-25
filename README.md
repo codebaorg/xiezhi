@@ -1,6 +1,6 @@
 # xiezhi（`xzhi`）
 
-企业级 AI 研发治理 CLI（零第三方 Go 依赖，**业务 `pom.xml` 零治理依赖**）。统一提供工具链自检、双 Agent（Claude Code / Codex）Hooks、Git Hooks、安全格式化修复、规则包/Skills/只读 MCP 分发、新项目骨架生成与四态 CI 裁决。
+企业级 AI 研发治理 CLI（零第三方 Go 依赖，**业务 `pom.xml` 零治理依赖**）。统一提供工具链自检、双 Agent（Claude Code / Codex）Hooks、Git Hooks、安全格式化修复、规则包/Skills/只读 MCP 分发与四态 CI 裁决。
 
 - **当前运行包版本**：[`v0.3.8`](https://github.com/codebaorg/xiezhi/releases/tag/v0.3.8)（`darwin-arm64`、`linux-amd64`、`linux-arm64`、`windows-amd64`，内置 `xzhi`、`xzhi-launcher`、私有精简 JRE 21、PMD `7.7.0`、`spotless-cli.jar`、`archunit-runner.jar` 与 `manifest.json`）
 - **当前规则包版本**：[`codebaorg/xzhi-rules v2026.12.1`](https://github.com/codebaorg/xzhi-rules/releases/tag/v2026.12.1)（公开仓）
@@ -145,13 +145,6 @@ Remove-Item -LiteralPath $Dl -Recurse -Force
 
 ## 常见使用命令
 
-### 新建零治理依赖项目
-
-```bash
-xzhi new --out ./my-service --name my-service --group-id com.example.service --dry-run
-xzhi new --out ./my-service --name my-service --group-id com.example.service --apply
-```
-
 ### 存量仓接入与漂移检查
 
 ```bash
@@ -190,7 +183,7 @@ xzhi rules rollback --root "$XZHI_HOME/rules"
 
 > 自定义规则包 `.tar.gz` 归档支持**平铺根目录**或**单顶层目录**（推荐后者，如 `xzhi-rules-2026.12.1/...`）；必须包含 `rules-manifest.json` 并保留相对目录结构，且不得包含不安全路径或软链成员。
 
-### 检查、CI 裁决与配置迁移
+### 检查与 CI 裁决
 
 ```bash
 xzhi check --stage=pre-commit --repo . --json
@@ -198,10 +191,9 @@ xzhi check --stage=commit-msg --repo . --msg-file .git/COMMIT_EDITMSG --json
 xzhi check --stage=pre-push --repo . --json   # 需从 stdin 传入 Git ref 行
 xzhi check --stage=ci --plan plan.json --results-out results.json --repo . --rules-pack "$XZHI_RULES_CURRENT"
 xzhi adjudicate --plan plan.json --results results.json   # 0=PASS, 1=VIOLATION, 2=ERROR, 3=UNCOVERED
-
-xzhi migrate --repo . --to-version 1 --dry-run
-xzhi migrate --repo . --to-version 1 --apply
 ```
+
+> 新建项目建议使用独立的固定版本模板仓或 Maven Archetype（原 `xzhi new` / `xzhi migrate` 已在 `v0.4.0` 之后退役；配置仍在 `schema_version: 1`，后续如有 `v2` 再提供专用迁移说明）。
 
 ---
 

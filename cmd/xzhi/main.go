@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -18,8 +17,6 @@ import (
 	"xiezhi/internal/fixcmd"
 	"xiezhi/internal/hooks"
 	"xiezhi/internal/initcmd"
-	"xiezhi/internal/migratecmd"
-	"xiezhi/internal/newcmd"
 	"xiezhi/internal/rulespack"
 	xzruntime "xiezhi/internal/runtime"
 	"xiezhi/internal/setupcmd"
@@ -53,7 +50,7 @@ func main() {
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|setup|acceptance|check|adjudicate|init|fix|sync|rules|new|migrate> [flags]")
+		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|setup|acceptance|check|adjudicate|init|fix|sync|rules> [flags]")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -82,10 +79,6 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdSync(args[1:], ctx, stdout, stderr)
 	case "rules":
 		return cmdRules(args[1:], stdout, stderr)
-	case "new":
-		return cmdNew(args[1:], ctx, stdout, stderr)
-	case "migrate":
-		return cmdMigrate(args[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown command: %s\n", args[0])
 		return 2
@@ -1350,190 +1343,4 @@ func cmdRulesRollback(args []string, stdout, stderr io.Writer) int {
 	_, _ = fmt.Fprintf(stdout, "%s: action=%s version=%s previous=%s dry_run=%t\n",
 		res.Status, res.Action, res.Version, res.PreviousVersion, res.DryRun)
 	return 0
-}
-
-func cmdNew(args []string, ctx context.Context, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("new", flag.ContinueOnError)
-	jsonHint := detectJSONFlag(args)
-	if jsonHint {
-		fs.SetOutput(io.Discard)
-	} else {
-		fs.SetOutput(stderr)
-	}
-	var tmplFlag, outFlag, nameFlag, groupFlag, artifactFlag, javaVerFlag multiOnceFlag
-	var buildBinFlag, m2LocalFlag, buildJDKFlag multiOnceFlag
-	fs.Var(&tmplFlag, "template", "template name (default java-ddd-multimodule) or external template directory")
-	fs.Var(&outFlag, "out", "output directory path (required; must be absent or empty)")
-	fs.Var(&nameFlag, "name", "project name matching [a-z][a-z0-9-]* (required)")
-	fs.Var(&groupFlag, "group-id", "Maven groupId (required)")
-	fs.Var(&artifactFlag, "artifact-id", "Maven artifactId (default equals --name)")
-	fs.Var(&javaVerFlag, "java-version", "target Java version: 8|17|21 (default 21)")
-	verify := fs.Bool("verify", false, "requires --apply: run offline Maven compile/test in output dir")
-	fs.Var(&buildBinFlag, "build-bin", "explicit absolute mvn executable path for --verify")
-	fs.Var(&m2LocalFlag, "maven-repo-local", "explicit absolute local Maven repository path for --verify")
-	fs.Var(&buildJDKFlag, "build-jdk", "explicit absolute JDK home for --verify")
-	dryRun := fs.Bool("dry-run", false, "preview generated files without writing (default mode)")
-	apply := fs.Bool("apply", false, "atomically write generated skeleton files")
-	jsonOut := fs.Bool("json", false, "output JSON")
-
-	writeErr := func(code string) int {
-		if *jsonOut || jsonHint {
-			mode := newcmd.ModeDryRun
-			if *apply && !*dryRun {
-				mode = newcmd.ModeApply
-			}
-			r := newcmd.Result{
-				SchemaVersion: newcmd.SchemaVersion,
-				Mode:          mode,
-				Status:        verdict.StatusError,
-				ExitCode:      2,
-				Reason:        code,
-				Files:         []newcmd.PlannedFile{},
-				Errors:        []string{code},
-			}
-			_, _ = stdout.Write(r.JSON())
-			return 2
-		}
-		fmt.Fprintf(stderr, "error: %s\n", code)
-		return 2
-	}
-
-	if detectDuplicateFlags(fs, args) {
-		return writeErr("duplicate_flag")
-	}
-	if err := fs.Parse(args); err != nil {
-		return writeErr("invalid_flags")
-	}
-	if fs.NArg() != 0 {
-		return writeErr("unexpected_positional_args")
-	}
-	emptyFlag := false
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "template", "out", "name", "group-id", "artifact-id", "java-version", "build-bin", "maven-repo-local", "build-jdk":
-			if f.Value.String() == "" {
-				emptyFlag = true
-			}
-		}
-	})
-	if emptyFlag {
-		return writeErr("empty_flag_value")
-	}
-	if *dryRun && *apply {
-		return writeErr("conflicting_modes")
-	}
-	if *verify && !*apply {
-		return writeErr("verify_requires_apply")
-	}
-
-	res := newcmd.Run(ctx, newcmd.Options{
-		Template:       tmplFlag.val,
-		OutDir:         outFlag.val,
-		Name:           nameFlag.val,
-		GroupID:        groupFlag.val,
-		ArtifactID:     artifactFlag.val,
-		JavaVersion:    javaVerFlag.val,
-		DryRun:         *dryRun,
-		Apply:          *apply,
-		Verify:         *verify,
-		BuildBin:       buildBinFlag.val,
-		MavenRepoLocal: m2LocalFlag.val,
-		BuildJDK:       buildJDKFlag.val,
-	})
-	if *jsonOut {
-		_, _ = stdout.Write(res.JSON())
-	} else {
-		_, _ = io.WriteString(stdout, res.Human())
-	}
-	return res.ExitCode
-}
-
-func cmdMigrate(args []string, stdout, stderr io.Writer) int {
-	fs := flag.NewFlagSet("migrate", flag.ContinueOnError)
-	jsonHint := detectJSONFlag(args)
-	if jsonHint {
-		fs.SetOutput(io.Discard)
-	} else {
-		fs.SetOutput(stderr)
-	}
-	var repoFlag, configFlag, toVerFlag multiOnceFlag
-	fs.Var(&repoFlag, "repo", "target repository directory (reads <repo>/.xiezhi/config.yaml)")
-	fs.Var(&configFlag, "config", "explicit .xiezhi/config.yaml path")
-	fs.Var(&toVerFlag, "to-version", "target config schema_version (default 1)")
-	dryRun := fs.Bool("dry-run", false, "preview config schema migration without writing (default mode)")
-	apply := fs.Bool("apply", false, "back up and atomically apply config schema migration")
-	jsonOut := fs.Bool("json", false, "output JSON")
-
-	writeErr := func(code string) int {
-		if *jsonOut || jsonHint {
-			mode := migratecmd.ModeDryRun
-			if *apply && !*dryRun {
-				mode = migratecmd.ModeApply
-			}
-			r := migratecmd.Result{
-				SchemaVersion: migratecmd.CurrentSchemaVersion,
-				Mode:          mode,
-				Status:        verdict.StatusError,
-				ExitCode:      2,
-				Reason:        code,
-				Changes:       []migratecmd.Change{},
-				Errors:        []string{code},
-			}
-			_, _ = stdout.Write(r.JSON())
-			return 2
-		}
-		fmt.Fprintf(stderr, "error: %s\n", code)
-		return 2
-	}
-
-	if detectDuplicateFlags(fs, args) {
-		return writeErr("duplicate_flag")
-	}
-	if err := fs.Parse(args); err != nil {
-		return writeErr("invalid_flags")
-	}
-	if fs.NArg() != 0 {
-		return writeErr("unexpected_positional_args")
-	}
-	emptyFlag := false
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "repo", "config", "to-version":
-			if f.Value.String() == "" {
-				emptyFlag = true
-			}
-		}
-	})
-	if emptyFlag {
-		return writeErr("empty_flag_value")
-	}
-	if *dryRun && *apply {
-		return writeErr("conflicting_modes")
-	}
-
-	toVer := migratecmd.CurrentSchemaVersion
-	toVerSet := false
-	if toVerFlag.set {
-		v, err := strconv.Atoi(toVerFlag.val)
-		if err != nil || v <= 0 || strings.HasPrefix(toVerFlag.val, "+") {
-			return writeErr("invalid_to_version")
-		}
-		toVer = v
-		toVerSet = true
-	}
-
-	res := migratecmd.Run(migratecmd.Options{
-		Repo:         repoFlag.val,
-		ConfigPath:   configFlag.val,
-		ToVersion:    toVer,
-		ToVersionSet: toVerSet,
-		DryRun:       *dryRun,
-		Apply:        *apply,
-	})
-	if *jsonOut {
-		_, _ = stdout.Write(res.JSON())
-	} else {
-		_, _ = io.WriteString(stdout, res.Human())
-	}
-	return res.ExitCode
 }
