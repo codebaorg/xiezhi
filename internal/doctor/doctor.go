@@ -96,6 +96,7 @@ func RunWithOptions(ctx context.Context, runner executil.Runner, opts Options) R
 		probeManifestTool(manifest, manifestCheck.Status, "pmd", "pmd", "ci", "manifest 已核验入口文件版本与 SHA-256（未覆盖 lib/conf 安装后修改）", "manifest 未包含 pmd；默认 CI 将报 UNCOVERED，可显式传 --pmd-bin"),
 		probeManifestTool(manifest, manifestCheck.Status, "spotless_cli", "spotless_cli", "ci", "manifest 已核验版本与 SHA-256", "manifest 未包含 spotless_cli；默认 CI 将报 UNCOVERED"),
 		probeManifestTool(manifest, manifestCheck.Status, "archunit_runner", "archunit_runner", "ci", "manifest 已核验版本与 SHA-256", "manifest 未包含 archunit_runner；默认 CI 将报 UNCOVERED"),
+		probeManifestTool(manifest, manifestCheck.Status, "rulesync", "rulesync", "sync", "manifest 已核验版本与 SHA-256", "manifest 未包含 rulesync；sync 将报 UNCOVERED"),
 	)
 
 	cmdChecks := []ToolCheck{

@@ -155,11 +155,18 @@ xzhi setup --repo . --check
 
 xzhi sync --repo . --source "$XZHI_RULES_CURRENT" --dry-run
 xzhi sync --repo . --source "$XZHI_RULES_CURRENT" --apply
+xzhi sync --repo . --source "$XZHI_RULES_CURRENT" --targets claudecode,codexcli,antigravity-cli --apply
 xzhi sync --repo . --source "$XZHI_RULES_CURRENT" --check   # 0=一致, 1=漂移, 2=错误
+xzhi sync --repo . --source "$XZHI_RULES_CURRENT" --uninstall
 
 # 仅移除受控内容，不删人工修改
 xzhi setup --repo . --uninstall
 ```
+
+> `xzhi sync` 底层已切换为锁版原生单二进制 [`rulesync v55.0.0`](https://github.com/dyoshikawa/rulesync)（默认目标 `claudecode,codexcli,antigravity-cli`，支持通过 `--targets` 扩展至 Cursor/Copilot 等；运行包体积增加约 80–100 MB/平台）。
+> **安全边界与迁移提示**：
+> - 原 `synccmd` 自研策略校验（`rules-manifest.json` 逐文件校验、`read_only` MCP 强制、明文密钥/个人路径拦截、Skills 禁脚本）已移除，改由规则仓 Code Review 与 Gitleaks 提交检查兜底；`xzhi` 仍校验 `rulesync` 二进制 SHA-256、强制关闭 `hooks`/`permissions` 并校验 `.claude/settings.json` 与 `.codex/hooks.json` 零修改。
+> - 若仓内已有旧版 `<!-- xzhi:begin -->` 标记块，请先用 `v0.4.0-rc.2` 执行 `xzhi setup --repo . --uninstall` 清理后再升级。首次遇到无 Rulesync 围栏的既有 `AGENTS.md`/`CLAUDE.md` 会自动备份并把原内容保留在围栏上方；已有 `.mcp.json` 会在 `--apply` 前备份至 `.xiezhi/backups/`；卸载时若启用了 `preserveUnownedMcpServers`，请人工检查 `.codex/config.toml` 是否残留 `[mcp_servers.*]`。
 
 > `setup` 自动填入受信任工具及配置并安装三个 Git hooks。底层 `init` 默认只预览模板；单独 `init --apply` 必须传齐 `--xzhi-bin`、`--config-path` 和全部 `--gitleaks-*` 参数，缺失时写入前返回 2。自定义 hooksPath、共享 worktree hooks 或未知已有 hook 需要人工接入，setup 不覆盖它们。
 

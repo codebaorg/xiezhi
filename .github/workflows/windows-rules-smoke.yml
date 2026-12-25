@@ -195,7 +195,7 @@ jobs:
           git -C $repo config user.name smoke
           git -C $repo config user.email smoke@example.com
 
-          # sync full lifecycle
+          # sync full lifecycle (requires xzhi-rules tag containing rulesync.jsonc + .rulesync/)
           $agentsPath = Join-Path $repo "AGENTS.md"
           $manual = "# Manual Team Notes`n`nKeep me intact.`n"
           [System.IO.File]::WriteAllText($agentsPath, $manual, $utf8NoBom)

@@ -80,10 +80,10 @@ import json, sys
 d = json.loads(sys.argv[1])
 assert d.get("manifest", {}).get("status") == "OK", f"manifest not OK: {d.get('manifest')}"
 by_name = {t.get("name"): t for t in d.get("tools", [])}
-for name in ("jre21", "pmd", "spotless_cli", "archunit_runner"):
+for name in ("jre21", "pmd", "spotless_cli", "archunit_runner", "rulesync"):
     t = by_name.get(name)
     assert t and t.get("status") == "OK", f"{name} not OK: {t}"
-print("doctor OK: manifest=OK, jre21=OK, pmd=OK, spotless_cli=OK, archunit_runner=OK")
+print("doctor OK: manifest=OK, jre21=OK, pmd=OK, spotless_cli=OK, archunit_runner=OK, rulesync=OK")
 PY
 
 cat <<EOF

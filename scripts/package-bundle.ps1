@@ -448,7 +448,7 @@ try {
   }
 
   $gitTools = (Get-Content -LiteralPath (Join-Path $StageDir "tool-sources.json") -Raw | ConvertFrom-Json).tools
-  foreach ($name in @("gitleaks", "lefthook")) {
+  foreach ($name in @("gitleaks", "lefthook", "rulesync")) {
     $entry = $gitTools.$name
     $toolEntries.Add("    `"$name`": " + (([ordered]@{version=$entry.version; path=(Join-Path $InstallPrefix $entry.path); sha256=$entry.sha256}) | ConvertTo-Json -Compress))
   }

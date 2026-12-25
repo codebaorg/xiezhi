@@ -314,11 +314,14 @@ func Run(ctx context.Context, o Options) (res Result) {
 		o.Client = old.Client
 	}
 	initOpts := initcmd.Options{Repo: repo, Mode: initcmd.ModeApply, PlanOnly: true, Client: o.Client, XzhiBin: o.Launcher, ConfigPath: filepath.Join(repo, initcmd.ConfigYAMLRel), GitleaksBin: o.GitleaksBin, GitleaksSHA256: o.GitleaksSHA256, GitleaksConfig: o.GitleaksConfig, GitleaksIgnore: o.GitleaksIgnore}
-	syncOpts := synccmd.Options{Repo: repo, Source: o.RulesPack, Client: synccmd.Client(o.Client), Mode: synccmd.ModeApply, PlanOnly: true, XzhiVersion: o.Version}
+	syncOpts := synccmd.Options{Repo: repo, Source: o.RulesPack, Client: synccmd.Client(o.Client), Mode: synccmd.ModeApply, PlanOnly: true, ManifestPath: o.Manifest, XzhiVersion: o.Version}
 	if o.Mode == "uninstall" {
 		initOpts.Mode = initcmd.ModeUninstall
 		syncOpts.Mode = synccmd.ModeUninstall
 		syncOpts.Source = ""
+		if old.Manifest != "" {
+			syncOpts.ManifestPath = old.Manifest
+		}
 	}
 	ir := initcmd.Run(initOpts)
 	res.Init = &ir
@@ -479,7 +482,6 @@ func Run(ctx context.Context, o Options) (res Result) {
 		return nil
 	}
 	initOpts.Mutate = mutate
-	syncOpts.Mutate = mutate
 	initOpts.PlanOnly = false
 	ir = initcmd.Run(initOpts)
 	res.Init = &ir

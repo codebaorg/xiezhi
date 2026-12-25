@@ -30,15 +30,19 @@ func fixture(t *testing.T) Options {
 	base := t.TempDir()
 	manifest := filepath.Join(base, "manifest.json")
 	tools := map[string]any{}
-	for _, name := range []string{"xzhi", "gitleaks", "lefthook"} {
+	for _, name := range []string{"xzhi", "gitleaks", "lefthook", "rulesync"} {
 		p := filepath.Join(base, name)
+		body := []byte("fixture-" + name)
+		if name == "rulesync" {
+			body = []byte("#!/bin/sh\nprintf '{\"success\":true,\"data\":{\"hasDiff\":false,\"hasFailedRemoval\":false,\"refused\":[],\"plan\":{\"operations\":[]}}}\\n'\n")
+		}
 		if runtime.GOOS == "windows" {
 			p += ".exe"
 		}
-		if err := os.WriteFile(p, []byte("fixture-"+name), 0o755); err != nil {
+		if err := os.WriteFile(p, body, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		h := sha256.Sum256([]byte("fixture-" + name))
+		h := sha256.Sum256(body)
 		tools[name] = map[string]string{"version": "0.4.0", "path": p, "sha256": hex.EncodeToString(h[:])}
 	}
 	launcher := filepath.Join(base, "xzhi-launcher")
@@ -54,7 +58,7 @@ func fixture(t *testing.T) Options {
 	}
 	rules := t.TempDir()
 	files := []any{}
-	for rel, content := range map[string]string{"gitleaks/default.toml": "[extend]\nuseDefault = true\n", "gitleaks/approved.ignore": "", "sync/AGENTS.block.md": "# Shared rules\n",
+	for rel, content := range map[string]string{"gitleaks/default.toml": "[extend]\nuseDefault = true\n", "gitleaks/approved.ignore": "", "rulesync.jsonc": `{"targets":{"claudecode":{"rules":true,"mcp":true,"skills":true,"hooks":false,"permissions":false}}}`,
 		architecture.PolicyName:       `{"schema_version":1,"prefixes":{"org.template":"base_packages","org.template.domain":"domain_packages","org.template.infra":"infra_packages"}}`,
 		"archunit/default-rules.json": `{"schema_version":1,"base_package":"org.template","domain_packages":["org.template.domain"],"service_packages":[],"infra_packages":["org.template.infra"],"forbidden_domain_imports":["org.template.infra"],"check_cycles":true}`,
 	} {

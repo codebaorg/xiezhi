@@ -10,7 +10,7 @@ import tarfile
 import urllib.request
 import zipfile
 
-MAX_BYTES = 64 << 20
+MAX_BYTES = 160 << 20
 
 
 def verify(data, digest):

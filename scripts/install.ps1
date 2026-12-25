@@ -70,11 +70,11 @@ try {
   if ($LASTEXITCODE -ne 0) { throw "doctor failed: exit $LASTEXITCODE" }
   $doc = $docRaw | ConvertFrom-Json
   if ($doc.manifest.status -cne "OK") { throw "manifest status not OK: $docRaw" }
-  foreach ($toolName in @("jre21", "pmd", "spotless_cli", "archunit_runner")) {
+  foreach ($toolName in @("jre21", "pmd", "spotless_cli", "archunit_runner", "rulesync")) {
     $entry = $doc.tools | Where-Object { $_.name -ceq $toolName }
     if (-not $entry -or $entry.status -cne "OK") { throw "$toolName status not OK: $docRaw" }
   }
-  Write-Host "doctor OK: manifest=OK, jre21=OK, pmd=OK, spotless_cli=OK, archunit_runner=OK"
+  Write-Host "doctor OK: manifest=OK, jre21=OK, pmd=OK, spotless_cli=OK, archunit_runner=OK, rulesync=OK"
 
   Write-Host ""
   Write-Host "Done! Optional PowerShell profile snippet:"
