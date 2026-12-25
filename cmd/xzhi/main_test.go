@@ -76,7 +76,7 @@ func TestCLIFlagsAndExitCodes(t *testing.T) {
 	// Explicit empty CI path flag values fail closed with rc=2 (same as --config="").
 	for _, flagName := range []string{
 		"repo", "manifest", "jre21-home", "pmd-bin", "pmd-ruleset", "spotless-jar",
-		"formatter-xml", "archunit-jar", "archunit-config", "archunit-baseline",
+		"formatter-xml", "archunit-jar", "archunit-config", "archunit-baseline", "archunit-bindings", "archunit-bindings-sha256",
 		"build-bin", "build-jdk", "maven-repo-local",
 	} {
 		out.Reset()
@@ -101,7 +101,7 @@ func TestCLIFlagsAndExitCodes(t *testing.T) {
 		t.Fatalf("version --json expected 0, got %d", code)
 	}
 	var v map[string]any
-	if err := json.Unmarshal(out.Bytes(), &v); err != nil || v["name"] != "xzhi" || v["version"] != "0.2.0-phase2" {
+	if err := json.Unmarshal(out.Bytes(), &v); err != nil || v["name"] != "xzhi" || v["version"] != Version {
 		t.Fatalf("unexpected version output: %s err=%v", out.String(), err)
 	}
 }
@@ -319,7 +319,7 @@ func TestCLIInitModesExitCodesAndJSON(t *testing.T) {
 	// Apply then check.
 	out.Reset()
 	errBuf.Reset()
-	code = run([]string{"init", "--repo", repo, "--apply", "--json"}, strings.NewReader(""), &out, &errBuf)
+	code = run(append([]string{"init", "--repo", repo, "--apply", "--json"}, cliInitTrust(repo)...), strings.NewReader(""), &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("init apply expected 0, got %d: %s %s", code, out.String(), errBuf.String())
 	}
@@ -328,7 +328,7 @@ func TestCLIInitModesExitCodesAndJSON(t *testing.T) {
 	}
 	out.Reset()
 	errBuf.Reset()
-	code = run([]string{"init", "--repo", repo, "--check", "--json"}, strings.NewReader(""), &out, &errBuf)
+	code = run(append([]string{"init", "--repo", repo, "--check", "--json"}, cliInitTrust(repo)...), strings.NewReader(""), &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("init check expected 0, got %d: %s %s", code, out.String(), errBuf.String())
 	}
@@ -340,13 +340,13 @@ func TestCLIInitModesExitCodesAndJSON(t *testing.T) {
 	}
 	out.Reset()
 	errBuf.Reset()
-	code = run([]string{"init", "--repo", repo, "--check"}, strings.NewReader(""), &out, &errBuf)
+	code = run(append([]string{"init", "--repo", repo, "--check"}, cliInitTrust(repo)...), strings.NewReader(""), &out, &errBuf)
 	if code != 1 {
 		t.Fatalf("drifted check expected 1, got %d: %s", code, out.String())
 	}
 	out.Reset()
 	errBuf.Reset()
-	code = run([]string{"init", "--repo", repo, "--apply", "--json"}, strings.NewReader(""), &out, &errBuf)
+	code = run(append([]string{"init", "--repo", repo, "--apply", "--json"}, cliInitTrust(repo)...), strings.NewReader(""), &out, &errBuf)
 	if code != 1 {
 		t.Fatalf("conflicting apply expected 1, got %d: %s", code, out.String())
 	}
@@ -401,7 +401,7 @@ func TestCLIInitDefaultRepoAndRealGitRoot(t *testing.T) {
 	}
 	// Explicit subdir resolves to real git root.
 	var out, errBuf bytes.Buffer
-	code := run([]string{"init", "--repo", sub, "--apply", "--json"}, strings.NewReader(""), &out, &errBuf)
+	code := run(append([]string{"init", "--repo", sub, "--apply", "--json"}, cliInitTrust(repo)...), strings.NewReader(""), &out, &errBuf)
 	if code != 0 {
 		t.Fatalf("init --repo subdir expected 0, got %d: %s %s", code, out.String(), errBuf.String())
 	}
@@ -762,5 +762,28 @@ func TestCLIRulesSubcommandHelpReturnsZero(t *testing.T) {
 		if code := run([]string{"rules", sub, "--unknown-flag", "--json"}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "invalid_flags") {
 			t.Fatalf("rules %s --unknown-flag --json expected invalid_flags/2, got %d out=%q", sub, code, out.String())
 		}
+	}
+}
+
+func cliInitTrust(repo string) []string {
+	return []string{"--xzhi-bin", filepath.Join(repo, "xzhi"), "--config-path", filepath.Join(repo, ".xiezhi", "config.yaml"), "--gitleaks-bin", filepath.Join(repo, "gitleaks"), "--gitleaks-sha256", strings.Repeat("a", 64), "--gitleaks-config", filepath.Join(repo, "gitleaks.toml"), "--gitleaks-ignore", filepath.Join(repo, "approved.ignore")}
+}
+
+func TestCheckRejectsDuplicateTrustedSources(t *testing.T) {
+	for _, flag := range []string{"manifest", "archunit-bindings", "archunit-bindings-sha256"} {
+		var out, stderr bytes.Buffer
+		code := run([]string{"check", "--stage=ci", "--" + flag + "=first", "--" + flag + "=second"}, strings.NewReader(""), &out, &stderr)
+		if code != 2 || !strings.Contains(out.String(), "invalid_check_flags") {
+			t.Fatalf("duplicate %s: exit %d, %s", flag, code, out.String())
+		}
+	}
+}
+
+func TestSetupFalseFlagsDefaultToPreview(t *testing.T) {
+	var out, stderr bytes.Buffer
+	code := run([]string{"setup", "--uninstall=false", "--apply=false", "--repo", t.TempDir(), "--json"},
+		strings.NewReader(""), &out, &stderr)
+	if code != 2 || !strings.Contains(out.String(), `"mode": "dry-run"`) {
+		t.Fatalf("false flags: exit %d, %s", code, out.String())
 	}
 }

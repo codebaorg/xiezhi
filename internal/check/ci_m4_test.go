@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"xiezhi/internal/architecture"
 	"xiezhi/internal/executil"
 	"xiezhi/internal/rulespack"
 	"xiezhi/internal/verdict"
@@ -442,5 +443,39 @@ func TestCIMissingConcreteModuleReturnsUncovered(t *testing.T) {
 		if r.Status != verdict.StatusUncovered || r.Reason != "module_missing" {
 			t.Fatalf("expected UNCOVERED/module_missing, got %+v", r)
 		}
+	}
+}
+
+func TestBoundArchitectureRequiresLockedDefaultRules(t *testing.T) {
+	pack, repo := t.TempDir(), t.TempDir()
+	declaration := `{"schema_version":1,"prefixes":{"org.template":"base_packages"}}`
+	binding := []byte(`{"schema_version":1,"base_packages":["org.demo"],"domain_packages":["org.demo.domain"],"service_packages":["org.demo.service"],"infra_packages":["org.demo.infra"]}`)
+	if err := os.MkdirAll(filepath.Join(pack, "archunit"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pack, architecture.PolicyName), []byte(declaration), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifest, _ := json.Marshal(rulespack.Manifest{SchemaVersion: 1, RulesVersion: "2026.12.2", MinXzhiVersion: "0.4.0",
+		Files: []rulespack.FileEntry{{Path: architecture.PolicyName, SHA256: architecture.Digest([]byte(declaration)), SizeBytes: int64(len(declaration))}}})
+	if err := os.WriteFile(filepath.Join(pack, rulespack.ManifestFileName), manifest, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, ".xiezhi"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, architecture.FileName), binding, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(repo, ".xiezhi", "archunit-config.json")
+	if err := os.WriteFile(config, []byte(`{"schema_version":1,"base_package":"org.template","domain_packages":[],"service_packages":[],"infra_packages":[],"forbidden_domain_imports":[],"check_cycles":false}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bindingSHA := architecture.Digest(binding)
+	_, cleanup, err := bindArchitecture(Options{RepoPath: repo, RulesPackDir: pack, XzhiVersion: "0.4.0",
+		ArchUnitBindingsSHA256: bindingSHA}, config, architecture.PolicyDigest(architecture.Digest(manifest), bindingSHA))
+	defer cleanup()
+	if err == nil || err.Error() != "architecture_binding_rules_missing" {
+		t.Fatalf("missing locked rules must fail closed, got %v", err)
 	}
 }

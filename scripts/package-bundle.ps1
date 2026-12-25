@@ -374,6 +374,9 @@ try {
   # 5. Verify zero symlinks/reparse points across the entire staging tree
   Assert-TreeNoReparsePoints $StageDir
 
+  python (Join-Path $ScriptDir "fetch-git-tools.py") --os windows --arch amd64 --out $StageDir
+  if ($LASTEXITCODE -ne 0) { Fail "pinned Git tool download failed" }
+
   # 6. Generate strict schema_version=1 manifest.json (UTF-8 no BOM, LF, Windows backslash paths)
   $toolEntries = [System.Collections.Generic.List[string]]::new()
   $xzhiSha = Get-LowerSha256 (Join-Path $StageDir "bin\xzhi.exe")
@@ -442,6 +445,12 @@ try {
       "      `"sha256`": `"$pmdSha`"`n" +
       "    }"
     )
+  }
+
+  $gitTools = (Get-Content -LiteralPath (Join-Path $StageDir "tool-sources.json") -Raw | ConvertFrom-Json).tools
+  foreach ($name in @("gitleaks", "lefthook")) {
+    $entry = $gitTools.$name
+    $toolEntries.Add("    `"$name`": " + (([ordered]@{version=$entry.version; path=(Join-Path $InstallPrefix $entry.path); sha256=$entry.sha256}) | ConvertTo-Json -Compress))
   }
 
   $manifestJson =

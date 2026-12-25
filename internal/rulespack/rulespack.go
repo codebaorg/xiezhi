@@ -43,10 +43,10 @@ import (
 )
 
 const (
-	SchemaVersion    = 1
-	ManifestFileName = "rules-manifest.json"
-	CurrentLinkName  = "current"
-	ReleasesDirName  = "releases"
+	SchemaVersion     = 1
+	ManifestFileName  = "rules-manifest.json"
+	CurrentLinkName   = "current"
+	ReleasesDirName   = "releases"
 	PreviousFileName  = ".previous"
 	StateFileName     = "state.json"
 	StateLockFileName = ".state.lock"
@@ -71,6 +71,7 @@ const (
 
 var (
 	controlledDirs = map[string]bool{
+		"gitleaks": true,
 		"pmd":      true,
 		"spotless": true,
 		"archunit": true,
@@ -111,9 +112,9 @@ type FileEntry struct {
 }
 
 type manifestWire struct {
-	SchemaVersion  *int            `json:"schema_version"`
-	RulesVersion   *string         `json:"rules_version"`
-	MinXzhiVersion *string         `json:"min_xzhi_version"`
+	SchemaVersion  *int             `json:"schema_version"`
+	RulesVersion   *string          `json:"rules_version"`
+	MinXzhiVersion *string          `json:"min_xzhi_version"`
 	Files          *[]fileEntryWire `json:"files"`
 }
 

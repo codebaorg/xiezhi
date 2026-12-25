@@ -60,7 +60,7 @@ class CliTest {
 
     private void compile(Path classesDir, String classpath, Map<String, String> sources) throws IOException {
         Path sourceDir = Files.createTempDirectory(tempDir, "src-");
-        List<String> args = new ArrayList<>();
+        List<String> args = new ArrayList<>(List.of("--release", "21"));
         Files.createDirectories(classesDir);
         args.add("-d");
         args.add(classesDir.toString());
@@ -451,6 +451,8 @@ class CliTest {
         assertTrue(j1.contains("\"status\": \"UNCOVERED\""), j1);
         assertTrue(j1.contains("\"executed_count\": 1"), j1);
         assertTrue(j1.contains("\"reason\": \"no_classes_in_rule_scope\""), j1);
+        assertTrue(j1.contains("\"schema_version\": 2"), j1);
+        assertTrue(j1.contains("\"domain_forbidden_dependency\": 0"), j1);
 
         // 2. Cycle rule covered, domain rule misses -> UNCOVERED (scheme A).
         Path noDomainClasses = tempDir.resolve("scope-nodomain-classes");
@@ -534,5 +536,24 @@ class CliTest {
                 "--baseline-dir=" + baseline, "--report=" + rep7);
         assertEquals(3, r7.rc(), r7.err());
         assertTrue(Files.readString(rep7, StandardCharsets.UTF_8).contains("\"reason\": \"no_classes_in_rule_scope\""));
+    }
+
+    @Test
+    void cycleAcrossBoundRootsIsCovered() throws Exception {
+        Path classes = tempDir.resolve("bound-roots");
+        Map<String, String> sources = new LinkedHashMap<>();
+        sources.put("org/demo/a/A.java", "package org.demo.a; public class A { net.sample.b.B b; }");
+        sources.put("net/sample/b/B.java", "package net.sample.b; public class B { org.demo.a.A a; }");
+        compile(classes, null, sources);
+        Path config = writeConfig("""
+            {"schema_version":2,"base_packages":["org.demo","net.sample"],
+             "domain_packages":[],"check_cycles":true}
+            """);
+        Path report = tempDir.resolve("out/bound-roots.json");
+        Result result = runCli("--classes=" + classes, "--config=" + config, "--report=" + report);
+        assertEquals(1, result.rc(), result.err());
+        String text = Files.readString(report, StandardCharsets.UTF_8);
+        assertTrue(text.contains("\"package_cycle\": 2"), text);
+        assertTrue(text.contains("package_cycle"), text);
     }
 }

@@ -96,17 +96,20 @@ func (p *planner) planAll() ([]filePlan, string) {
 	}
 	plans = append(plans, plan)
 
-	plan, ioErr = p.planJSONHooks(claudeHooksSpec(p.paths))
-	if ioErr != nil {
-		return nil, ioErr.Error()
+	if p.opts.Client != "codex" {
+		plan, ioErr = p.planJSONHooks(claudeHooksSpec(p.paths))
+		if ioErr != nil {
+			return nil, ioErr.Error()
+		}
+		plans = append(plans, plan)
 	}
-	plans = append(plans, plan)
-
-	plan, ioErr = p.planJSONHooks(codexHooksSpec(p.paths))
-	if ioErr != nil {
-		return nil, ioErr.Error()
+	if p.opts.Client != "claude" {
+		plan, ioErr = p.planJSONHooks(codexHooksSpec(p.paths))
+		if ioErr != nil {
+			return nil, ioErr.Error()
+		}
+		plans = append(plans, plan)
 	}
-	plans = append(plans, plan)
 
 	// Dry-run/apply/check share the same backup-directory preflight so that
 	// dry-run cannot report a misleading "ok" when .xiezhi or .xiezhi/backups is
@@ -301,7 +304,7 @@ func (p *planner) planConfigYAML() (filePlan, error) {
 // execute applies planned writes/deletes in order, creating backups for
 // modified pre-existing files when backupExisting is true. On failure it makes
 // a best-effort rollback of already-applied plans.
-func (p *planner) execute(plans []filePlan, backupExisting bool) error {
+func (p *planner) execute(plans []filePlan, backupExisting bool, mutate safeio.FileMutation) error {
 	type undo struct {
 		idx      int
 		wasWrite bool
@@ -309,7 +312,14 @@ func (p *planner) execute(plans []filePlan, backupExisting bool) error {
 		removed  bool
 	}
 	var undos []undo
+	externalRollback := mutate != nil
+	if mutate == nil {
+		mutate = func(_ string, _, _ []byte, _, _ os.FileMode, apply func(func() error) error) error { return apply(nil) }
+	}
 	rollback := func() {
+		if externalRollback {
+			return
+		}
 		for i := len(undos) - 1; i >= 0; i-- {
 			u := undos[i]
 			pl := plans[u.idx]
@@ -338,7 +348,10 @@ func (p *planner) execute(plans []filePlan, backupExisting bool) error {
 				}
 				pl.backupPath = bp
 			}
-			if err := atomicWrite(p.root, pl.rel, pl.newContent, pl.mode); err != nil {
+			apply := func(verify func() error) error {
+				return atomicWriteChecked(p.root, pl.rel, pl.newContent, pl.mode, verify)
+			}
+			if err := mutate(pl.rel, pl.existing, pl.newContent, pl.mode, pl.mode, apply); err != nil {
 				rollback()
 				return fmt.Errorf("atomic_write_failed")
 			}
@@ -358,7 +371,15 @@ func (p *planner) execute(plans []filePlan, backupExisting bool) error {
 				rollback()
 				return fmt.Errorf("delete_target_not_regular")
 			}
-			if err := p.root.Remove(pl.rel); err != nil {
+			apply := func(verify func() error) error {
+				if verify != nil {
+					if err := verify(); err != nil {
+						return err
+					}
+				}
+				return p.root.Remove(pl.rel)
+			}
+			if err := mutate(pl.rel, pl.existing, nil, pl.mode, 0, apply); err != nil {
 				rollback()
 				return fmt.Errorf("delete_failed")
 			}
@@ -433,6 +454,10 @@ func ensureParentDirs(root *os.Root, rel string) error {
 }
 
 func atomicWrite(root *os.Root, rel string, data []byte, perm os.FileMode) error {
+	return atomicWriteChecked(root, rel, data, perm, nil)
+}
+
+func atomicWriteChecked(root *os.Root, rel string, data []byte, perm os.FileMode, verify func() error) error {
 	if !validRelTarget(rel) {
 		return fmt.Errorf("target_path_invalid")
 	}
@@ -497,11 +522,22 @@ func atomicWrite(root *os.Root, rel string, data []byte, perm os.FileMode) error
 		_ = root.Remove(tmpRel)
 		return err
 	}
+	if verify != nil {
+		if err := verify(); err != nil {
+			_ = root.Remove(tmpRel)
+			return err
+		}
+	}
 	if err := root.Rename(tmpRel, rel); err != nil {
 		_ = root.Remove(tmpRel)
 		return err
 	}
 	return nil
+}
+
+// WriteControlledFile reuses init's confined, no-symlink atomic writer for setup.
+func WriteControlledFile(root *os.Root, rel string, data []byte, perm os.FileMode, verify func() error) error {
+	return atomicWriteChecked(root, rel, data, perm, verify)
 }
 
 func randomHex(n int) (string, error) {

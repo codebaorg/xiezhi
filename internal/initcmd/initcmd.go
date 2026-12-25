@@ -68,6 +68,9 @@ const (
 
 // Options controls one `xzhi init` invocation.
 type Options struct {
+	Mutate         safeio.FileMutation
+	Client         string
+	PlanOnly       bool
 	Repo           string
 	Mode           Mode
 	XzhiBin        string
@@ -226,6 +229,18 @@ func Run(opts Options) Result {
 		conflicts = []string{}
 	}
 	res.Conflicts = conflicts
+	if opts.PlanOnly {
+		for _, plan := range plans {
+			res.Files = append(res.Files, plan.toResult())
+		}
+		res.Status = "ok"
+		res.ExitCode = 0
+		if len(conflicts) > 0 {
+			res.Status = "conflict"
+			res.ExitCode = 1
+		}
+		return res
+	}
 
 	switch mode {
 	case ModeDryRun:
@@ -281,7 +296,7 @@ func Run(opts Options) Result {
 			}
 			return res
 		}
-		if execErr := pl.execute(plans, true); execErr != nil {
+		if execErr := pl.execute(plans, true, opts.Mutate); execErr != nil {
 			res.Status = "error"
 			res.ExitCode = 2
 			res.Errors = append(res.Errors, execErr.Error())
@@ -315,7 +330,7 @@ func Run(opts Options) Result {
 			}
 			return res
 		}
-		if execErr := pl.execute(plans, false); execErr != nil {
+		if execErr := pl.execute(plans, false, opts.Mutate); execErr != nil {
 			res.Status = "error"
 			res.ExitCode = 2
 			res.Errors = append(res.Errors, execErr.Error())
@@ -350,6 +365,9 @@ func defaultNotes(repoRoot string) []string {
 }
 
 func validateOptions(opts Options) string {
+	if opts.Client != "" && opts.Client != "all" && opts.Client != "claude" && opts.Client != "codex" {
+		return "invalid_init_client"
+	}
 	pathArgs := []struct {
 		name  string
 		value string
@@ -373,6 +391,9 @@ func validateOptions(opts Options) string {
 	}
 	return ""
 }
+
+// ValidateHookOptions checks shell/path inputs before setup reads external files.
+func ValidateHookOptions(opts Options) string { return validateOptions(opts) }
 
 // validHookPathArg accepts absolute paths that are safe inside a double-quoted
 // hook command. Spaces and single quotes are allowed; `$`, backtick, `"`,
@@ -522,6 +543,9 @@ func minimalGitEnv() []string {
 func pathWithinRoot(target, root string) bool {
 	return safeio.IsWithinRoot(root, target)
 }
+
+// ResolveRepoRoot shares init's isolated Git lookup with setup and readiness.
+func ResolveRepoRoot(repo string) (string, string) { return resolveRepoRoot(repo) }
 
 func resolveHookPaths(opts Options) hookPaths {
 	pick := func(v, placeholder string) string {

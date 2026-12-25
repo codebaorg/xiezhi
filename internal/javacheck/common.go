@@ -133,8 +133,10 @@ type Finding struct {
 // are kept out of the serialized ResultBundle.
 type Result struct {
 	verdict.CheckResult
-	Findings      []Finding `json:"findings,omitempty"`
-	MissingShards []string  `json:"missing_shards,omitempty"`
+	Findings         []Finding        `json:"findings,omitempty"`
+	MissingShards    []string         `json:"missing_shards,omitempty"`
+	RuleCoverage     map[string]int64 `json:"rule_coverage,omitempty"`
+	CoverageVerified bool             `json:"coverage_verified"`
 }
 
 // newResult builds a Result with a generated opaque evidence reference.
@@ -434,8 +436,11 @@ func resolveWithinRepo(repoRoot, raw string, wantDir bool) (abs, relPOSIX string
 		}
 	}
 	normalized := strings.ReplaceAll(raw, "\\", "/")
-	if strings.HasPrefix(normalized, "/") {
+	if filepath.IsAbs(raw) {
 		// Absolute path: reject any "."/".." segment before cleaning.
+		if filepath.VolumeName(raw) != "" && safeio.ValidateWindowsAbsPath(raw) != nil {
+			return "", "", ErrPathInvalid
+		}
 		for _, seg := range strings.Split(normalized, "/") {
 			if seg == "." || seg == ".." {
 				return "", "", ErrPathInvalid
@@ -451,6 +456,9 @@ func resolveWithinRepo(repoRoot, raw string, wantDir bool) (abs, relPOSIX string
 		}
 		relPOSIX = filepath.ToSlash(rel)
 	} else {
+		if filepath.VolumeName(raw) != "" || strings.HasPrefix(normalized, "/") {
+			return "", "", ErrPathInvalid
+		}
 		// Relative path: split raw on / or \ to catch traversal before Join/Clean.
 		segs := strings.FieldsFunc(normalized, func(r rune) bool { return r == '/' || r == '\\' })
 		if len(segs) == 0 {
@@ -485,7 +493,7 @@ func resolveWithinRepo(repoRoot, raw string, wantDir bool) (abs, relPOSIX string
 			}
 			return "", "", ErrFileUnreadable
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
+		if safeio.IsReparsePoint(fi) {
 			return "", "", ErrSymlink
 		}
 		if i < len(parts)-1 {

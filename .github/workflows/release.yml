@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
 
 permissions:
   contents: read
@@ -12,6 +13,7 @@ env:
   PMD_VERSION: "7.7.0"
   PMD_URL: "https://github.com/pmd/pmd/releases/download/pmd_releases/7.7.0/pmd-dist-7.7.0-bin.zip"
   PMD_SHA256: "be8bf68f6c1d66984bd9645a93e631b78a1c2f42f5f0f8719082fead67553940"
+  ACCEPTANCE_RULES_REF: "v2026.12.2-rc.1"
 
 jobs:
   build:
@@ -38,6 +40,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Checkout compatible acceptance rules
+        uses: actions/checkout@v4
+        with:
+          repository: codebaorg/xzhi-rules
+          ref: ${{ env.ACCEPTANCE_RULES_REF }}
+          path: .acceptance-rules
+
+      - name: Package acceptance rules
+        shell: bash
+        run: bash .acceptance-rules/scripts/package-rules-pack.sh --version 2026.12.2 --out "$RUNNER_TEMP/acceptance-rules"
+
       - name: Set up Go 1.25
         uses: actions/setup-go@v5
         with:
@@ -55,6 +68,12 @@ jobs:
         shell: bash
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [[ "$VERSION" != *-rc.* ]]; then
+            echo "Stable releases require the Promote Verified Candidate workflow" >&2
+            exit 2
+          fi
+          if [ "$GITHUB_REF_TYPE" != tag ]; then VERSION="0.4.0"; fi
+          VERSION="${VERSION%%-rc.*}"
           case "$VERSION" in
             ""|*[!A-Za-z0-9._+-]*|*..*|.|-*)
               echo "invalid tag version: $VERSION" >&2
@@ -342,9 +361,14 @@ jobs:
 
           git init $sampleDir | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "git init failed: $LASTEXITCODE" }
-          & $xzhiExe init --repo $sampleDir --apply --json | Out-Null
+          $initArgs = @("--repo", $sampleDir, "--xzhi-bin", $launcherExe,
+            "--config-path", (Join-Path $sampleDir ".xiezhi\config.yaml"),
+            "--gitleaks-bin", $newTools["gitleaks"].path, "--gitleaks-sha256", $newTools["gitleaks"].sha256,
+            "--gitleaks-config", (Join-Path $PWD.Path ".acceptance-rules\gitleaks\default.toml"),
+            "--gitleaks-ignore", (Join-Path $PWD.Path ".acceptance-rules\gitleaks\approved.ignore"))
+          & $xzhiExe init @initArgs --apply --json | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "first xzhi.exe init --apply failed: $LASTEXITCODE" }
-          $init2Raw = & $xzhiExe init --repo $sampleDir --apply --json
+          $init2Raw = & $xzhiExe init @initArgs --apply --json
           if ($LASTEXITCODE -ne 0) { throw "second xzhi.exe init --apply failed: $LASTEXITCODE" }
           $init2 = $init2Raw | ConvertFrom-Json
           if ($init2.changed -ne $false) { throw "second init --apply was not idempotent: $init2Raw" }
@@ -385,6 +409,13 @@ jobs:
           Write-Host "Windows smoke test passed in $smokeRoot"
           exit 0
 
+      - name: Real installed product smoke
+        shell: bash
+        run: |
+          ARCHIVE="dist/xzhi-runtime-${{ steps.meta.outputs.version }}-${{ matrix.target_os }}-${{ matrix.target_arch }}.tar.gz"
+          if [ "${{ matrix.target_os }}" = windows ]; then ARCHIVE="dist/xzhi-runtime-${{ steps.meta.outputs.version }}-windows-amd64.zip"; fi
+          python scripts/tests/product_smoke.py --archive "$ARCHIVE" --rules-archive "$RUNNER_TEMP/acceptance-rules/xzhi-rules-2026.12.2.tar.gz"
+
       - name: Upload bundle artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -399,6 +430,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
+    if: startsWith(github.ref, 'refs/tags/') && contains(github.ref_name, '-rc.')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -414,6 +446,7 @@ jobs:
         run: |
           set -eu
           VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${VERSION%%-rc.*}"
           cd dist
           count=0
           for f in \
@@ -439,3 +472,5 @@ jobs:
             dist/xzhi-runtime-*.zip.sha256
           fail_on_unmatched_files: true
           generate_release_notes: true
+          prerelease: true
+          make_latest: false

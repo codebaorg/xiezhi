@@ -323,6 +323,9 @@ func cloneResultForExpectation(src javacheck.Result, exp verdict.CheckExpectatio
 	cr.CheckID = exp.CheckID
 	cr.Module = exp.Module
 	cr.EvidenceRef = verdict.MakeEvidenceRef("javacheck", exp.CheckID, exp.Module)
+	if src.RuleCoverage != nil {
+		cr.EvidenceRef = src.EvidenceRef
+	}
 	if len(cr.Reason) > verdict.MaxReasonLen {
 		cr.Reason = "reason_too_long"
 	}
@@ -554,6 +557,12 @@ func runCI(ctx context.Context, opts Options) Outcome {
 	if err != nil {
 		return statusOutcome(verdict.StatusError, "ci", xiezhiDirErrorReason(err), nil)
 	}
+	boundConfig, cleanup, bindErr := bindArchitecture(cfgOpts, archConfig, plan.PolicyDigest)
+	if bindErr != nil {
+		return statusOutcome(verdict.StatusError, "ci", bindErr.Error(), nil)
+	}
+	defer cleanup()
+	archConfig = boundConfig
 	archBaseline, err := defaultArchUnitBaseline(repoRoot, tools.archunitBaseline)
 	if err != nil {
 		return statusOutcome(verdict.StatusError, "ci", xiezhiDirErrorReason(err), nil)
@@ -624,6 +633,7 @@ func runCI(ctx context.Context, opts Options) Outcome {
 	// ArchUnit ALWAYS runs on the full-repo classesDirs closure (module="") so
 	// cross-module dependency cycles can never be missed.
 	cache := make(map[ciCacheKey]javacheck.Result)
+	evidence := map[string]any{}
 
 	for _, exp := range plan.Expectations {
 		if !exp.Applicable {
@@ -782,6 +792,9 @@ func runCI(ctx context.Context, opts Options) Outcome {
 			})
 		}
 		res.DurationMs = time.Since(start).Milliseconds()
+		if res.RuleCoverage != nil {
+			evidence[res.EvidenceRef] = map[string]any{"rule_coverage": res.RuleCoverage, "coverage_verified": res.CoverageVerified, "executed_count": res.ExecutedCount}
+		}
 		cache[ck] = res
 		results = append(results, cloneResultForExpectation(res, exp))
 	}
@@ -803,6 +816,12 @@ func runCI(ctx context.Context, opts Options) Outcome {
 	}
 
 	if opts.ResultsOutPath != "" {
+		if len(evidence) > 0 {
+			detail, _ := json.MarshalIndent(map[string]any{"schema_version": 1, "evidence": evidence}, "", "  ")
+			if err := safeWriteResultFile(planFI, opts.PlanPath, opts.ResultsOutPath+".evidence.json", append(detail, '\n')); err != nil {
+				return statusOutcome(verdict.StatusError, "ci", err.Error(), nil)
+			}
+		}
 		if err := safeWriteResultFile(planFI, opts.PlanPath, opts.ResultsOutPath, bundleBytes); err != nil {
 			return statusOutcome(verdict.StatusError, "ci", err.Error(), nil)
 		}

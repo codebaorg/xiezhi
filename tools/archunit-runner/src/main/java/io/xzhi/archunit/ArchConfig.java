@@ -19,16 +19,16 @@ final class ArchConfig {
         }
     }
 
-    final String basePackage;
+    final List<String> basePackages;
     final List<String> domainPackages;
     final List<String> servicePackages;
     final List<String> infraPackages;
     final List<String> forbiddenDomainImports;
     final boolean checkCycles;
 
-    private ArchConfig(String basePackage, List<String> domainPackages, List<String> servicePackages,
+    private ArchConfig(List<String> basePackages, List<String> domainPackages, List<String> servicePackages,
             List<String> infraPackages, List<String> forbiddenDomainImports, boolean checkCycles) {
-        this.basePackage = basePackage;
+        this.basePackages = basePackages;
         this.domainPackages = domainPackages;
         this.servicePackages = servicePackages;
         this.infraPackages = infraPackages;
@@ -51,23 +51,34 @@ final class ArchConfig {
                 throw new ConfigException("invalid_config");
             }
             switch (name) {
-                case "schema_version", "base_package", "domain_packages", "service_packages",
+                case "schema_version", "base_package", "base_packages", "domain_packages", "service_packages",
                         "infra_packages", "forbidden_domain_imports", "check_cycles" -> {
                     // known
                 }
                 default -> throw new ConfigException("unknown_config_field");
             }
         }
+        boolean multiRoot = false;
         if (map.containsKey("schema_version")) {
             Object version = map.get("schema_version");
-            if (!(version instanceof Json.Number num) || !num.raw.equals("1")) {
+            if (!(version instanceof Json.Number num) || !(num.raw.equals("1") || num.raw.equals("2"))) {
                 throw new ConfigException("unsupported_schema_version");
             }
+            multiRoot = ((Json.Number) version).raw.equals("2");
         }
-        String base = requireString(map, "base_package", true);
-        if (!isValidPackage(base)) {
+        if (multiRoot ? map.containsKey("base_package") : map.containsKey("base_packages")) {
             throw new ConfigException("invalid_base_package");
         }
+        List<String> bases;
+        if (multiRoot) {
+            bases = optionalPackages(map, "base_packages", List.of());
+            if (bases.isEmpty()) { throw new ConfigException("invalid_base_package"); }
+        } else {
+            String base = requireString(map, "base_package", true);
+            if (!isValidPackage(base)) { throw new ConfigException("invalid_base_package"); }
+            bases = List.of(base);
+        }
+        String base = bases.get(0);
         List<String> domain = optionalPackages(map, "domain_packages", List.of(base + ".domain"));
         List<String> service = optionalPackages(map, "service_packages", List.of(base + ".service"));
         List<String> infra = optionalPackages(map, "infra_packages",
@@ -88,7 +99,7 @@ final class ArchConfig {
             }
             checkCycles = b;
         }
-        ArchConfig config = new ArchConfig(base, domain, service, infra, forbidden, checkCycles);
+        ArchConfig config = new ArchConfig(bases, domain, service, infra, forbidden, checkCycles);
         if (config.activeRuleIds().isEmpty()) {
             throw new ConfigException("no_active_rules");
         }

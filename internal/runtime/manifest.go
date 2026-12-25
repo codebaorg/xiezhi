@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"unicode/utf8"
 
@@ -204,6 +205,7 @@ func validateToolPath(path string) error {
 	if !filepath.IsAbs(path) {
 		return ErrManifestInvalidPath
 	}
+	if goruntime.GOOS=="windows" && safeio.ValidateWindowsAbsPath(path)!=nil { return ErrManifestInvalidPath }
 	normalized := strings.ReplaceAll(path, "\\", "/")
 	for _, seg := range strings.Split(normalized, "/") {
 		if seg == "." || seg == ".." {
@@ -321,18 +323,10 @@ func DiscoverPrivateJRE21(explicitPath string) (string, bool) {
 	return "", false
 }
 
-// DefaultManifestPath returns XZHI_MANIFEST when explicitly set, otherwise the
-// user-local trusted manifest location <user-local-share>/xiezhi/manifest.json.
-// It returns "" when no path can be determined.
+// DefaultManifestPath returns the current bundle manifest; it never uses an old install.
 func DefaultManifestPath() string {
-	if explicit := os.Getenv(ManifestEnvVar); explicit != "" {
-		return explicit
-	}
-	share := userLocalShareDir()
-	if share == "" {
-		return ""
-	}
-	return filepath.Join(share, "xiezhi", "manifest.json")
+	p, _ := ResolveManifestPath("")
+	return p
 }
 
 // JRE21JavaPath returns the expected bin/java (or bin/java.exe on Windows) path under a discovered JRE home.

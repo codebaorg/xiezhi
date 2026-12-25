@@ -50,8 +50,8 @@ func TestDoctorReportsJRE21MissingAndFound(t *testing.T) {
 
 	rep := Run(context.Background(), nil)
 	manifestTC := findToolCheck(t, rep, "manifest")
-	if manifestTC.Found || manifestTC.Status != "MISSING" || rep.Manifest.Status != "MISSING" {
-		t.Fatalf("expected manifest MISSING, got tool=%+v report=%+v", manifestTC, rep.Manifest)
+	if manifestTC.Found || manifestTC.Status != "UNAVAILABLE" || rep.Manifest.Note != "empty_manifest_env" {
+		t.Fatalf("empty explicit manifest must not fall back: tool=%+v report=%+v", manifestTC, rep.Manifest)
 	}
 	tc := findToolCheck(t, rep, "jre21")
 	if tc.Found || tc.Status != "MISSING" {
@@ -184,6 +184,11 @@ func TestDoctorExplicitManifestOptions(t *testing.T) {
 
 	// Valid explicit manifest verifies both manifest and rule_runner_jdk even when XZHI_JRE21_HOME is unset.
 	rep := RunWithOptions(context.Background(), nil, Options{ManifestPath: manifestPath})
+	t.Setenv("XZHI_MANIFEST", manifestPath)
+	bound := RunWithOptions(context.Background(), nil, Options{})
+	if got := findToolCheck(t, bound, "jre21"); got.Status != "OK" {
+		t.Fatalf("launcher-bound manifest must discover its own JRE: %+v", got)
+	}
 	if m := findToolCheck(t, rep, "manifest"); m.Status != "OK" || m.DiscoveredPath != manifestPath {
 		t.Fatalf("expected explicit manifest OK, got %+v", m)
 	}

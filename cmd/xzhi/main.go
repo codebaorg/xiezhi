@@ -22,12 +22,13 @@ import (
 	"xiezhi/internal/newcmd"
 	"xiezhi/internal/rulespack"
 	xzruntime "xiezhi/internal/runtime"
+	"xiezhi/internal/setupcmd"
 	"xiezhi/internal/synccmd"
 	"xiezhi/internal/verdict"
 )
 
 // Version is overridden at release build time via -ldflags "-X main.Version=<ver>".
-var Version = "0.2.0-phase2"
+var Version = "0.4.0-dev"
 
 var stageAllowedFlags = map[string]map[string]bool{
 	"post-tool":  {"stage": true, "client": true, "repo": true, "config": true, "json": true},
@@ -41,6 +42,7 @@ var stageAllowedFlags = map[string]map[string]bool{
 		"jre21-home": true, "pmd-bin": true, "pmd-ruleset": true,
 		"spotless-jar": true, "formatter-xml": true, "archunit-jar": true,
 		"archunit-config": true, "archunit-baseline": true, "build-bin": true,
+		"archunit-bindings": true, "archunit-bindings-sha256": true,
 		"build-jdk": true, "maven-repo-local": true, "compile-ok": true,
 	},
 }
@@ -51,7 +53,7 @@ func main() {
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|check|adjudicate|init|fix|sync|rules|new|migrate> [flags]")
+		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|setup|acceptance|check|adjudicate|init|fix|sync|rules|new|migrate> [flags]")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -68,6 +70,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdAdjudicate(args[1:], stdout, stderr)
 	case "init":
 		return cmdInit(args[1:], stdout, stderr)
+	case "setup":
+		return cmdSetup(args[1:], ctx, stdout, stderr)
+	case "acceptance":
+		return cmdAcceptance(args[1:], stdout, stderr)
+	case "hook-run":
+		return cmdHookRun(args[1:], ctx, stdin, stdout, stderr)
 	case "fix":
 		return cmdFix(args[1:], ctx, stdout, stderr)
 	case "sync":
@@ -109,6 +117,10 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 	fs.SetOutput(stderr)
 	jsonOut := fs.Bool("json", false, "output JSON")
 	strict := fs.Bool("strict", false, "exit 1 unless git, manifest, jre21, pmd, spotless_cli, and archunit_runner are all OK")
+	repo := fs.String("repo", "", "repository readiness")
+	stage := fs.String("stage", "", "pre-commit, ci or agent readiness")
+	rules := fs.String("rules-pack", "", "verified rules pack for readiness")
+	evidence := fs.String("evidence-dir", "", "real CLI host evidence directory")
 	var manifestFlag multiOnceFlag
 	fs.Var(&manifestFlag, "manifest", "explicit trusted manifest.json path to verify")
 	if err := fs.Parse(args); err != nil {
@@ -122,7 +134,10 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 		fmt.Fprintln(stderr, "error: --manifest cannot be empty")
 		return 2
 	}
-	rep := doctor.RunWithOptions(ctx, nil, doctor.Options{ManifestPath: manifestFlag.val})
+	if *stage != "" && *stage != "pre-commit" && *stage != "ci" && *stage != "agent" {
+		return 2
+	}
+	rep := doctor.RunWithOptions(ctx, nil, doctor.Options{ManifestPath: manifestFlag.val, Repo: *repo, Stage: *stage, RulesPack: *rules, Version: Version, EvidenceDir: *evidence})
 	code := 0
 	var strictFailed []string
 	if *strict {
@@ -141,6 +156,11 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 	}
 	for _, c := range rep.CommandChecks {
 		_, _ = fmt.Fprintf(stdout, "cmd:%-12s %-11s %s %s\n", c.Name, c.Status, c.DiscoveredPath, c.Note)
+	}
+	for _, name := range []string{"git_hooks", "architecture", "claude", "codex"} {
+		if item, ok := rep.Readiness[name]; ok {
+			_, _ = fmt.Fprintf(stdout, "%-16s %-11s %s\n", name, item.Status, item.Reason)
+		}
 	}
 	if len(strictFailed) > 0 {
 		_, _ = fmt.Fprintf(stderr, "doctor --strict failed: %s\n", strings.Join(strictFailed, ", "))
@@ -226,7 +246,8 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 	ledgerDir := fs.String("ledger-dir", "", "external hook ledger directory")
 	allowContinue := fs.Bool("allow-continue", false, "enable Stop continuation branch (PoC B only)")
 	maxRetries := fs.Int("stop-max-retries", 0, "max Stop retries when --allow-continue is set")
-	manifestPath := fs.String("manifest", "", "trusted tool manifest JSON path (ci stage)")
+	var manifestFlag, archunitBindings, archunitBindingsSHA multiOnceFlag
+	fs.Var(&manifestFlag, "manifest", "trusted tool manifest JSON path (ci stage)")
 	var rulesPackFlag, rulesVersionFlag, rulesSHA256Flag multiOnceFlag
 	fs.Var(&rulesPackFlag, "rules-pack", "verified enterprise rules pack directory (ci stage)")
 	fs.Var(&rulesVersionFlag, "rules-version", "expected locked rules_version (ci stage, requires --rules-pack)")
@@ -239,6 +260,8 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 	archunitJar := fs.String("archunit-jar", "", "archunit-runner fat JAR path (ci stage)")
 	archunitConfig := fs.String("archunit-config", "", "ArchUnit config JSON path (ci stage)")
 	archunitBaseline := fs.String("archunit-baseline", "", "ArchUnit read-only baseline directory (ci stage)")
+	fs.Var(&archunitBindings, "archunit-bindings", "confirmed architecture package bindings (ci stage)")
+	fs.Var(&archunitBindingsSHA, "archunit-bindings-sha256", "binding SHA-256 from protected CI configuration")
 	buildBin := fs.String("build-bin", "", "locked mvn/mvnd executable path (ci stage)")
 	buildJDK := fs.String("build-jdk", "", "business build JDK home (ci stage)")
 	mavenRepoLocal := fs.String("maven-repo-local", "", "local Maven repository path (ci stage)")
@@ -276,7 +299,6 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 	jsonFalse := false
 	allowContinueSet := false
 	compileOKSet := false
-	manifestSet := false
 	emptyConfigFlag := false
 	emptyPathFlag := false
 	fs.Visit(func(f *flag.Flag) {
@@ -292,16 +314,13 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		if f.Name == "compile-ok" {
 			compileOKSet = true
 		}
-		if f.Name == "manifest" {
-			manifestSet = true
-		}
 		if f.Name == "config" && f.Value.String() == "" {
 			emptyConfigFlag = true
 			emptyPathFlag = true
 		}
 		switch f.Name {
 		case "repo", "manifest", "rules-pack", "rules-version", "rules-sha256", "jre21-home", "pmd-bin", "pmd-ruleset", "spotless-jar",
-			"formatter-xml", "archunit-jar", "archunit-config", "archunit-baseline",
+			"formatter-xml", "archunit-jar", "archunit-config", "archunit-baseline", "archunit-bindings", "archunit-bindings-sha256",
 			"build-bin", "build-jdk", "maven-repo-local":
 			if f.Value.String() == "" {
 				emptyPathFlag = true
@@ -340,13 +359,12 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		return writeMachineErr(stdout, "stop_max_retries_requires_allow_continue")
 	}
 
-	effectiveManifestPath := *manifestPath
-	if stageFlag.val == "ci" && !manifestSet {
-		if envManifest, ok := os.LookupEnv(xzruntime.ManifestEnvVar); ok {
-			if envManifest == "" {
-				return writeMachineErr(stdout, "empty_manifest_env")
-			}
-			effectiveManifestPath = envManifest
+	effectiveManifestPath := manifestFlag.val
+	if stageFlag.val == "ci" && !manifestFlag.set {
+		var err error
+		effectiveManifestPath, err = xzruntime.ResolveManifestPath("")
+		if err != nil {
+			return writeMachineErr(stdout, err.Error())
 		}
 	}
 
@@ -361,41 +379,43 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 	}
 
 	out := check.Run(ctx, check.Options{
-		Stage:              stageFlag.val,
-		Client:             *client,
-		RepoPath:           *repo,
-		ConfigPath:         *cfgPath,
-		PlanPath:           *planPath,
-		ResultsOutPath:     *resultsOut,
-		MsgFile:            *msgFile,
-		IndexFile:          *indexFile,
-		GitleaksBin:        *glBin,
-		GitleaksSHA256:     *glSHA,
-		GitleaksConfig:     *glCfg,
-		GitleaksIgnore:     *glIgnore,
-		LedgerDir:          *ledgerDir,
-		AllowContinue:      *allowContinue,
-		AllowContinueSet:   allowContinueSet,
-		MaxContinueRetries: *maxRetries,
-		ManifestPath:       effectiveManifestPath,
-		RulesPackDir:       effectiveRulesPack,
-		RulesVersion:       rulesVersionFlag.val,
-		RulesSHA256:        rulesSHA256Flag.val,
-		XzhiVersion:        Version,
-		JRE21Home:          *jre21Home,
-		PMDBin:             *pmdBin,
-		PMDRuleset:         *pmdRuleset,
-		SpotlessJar:        *spotlessJar,
-		FormatterXML:       *formatterXML,
-		ArchUnitJar:        *archunitJar,
-		ArchUnitConfig:     *archunitConfig,
-		ArchUnitBaseline:   *archunitBaseline,
-		BuildBin:           *buildBin,
-		BuildJDK:           *buildJDK,
-		MavenRepoLocal:     *mavenRepoLocal,
-		CompileOK:          *compileOK,
-		CompileOKSet:       compileOKSet,
-		Stdin:              stdin,
+		Stage:                  stageFlag.val,
+		Client:                 *client,
+		RepoPath:               *repo,
+		ConfigPath:             *cfgPath,
+		PlanPath:               *planPath,
+		ResultsOutPath:         *resultsOut,
+		MsgFile:                *msgFile,
+		IndexFile:              *indexFile,
+		GitleaksBin:            *glBin,
+		GitleaksSHA256:         *glSHA,
+		GitleaksConfig:         *glCfg,
+		GitleaksIgnore:         *glIgnore,
+		LedgerDir:              *ledgerDir,
+		AllowContinue:          *allowContinue,
+		AllowContinueSet:       allowContinueSet,
+		MaxContinueRetries:     *maxRetries,
+		ManifestPath:           effectiveManifestPath,
+		RulesPackDir:           effectiveRulesPack,
+		RulesVersion:           rulesVersionFlag.val,
+		RulesSHA256:            rulesSHA256Flag.val,
+		XzhiVersion:            Version,
+		JRE21Home:              *jre21Home,
+		PMDBin:                 *pmdBin,
+		PMDRuleset:             *pmdRuleset,
+		SpotlessJar:            *spotlessJar,
+		FormatterXML:           *formatterXML,
+		ArchUnitJar:            *archunitJar,
+		ArchUnitConfig:         *archunitConfig,
+		ArchUnitBaseline:       *archunitBaseline,
+		ArchUnitBindings:       archunitBindings.val,
+		ArchUnitBindingsSHA256: archunitBindingsSHA.val,
+		BuildBin:               *buildBin,
+		BuildJDK:               *buildJDK,
+		MavenRepoLocal:         *mavenRepoLocal,
+		CompileOK:              *compileOK,
+		CompileOKSet:           compileOKSet,
+		Stdin:                  stdin,
 	})
 	_, _ = stdout.Write(out.JSON)
 	return out.ExitCode
@@ -405,6 +425,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	repo := fs.String("repo", "", "target repository path (default current directory; resolved to real git root)")
+	client := fs.String("client", "all", "agent clients: all, claude, codex")
 	dryRun := fs.Bool("dry-run", false, "preview planned changes without writing (default mode)")
 	apply := fs.Bool("apply", false, "atomically apply controlled changes with backups; refuse on conflict")
 	check := fs.Bool("check", false, "drift detection: exit 0 consistent, 1 drift or missing")
@@ -447,7 +468,17 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		mode = initcmd.ModeDryRun
 	}
 
+	if *apply && (*xzhiBin == "" || *glBin == "" || *glSHA == "" || *glCfg == "" || *glIgnore == "" || *cfgPath == "") {
+		r := initcmd.Result{SchemaVersion: 1, Mode: initcmd.ModeApply, Status: "error", ExitCode: 2, Errors: []string{"trusted_init_parameters_required_use_setup"}}
+		if *jsonOut {
+			_, _ = stdout.Write(r.JSON())
+		} else {
+			_, _ = io.WriteString(stdout, r.Human())
+		}
+		return 2
+	}
 	res := initcmd.Run(initcmd.Options{
+		Client:         *client,
 		Repo:           *repo,
 		Mode:           mode,
 		XzhiBin:        *xzhiBin,
@@ -463,6 +494,75 @@ func cmdInit(args []string, stdout, stderr io.Writer) int {
 		_, _ = io.WriteString(stdout, res.Human())
 	}
 	return res.ExitCode
+}
+
+func cmdSetup(args []string, ctx context.Context, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	o := setupcmd.Options{Version: Version}
+	var manifestSource, rulesSource, architectureSource multiOnceFlag
+	fs.StringVar(&o.Repo, "repo", "", "target Git repository")
+	fs.Var(&manifestSource, "manifest", "trusted runtime manifest")
+	fs.Var(&rulesSource, "rules-pack", "verified rules pack")
+	fs.StringVar(&o.Launcher, "xzhi-bin", "", "trusted launcher path")
+	fs.StringVar(&o.Client, "client", "all", "all, claude or codex")
+	fs.Var(&architectureSource, "architecture", "explicitly confirmed architecture bindings")
+	fs.StringVar(&o.GitleaksBin, "gitleaks-bin", "", "override trusted Gitleaks path")
+	fs.StringVar(&o.GitleaksSHA256, "gitleaks-sha256", "", "override Gitleaks digest")
+	fs.StringVar(&o.GitleaksConfig, "gitleaks-config", "", "override trusted Gitleaks config")
+	fs.StringVar(&o.GitleaksIgnore, "gitleaks-ignore", "", "override approved ignore set")
+	jsonOut := fs.Bool("json", false, "structured readiness output")
+	for _, mode := range []string{"dry-run", "apply", "check", "uninstall"} {
+		fs.Bool(mode, false, "setup mode")
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 0 {
+		return 2
+	}
+	for _, source := range []multiOnceFlag{manifestSource, rulesSource, architectureSource} {
+		if source.dup || (source.set && source.val == "") {
+			return writeMachineErr(stdout, "invalid_setup_trusted_source")
+		}
+	}
+	o.Manifest = manifestSource.val
+	o.RulesPack = rulesSource.val
+	o.Architecture = architectureSource.val
+	count := 0
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "dry-run", "apply", "check", "uninstall":
+			if f.Value.String() == "true" {
+				count++
+				o.Mode = f.Name
+			}
+		}
+	})
+	if count > 1 {
+		return 2
+	}
+	r := setupcmd.Run(ctx, o)
+	if *jsonOut {
+		_, _ = stdout.Write(r.JSON())
+	} else {
+		_, _ = io.WriteString(stdout, r.Human())
+	}
+	return r.ExitCode
+}
+
+func cmdHookRun(args []string, ctx context.Context, stdin io.Reader, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("hook-run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	repo := fs.String("repo", "", "repository")
+	event := fs.String("event", "", "Git event")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	return setupcmd.RunHook(ctx, *repo, *event, fs.Args(), stdin, stdout, stderr)
 }
 
 func cmdFix(args []string, ctx context.Context, stdout, stderr io.Writer) int {

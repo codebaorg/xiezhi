@@ -9,11 +9,12 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
 /** Deterministic JSON report for archunit-runner. */
 final class Report {
-    static final int SCHEMA_VERSION = 1;
+    static final int SCHEMA_VERSION = 2;
     static final String TOOL = "archunit-runner";
 
     static final class Violation implements Comparable<Violation> {
@@ -50,6 +51,7 @@ final class Report {
 
     String status = "ERROR";
     int executedCount = 0;
+    final TreeMap<String, Integer> ruleCoverage = new TreeMap<>();
     final TreeSet<Violation> violations = new TreeSet<>();
     final TreeSet<String> missingShards = new TreeSet<>();
     String reason = "internal_error";
@@ -61,6 +63,14 @@ final class Report {
         sb.append("  \"tool\": ").append(jsonString(TOOL)).append(",\n");
         sb.append("  \"status\": ").append(jsonString(status)).append(",\n");
         sb.append("  \"executed_count\": ").append(executedCount).append(",\n");
+        sb.append("  \"rule_coverage\": {");
+        int coverageIndex = 0;
+        for (var entry : ruleCoverage.entrySet()) {
+            if (coverageIndex++ > 0) { sb.append(","); }
+            sb.append("\n    ").append(jsonString(entry.getKey())).append(": ").append(entry.getValue());
+        }
+        if (!ruleCoverage.isEmpty()) { sb.append("\n  "); }
+        sb.append("},\n");
         sb.append("  \"violations\": ");
         if (violations.isEmpty()) {
             sb.append("[]");
