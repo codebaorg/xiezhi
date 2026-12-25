@@ -1,6 +1,6 @@
 // Package rulespack implements verification, safe archive installation, listing,
-// atomic symlink switching, rollback, and controlled overlay validation for
-// independent enterprise rules packs (xzhi-rules).
+// atomic symlink switching, and rollback for independent enterprise rules packs
+// (xzhi-rules).
 //
 // Security guarantees:
 //   - All manifest JSON parsing uses strictjson (rejects unknown fields,
@@ -12,8 +12,6 @@
 //     extraction begins.
 //   - Version switching and rollback atomically replace only the controlled
 //     <root>/current symlink via same-directory temp symlink + rename.
-//   - Optional two-layer rule overlay never permits downgrading protected
-//     redlines (e.g. gitleaks: block).
 package rulespack
 
 import (
@@ -37,7 +35,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"xiezhi/internal/config"
 	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 )
@@ -93,7 +90,6 @@ var (
 	ErrArchiveTooLarge     = errors.New("rules_archive_too_large")
 	ErrArchiveSHA256       = errors.New("rules_archive_sha256_mismatch")
 	ErrPreviousMissing     = errors.New("rules_previous_version_missing")
-	ErrOverlayProtected    = errors.New("rules_overlay_protected_redline")
 )
 
 // Manifest is the strict wire schema of rules-manifest.json (schema_version: 1).
@@ -1049,88 +1045,6 @@ func switchVersionLocked(opts SwitchOptions, kind string) (SwitchResult, error) 
 		ManifestSHA256:  pack.ManifestSHA256,
 		CurrentLink:     currentLink,
 	}, nil
-}
-
-// OverlayRules validates and merges a controlled two-layer rule-level policy:
-// an enterprise baseline (base) and an optional business-line overlay.
-// Empty fields in overlay inherit from base. Protected redlines (always
-// including gitleaks: block, plus any names in protected) may NEVER be
-// downgraded (block -> warn/off, warn -> off).
-func OverlayRules(base, overlay config.RulesConfig, protected []string) (config.RulesConfig, error) {
-	protSet := map[string]bool{"gitleaks": true}
-	for _, p := range protected {
-		if p != "" {
-			protSet[p] = true
-		}
-	}
-	mergeOne := func(name, baseVal, ovVal string) (string, error) {
-		if baseVal == "" {
-			if name == "gitleaks" || name == "commit_msg" {
-				baseVal = "block"
-			} else {
-				baseVal = "warn"
-			}
-		}
-		br, ok := ruleLevelRank(baseVal)
-		if !ok {
-			return "", fmt.Errorf("%w: invalid_base_level", ErrPackInvalid)
-		}
-		if name == "gitleaks" && baseVal != "block" {
-			return "", fmt.Errorf("%w: gitleaks", ErrOverlayProtected)
-		}
-		if ovVal == "" {
-			return baseVal, nil
-		}
-		or, ok := ruleLevelRank(ovVal)
-		if !ok {
-			return "", fmt.Errorf("%w: invalid_overlay_level", ErrPackInvalid)
-		}
-		if protSet[name] && or < br {
-			return "", fmt.Errorf("%w: %s", ErrOverlayProtected, name)
-		}
-		if name == "gitleaks" && ovVal != "block" {
-			return "", fmt.Errorf("%w: gitleaks", ErrOverlayProtected)
-		}
-		return ovVal, nil
-	}
-
-	var out config.RulesConfig
-	var err error
-	if out.Gitleaks, err = mergeOne("gitleaks", base.Gitleaks, overlay.Gitleaks); err != nil {
-		return config.RulesConfig{}, err
-	}
-	if out.Fastcheck, err = mergeOne("fastcheck", base.Fastcheck, overlay.Fastcheck); err != nil {
-		return config.RulesConfig{}, err
-	}
-	if out.CommitMsg, err = mergeOne("commit_msg", base.CommitMsg, overlay.CommitMsg); err != nil {
-		return config.RulesConfig{}, err
-	}
-	if out.PMD, err = mergeOne("pmd", base.PMD, overlay.PMD); err != nil {
-		return config.RulesConfig{}, err
-	}
-	if out.Spotless, err = mergeOne("spotless", base.Spotless, overlay.Spotless); err != nil {
-		return config.RulesConfig{}, err
-	}
-	if out.Archunit, err = mergeOne("archunit", base.Archunit, overlay.Archunit); err != nil {
-		return config.RulesConfig{}, err
-	}
-	if out.Enforcer, err = mergeOne("enforcer", base.Enforcer, overlay.Enforcer); err != nil {
-		return config.RulesConfig{}, err
-	}
-	return out, nil
-}
-
-func ruleLevelRank(lvl string) (int, bool) {
-	switch lvl {
-	case "off":
-		return 0, true
-	case "warn":
-		return 1, true
-	case "block":
-		return 2, true
-	default:
-		return 0, false
-	}
 }
 
 // --- Safe archive extraction ---
