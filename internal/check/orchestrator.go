@@ -3,8 +3,6 @@ package check
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
-	"strings"
 	"time"
 
 	"xiezhi/internal/config"
@@ -47,10 +44,6 @@ type Options struct {
 	GitleaksSHA256         string
 	GitleaksConfig         string
 	GitleaksIgnore         string
-	LedgerDir              string
-	AllowContinue          bool
-	AllowContinueSet       bool // True when caller explicitly passed --allow-continue=true/false
-	MaxContinueRetries     int
 	ManifestPath           string
 	RulesPackDir           string
 	RulesVersion           string
@@ -263,149 +256,24 @@ func runStop(ctx context.Context, opts Options) Outcome {
 		}
 	}
 
-	ev, err := hooks.ParseEvent(opts.Stdin, opts.Client, "stop", repoRoot)
-	if err != nil {
+	if _, err := hooks.ParseEvent(opts.Stdin, opts.Client, "stop", repoRoot); err != nil {
 		return Outcome{
 			ExitCode: 0,
 			JSON:     hooks.EncodeStopDefault([]string{"[ERROR] hook_input_invalid"}, cfg.AgentHooks.MaxOutputLines),
 		}
 	}
 
-	// Three-state override: explicit --allow-continue=false ALWAYS overrides config allow_continue=true!
-	allowContinue := cfg.AgentHooks.AllowContinue
-	if opts.AllowContinueSet {
-		allowContinue = opts.AllowContinue
-	}
-	maxRetries := cfg.AgentHooks.StopMaxRetries
-	if opts.AllowContinueSet && opts.AllowContinue && opts.MaxContinueRetries > 0 {
-		maxRetries = opts.MaxContinueRetries
-	}
-	if !allowContinue {
-		maxRetries = 0
-	}
-
-	// Capture ledger revision BEFORE running Git status and file checks so a stale clean Stop
-	// can NEVER delete a newer dirty Stop's budget state (Round 6 P0 TOCTOU fix!).
-	// If the initial NewLedger or Snapshot fails, NEVER fall through to re-acquire/charge (Round 7 P0-1!).
-	var preCheckSnap hooks.ScopeSnapshot
-	var stopLedger *hooks.Ledger
-	var stopLedgerErr string
-	var stopLedgerParts hooks.LedgerKeyParts
-	if allowContinue && ev.AttributionCertain && strings.TrimSpace(ev.SessionID) != "" && strings.TrimSpace(ev.TurnID) != "" {
-		stopLedgerParts = hooks.LedgerKeyParts{
-			RepoRoot: repoRoot, Worktree: repoRoot,
-			Client: ev.Client, SessionID: ev.SessionID, AgentID: ev.AgentID, LogicalTurn: ev.TurnID,
-		}
-		if l, lErr := hooks.NewLedger(opts.LedgerDir, repoRoot); lErr == nil {
-			stopLedger = l
-			preCheckSnap = l.Snapshot(runCtx, stopLedgerParts)
-			if preCheckSnap.Status == hooks.SnapshotError {
-				stopLedgerErr = preCheckSnap.ErrCode
-			}
-		} else {
-			stopLedgerErr = lErr.Error()
-		}
-	}
-
-	issues, contentFP, allFixableViolations, stopErrCode := evaluateStopWorktree(runCtx, opts, cfg, gitBin, repoRoot)
-	if stopErrCode != "" {
+	issues, stopErrCode := evaluateStopWorktree(runCtx, opts, cfg, gitBin, repoRoot)
+	if stopErrCode != "" || len(issues) > 0 {
 		return Outcome{ExitCode: 0, JSON: hooks.EncodeStopDefault(issues, cfg.AgentHooks.MaxOutputLines)}
 	}
-
-	if len(issues) == 0 {
-		// Only clear ledger on clean Stop when attribution is confirmed, the revision captured
-		// BEFORE checking still matches under the scope lock, AND an in-lock final cleanliness
-		// recheck confirms the repo is still clean (fixes Round 6 P0 & Round 7 P0-2!).
-		if allowContinue && ev.AttributionCertain {
-			if stopLedgerErr != "" {
-				return Outcome{ExitCode: 0, JSON: hooks.EncodeStopDefault([]string{"[ERROR] ledger_snapshot_failed"}, cfg.AgentHooks.MaxOutputLines)}
-			}
-			if stopLedger != nil {
-				switch preCheckSnap.Status {
-				case hooks.SnapshotAbsent:
-					// Nothing existed before check started; never touch a state created concurrently!
-				case hooks.SnapshotPresent:
-					recheck := func(c context.Context) bool {
-						if c.Err() != nil {
-							return false
-						}
-						rIssues, _, _, rErrCode := evaluateStopWorktree(c, opts, cfg, gitBin, repoRoot)
-						return c.Err() == nil && rErrCode == "" && len(rIssues) == 0
-					}
-					if cErr := stopLedger.ClearIfRevisionMatchesAndVerify(runCtx, stopLedgerParts, ev.ParentTurnID, preCheckSnap.Revision, recheck); cErr != nil {
-						if runCtx.Err() != nil {
-							return Outcome{ExitCode: 0, JSON: hooks.EncodeStopDefault([]string{"[ERROR] stop_timeout"}, cfg.AgentHooks.MaxOutputLines)}
-						}
-						if errors.Is(cErr, hooks.ErrStaleRevision) {
-							return Outcome{ExitCode: 0, JSON: hooks.EncodeStopDefault([]string{"[ERROR] ledger_stale_revision"}, cfg.AgentHooks.MaxOutputLines)}
-						}
-						if errors.Is(cErr, hooks.ErrDirtyRecheck) {
-							return Outcome{ExitCode: 0, JSON: hooks.EncodeStopDefault([]string{"[ERROR] ledger_dirty_recheck"}, cfg.AgentHooks.MaxOutputLines)}
-						}
-						return Outcome{ExitCode: 0, JSON: hooks.EncodeStopDefault([]string{"[ERROR] ledger_clear_failed"}, cfg.AgentHooks.MaxOutputLines)}
-					}
-				}
-			}
-		}
-		return Outcome{ExitCode: 0, JSON: hooks.EncodeStopDefault(nil, cfg.AgentHooks.MaxOutputLines)}
-	}
-
-	if !allowContinue {
-		return Outcome{ExitCode: 0, JSON: hooks.EncodeStopDefault(issues, cfg.AgentHooks.MaxOutputLines)}
-	}
-
-	// Never re-open or re-acquire after a failed initial NewLedger or Snapshot (Round 7 P0-1!).
-	if stopLedgerErr != "" {
-		return Outcome{ExitCode: 0, JSON: hooks.EncodeStopUnresolved(issues, cfg.AgentHooks.MaxOutputLines, stopLedgerErr)}
-	}
-
-	errSum := sha256.Sum256([]byte(strings.Join(issues, "\n")))
-	errorFP := hex.EncodeToString(errSum[:12])
-
-	ledger := stopLedger
-	if ledger == nil {
-		var lErr error
-		ledger, lErr = hooks.NewLedger(opts.LedgerDir, repoRoot)
-		if lErr != nil {
-			return Outcome{ExitCode: 0, JSON: hooks.EncodeStopUnresolved(issues, cfg.AgentHooks.MaxOutputLines, lErr.Error())}
-		}
-	}
-	retryable := ev.AttributionCertain && allFixableViolations && runCtx.Err() == nil
-	dec := ledger.EvaluateAndRecordContext(runCtx, hooks.ContinueRequest{
-		KeyParts: hooks.LedgerKeyParts{
-			RepoRoot:    repoRoot,
-			Worktree:    repoRoot,
-			Client:      ev.Client,
-			SessionID:   ev.SessionID,
-			AgentID:     ev.AgentID,
-			LogicalTurn: ev.TurnID,
-		},
-		ParentTurnID:   ev.ParentTurnID,
-		EventID:        ev.ToolUseID,
-		StopHookActive: ev.StopHookActive,
-		ContentFP:      contentFP,
-		ErrorFP:        errorFP,
-		MaxRetries:     maxRetries,
-		Retryable:      retryable,
-		AttributionOK:  ev.AttributionCertain,
-	})
-	if runCtx.Err() != nil {
-		return Outcome{ExitCode: 0, JSON: hooks.EncodeStopUnresolved(issues, cfg.AgentHooks.MaxOutputLines, "timeout_or_canceled")}
-	}
-	if !dec.Allow {
-		return Outcome{ExitCode: 0, JSON: hooks.EncodeStopUnresolved(issues, cfg.AgentHooks.MaxOutputLines, dec.DenyReason)}
-	}
-	return Outcome{ExitCode: 0, JSON: hooks.EncodeStopBlock(issues, cfg.AgentHooks.MaxOutputLines)}
+	return Outcome{ExitCode: 0, JSON: hooks.EncodeStopDefault(nil, cfg.AgentHooks.MaxOutputLines)}
 }
 
-// evaluateStopWorktree performs the read-only Stop worktree evaluation shared by the outer
-// Stop check and the in-lock final recheck (R8 P0-1): Git status, bounded file reads, and
-// fastcheck. "Clean" means zero issues (not an empty `git status`), so a genuine repaired
-// worktree with valid uncommitted files passes clean Stop.
-// errCode is non-empty for infrastructure/timeout failures (git_status_failed / stop_timeout),
-// which must always fail the in-lock recheck.
-func evaluateStopWorktree(ctx context.Context, opts Options, cfg config.Config, gitBin, repoRoot string) (issues []string, contentFP string, allFixable bool, errCode string) {
-	allFixable = true
+// evaluateStopWorktree performs read-only Stop worktree evaluation: Git status, bounded
+// file reads, and fastcheck. "Clean" means zero issues (not an empty `git status`), so a
+// valid uncommitted file passes clean Stop.
+func evaluateStopWorktree(ctx context.Context, opts Options, cfg config.Config, gitBin, repoRoot string) (issues []string, errCode string) {
 	stepTimeout := effectiveStepTimeout(ctx, time.Duration(cfg.AgentHooks.StepTimeoutSeconds)*time.Second)
 	statusRes, rErr := opts.Runner.Run(ctx, executil.Spec{
 		Path:           gitBin,
@@ -416,7 +284,7 @@ func evaluateStopWorktree(ctx context.Context, opts Options, cfg config.Config, 
 		MaxStdoutBytes: 2 << 20,
 	})
 	if rErr != nil || statusRes.TimedOut || statusRes.Canceled || statusRes.ExitCode != 0 || statusRes.StdoutTruncated {
-		return []string{"[ERROR] git_status_failed"}, "", false, "git_status_failed"
+		return []string{"[ERROR] git_status_failed"}, "git_status_failed"
 	}
 
 	entries := parsePorcelainEntriesZ(statusRes.Stdout)
@@ -427,32 +295,27 @@ func evaluateStopWorktree(ctx context.Context, opts Options, cfg config.Config, 
 		return entries[i].OldPath < entries[j].OldPath
 	})
 
-	fpHash := sha256.New()
 	var totalBytes int64
 	var changes []fastcheck.FileChange
 
 	for _, e := range entries {
 		if ctx.Err() != nil {
 			issues = append(issues, "[ERROR] stop_timeout")
-			return issues, "", false, "stop_timeout"
+			return issues, "stop_timeout"
 		}
 		ch := fastcheck.FileChange{Action: e.Action, OldPath: e.OldPath, NewPath: e.NewPath}
-		fpHash.Write([]byte(e.Action + "\x00" + e.OldPath + "\x00" + e.NewPath + "\x00"))
 		if e.Action == "D" || e.Action == "U" {
 			changes = append(changes, ch)
-			fpHash.Write([]byte{'\n'})
 			continue
 		}
 		if len(changes) >= MaxStopChangedFiles {
 			issues = append(issues, "[UNCOVERED] stop_file_budget_exceeded")
-			allFixable = false
 			changes = append(changes, ch)
 			continue
 		}
 		rem := MaxHookTotalBytes - totalBytes
 		if rem <= 0 {
 			issues = append(issues, "[UNCOVERED] stop_byte_budget_exhausted")
-			allFixable = false
 			changes = append(changes, ch)
 			continue
 		}
@@ -460,45 +323,34 @@ func evaluateStopWorktree(ctx context.Context, opts Options, cfg config.Config, 
 		switch st {
 		case readOK:
 			totalBytes += int64(len(data))
-			sum := sha256.Sum256(data)
-			fpHash.Write(sum[:])
 			ch.Content = data
 			ch.Size = sz
 			ch.HasData = true
 		case readFileTooLarge:
 			issues = append(issues, "[UNCOVERED] stop_file_size_limit")
-			allFixable = false
 		case readBudgetExhausted:
 			issues = append(issues, "[UNCOVERED] stop_byte_budget_exhausted")
-			allFixable = false
 		case readNotExist:
 			issues = append(issues, "[UNCOVERED] stop_target_missing")
-			allFixable = false
 		case readError:
 			issues = append(issues, "[UNCOVERED] stop_target_unreadable")
-			allFixable = false
 		}
 		changes = append(changes, ch)
-		fpHash.Write([]byte{'\n'})
 	}
-	contentFP = hex.EncodeToString(fpHash.Sum(nil)[:16])
 
 	if len(changes) > 0 && cfg.Rules.Fastcheck != "off" {
 		rep := fastcheck.Check(changes, cfg)
 		for _, f := range rep.Findings {
 			// Surface ALL findings (including UNCOVERED under warn!) so Stop never silently reports clean {}.
 			issues = append(issues, fmt.Sprintf("[%s] %s %s:%d %s", f.Status, f.RuleID, f.FileRef, f.Line, f.Message))
-			if f.Status != verdict.StatusViolation {
-				allFixable = false
-			}
 		}
 	}
 
 	if ctx.Err() != nil {
 		issues = append(issues, "[ERROR] stop_timeout")
-		return issues, contentFP, false, "stop_timeout"
+		return issues, "stop_timeout"
 	}
-	return issues, contentFP, allFixable, ""
+	return issues, ""
 }
 
 func runPreCommit(ctx context.Context, opts Options) Outcome {

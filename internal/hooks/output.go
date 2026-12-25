@@ -16,11 +16,9 @@ type PostToolSpecific struct {
 	AdditionalContext string `json:"additionalContext"`
 }
 
-// StopOutput encodes strict single-JSON output for Stop hooks.
-// When allow_continue is false, Decision and AdditionalContext MUST never be emitted.
+// StopOutput encodes strict single-JSON output for read-only Stop hooks.
+// Decision and AdditionalContext MUST never be emitted.
 type StopOutput struct {
-	Decision      string `json:"decision,omitempty"`
-	Reason        string `json:"reason,omitempty"`
 	SystemMessage string `json:"systemMessage,omitempty"`
 }
 
@@ -40,33 +38,13 @@ func EncodePostToolUse(lines []string, maxLines int) []byte {
 	return append(b, '\n')
 }
 
-// EncodeStopDefault encodes Phase 1 default read-only Stop output (zero continuation).
+// EncodeStopDefault encodes read-only Stop output (zero continuation).
 // Clean pass outputs `{}`; unresolved issues output `{"systemMessage":"..."}` without decision/additionalContext.
 func EncodeStopDefault(lines []string, maxLines int) []byte {
 	msg := formatSafeLines(lines, maxLines)
 	if msg == "" {
 		return []byte("{}\n")
 	}
-	b, _ := json.Marshal(StopOutput{SystemMessage: msg})
-	return append(b, '\n')
-}
-
-// EncodeStopBlock encodes explicit continuation request for PoC B continuation branch only.
-func EncodeStopBlock(reasonLines []string, maxLines int) []byte {
-	msg := formatSafeLines(reasonLines, maxLines)
-	if msg == "" {
-		return []byte("{}\n")
-	}
-	b, _ := json.Marshal(StopOutput{Decision: "block", Reason: msg})
-	return append(b, '\n')
-}
-
-// EncodeStopUnresolved encodes explicit non-passing completion when continuation is denied.
-func EncodeStopUnresolved(lines []string, maxLines int, denyReason string) []byte {
-	all := make([]string, 0, len(lines)+1)
-	all = append(all, "[UNRESOLVED] "+sanitizeControl(denyReason))
-	all = append(all, lines...)
-	msg := formatSafeLines(all, maxLines)
 	b, _ := json.Marshal(StopOutput{SystemMessage: msg})
 	return append(b, '\n')
 }

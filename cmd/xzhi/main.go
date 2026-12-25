@@ -29,7 +29,7 @@ var Version = "0.4.0-dev"
 
 var stageAllowedFlags = map[string]map[string]bool{
 	"post-tool":  {"stage": true, "client": true, "repo": true, "config": true, "json": true},
-	"stop":       {"stage": true, "client": true, "repo": true, "config": true, "ledger-dir": true, "allow-continue": true, "stop-max-retries": true, "json": true},
+	"stop":       {"stage": true, "client": true, "repo": true, "config": true, "json": true},
 	"pre-commit": {"stage": true, "repo": true, "config": true, "index-file": true, "gitleaks-bin": true, "gitleaks-sha256": true, "gitleaks-config": true, "gitleaks-ignore": true, "json": true},
 	"commit-msg": {"stage": true, "repo": true, "config": true, "msg-file": true, "json": true},
 	"pre-push":   {"stage": true, "repo": true, "config": true, "json": true},
@@ -236,9 +236,6 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 	glSHA := fs.String("gitleaks-sha256", "", "expected SHA-256 of gitleaks binary")
 	glCfg := fs.String("gitleaks-config", "", "trusted gitleaks config path")
 	glIgnore := fs.String("gitleaks-ignore", "", "trusted gitleaks ignore path")
-	ledgerDir := fs.String("ledger-dir", "", "external hook ledger directory")
-	allowContinue := fs.Bool("allow-continue", false, "enable Stop continuation branch (PoC B only)")
-	maxRetries := fs.Int("stop-max-retries", 0, "max Stop retries when --allow-continue is set")
 	var manifestFlag, archunitBindings, archunitBindingsSHA multiOnceFlag
 	fs.Var(&manifestFlag, "manifest", "trusted tool manifest JSON path (ci stage)")
 	var rulesPackFlag, rulesVersionFlag, rulesSHA256Flag multiOnceFlag
@@ -290,7 +287,6 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 
 	badFlag := false
 	jsonFalse := false
-	allowContinueSet := false
 	compileOKSet := false
 	emptyConfigFlag := false
 	emptyPathFlag := false
@@ -300,9 +296,6 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		}
 		if f.Name == "json" && f.Value.String() != "true" {
 			jsonFalse = true
-		}
-		if f.Name == "allow-continue" {
-			allowContinueSet = true
 		}
 		if f.Name == "compile-ok" {
 			compileOKSet = true
@@ -331,25 +324,6 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 			return writeAgentFlagErr(agentStage, stdout, code)
 		}
 		return writeMachineErr(stdout, code)
-	}
-
-	if allowContinueSet && *allowContinue && *maxRetries != 0 && (*maxRetries < 1 || *maxRetries > 2) {
-		if isAgent {
-			return writeAgentFlagErr(agentStage, stdout, "invalid_stop_max_retries")
-		}
-		return writeMachineErr(stdout, "invalid_stop_max_retries")
-	}
-	if allowContinueSet && !*allowContinue && *maxRetries != 0 {
-		if isAgent {
-			return writeAgentFlagErr(agentStage, stdout, "stop_max_retries_requires_allow_continue")
-		}
-		return writeMachineErr(stdout, "stop_max_retries_requires_allow_continue")
-	}
-	if !allowContinueSet && *maxRetries != 0 {
-		if isAgent {
-			return writeAgentFlagErr(agentStage, stdout, "stop_max_retries_requires_allow_continue")
-		}
-		return writeMachineErr(stdout, "stop_max_retries_requires_allow_continue")
 	}
 
 	effectiveManifestPath := manifestFlag.val
@@ -384,10 +358,6 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		GitleaksSHA256:         *glSHA,
 		GitleaksConfig:         *glCfg,
 		GitleaksIgnore:         *glIgnore,
-		LedgerDir:              *ledgerDir,
-		AllowContinue:          *allowContinue,
-		AllowContinueSet:       allowContinueSet,
-		MaxContinueRetries:     *maxRetries,
 		ManifestPath:           effectiveManifestPath,
 		RulesPackDir:           effectiveRulesPack,
 		RulesVersion:           rulesVersionFlag.val,

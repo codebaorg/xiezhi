@@ -99,7 +99,7 @@ flowchart TB
 | **锁版分发与诊断** | 带摘要/签名的版本清单 + 内网制品镜像 + 离线缓存包 + **`xzhi` 独立精简 JRE 21** + `xzhi doctor` + 原子切换与上一兼容组合回滚 | 覆盖 CLI、Lefthook、Gitleaks、mvnd、业务 JDK 与私有精简 JRE 21、规则包、插件、格式器、模板、schema |
 | **CLI 基础命令** | `xzhi`（Go 单二进制）：`doctor`、`init`（最小 Hook）、`check --stage=...`、`fix`（显式预览 + 哈希校验）、`new`（记录模板版本与非敏感输入） | 固定 `stage` 枚举、`commit-msg` 消息文件参数、stdin/stdout 版本与退出码映射；完整 `sync` 与知识渲染留待 Phase 2 |
 | **本地快速检查** | 纯 Go 快路径预检（冻结索引 blob）+ 锁定版 `Gitleaks`（真实仓根/HEAD/索引 + 脱敏） | 不在 `PostToolUse` 启动 JVM 或写业务文件/索引；`pre-commit` 默认仅 Go + staged `Gitleaks` |
-| **双 Agent 提示** | Claude Code / Codex 原生 Hooks（按客户端版本独立适配协议） | **Phase 1 默认 `allow_continue=false`（零续跑、仅只读反馈/提示）**；`Stop` 两次打回上限仅在显式开启的 PoC B 分支验证 |
+| **双 Agent 提示** | Claude Code / Codex 原生 Hooks（按客户端版本独立适配协议） | **仅只读反馈 / 零续跑**（原 `Stop` 续跑账本已退役，旧 `allow_continue=true` 显式报错拒加载） |
 | **构建与规则对照** | `mvnd` 试点 + 四类外挂 Java 工具（`PMD CLI`/`spotless-lib CLI`/`ArchUnit`/`Enforcer`）CI 对照跑通 | 新增规则一律 `warn` 起步；仅已有明确红线经受保护策略执行 `block`；工具运行统一使用 `xzhi` 私有精简 JRE 21 |
 | **可信 CI 裁决** | 期望集合生成器 + 独立四态汇总器 + 干净全编译 + 全量 L1 + 约定区间 `commit-msg` + 新增提交区间 `Gitleaks` | 禁止无流水线、关键 job 缺失、`allow_failure` 或旧 SHA 报告通过；`L3` 引用 Phase 0 结果或继续探针，**不作为 Phase 1 门禁** |
 
@@ -169,7 +169,7 @@ flowchart TB
 | `stage` / 子命令 | 输入方式 | 输出协议 | 退出码 |
 | --- | --- | --- | --- |
 | `xzhi check --stage=post-tool` | stdin JSON（按 Claude/Codex 版本解析） | `exit 0` + 单一 JSON `hookSpecificOutput`（禁普通文本/日志混入） | `0`（Phase 1 只提示） |
-| `xzhi check --stage=stop` | stdin JSON + 外部会话账本 | `exit 0` + 单一 JSON（Phase 1 `allow_continue=false`，仅面向用户/脱敏摘要；PoC B 续跑分支才允许 `decision=block`） | `0` 或约定 `2`（仅启用续跑时） |
+| `xzhi check --stage=stop` | stdin JSON | `exit 0` + 单一 JSON（仅只读 `systemMessage` 或 `{}`，零续跑；旧 `--allow-continue` / `--stop-max-retries` / `--ledger-dir` 已移除） | `0` |
 | `xzhi check --stage=pre-commit` | `GIT_INDEX_FILE` + 真实仓根/HEAD | 结构化报告 + 脱敏摘要 | `0` PASS / `1` VIOLATION / `2` ERROR / `3` UNCOVERED（必选） |
 | `xzhi check --stage=commit-msg` | 消息文件路径参数 `$1` | 脱敏校验结果 | 同上 |
 | `xzhi check --stage=pre-push` | `use_stdin: true` 读取多组 `(local_ref, local_oid, remote_ref, remote_oid)` | 结构化报告（标明已实检 vs 降级移交 CI） | 同上 |
@@ -227,8 +227,8 @@ path_hints:                       # 长度与模板受限，禁止直接将自�
     message: "正在修改 MyBatis XML：请确认避免 ${} 拼接、包含租户条件并关注索引命中。"
 
 agent_hooks:
-  allow_continue: false           # Phase 1 默认只提示、零续跑；仅 PoC B 显式测试分支可置 true
-  stop_max_retries: 0             # 启用续跑分支时上限为 2
+  allow_continue: false           # 仅支持只读零续跑；若为 true 将显式报错（stop_continuation_removed）
+  stop_max_retries: 0             # 必须为 0
   step_timeout_seconds: 60        # 实际有效超时 = min(单步上限, 剩余总预算)
   total_timeout_seconds: 90
   max_output_lines: 50
@@ -257,10 +257,9 @@ agent_hooks:
 | **4. Git `pre-push`**（`Lefthook`） | `use_stdin: true` 读每组 `(local ref/OID, remote ref/OID)`；处理新分支（明确基点策略）、删除（不编译）、强推、多 ref、远端缺对象 | 非 `HEAD` 或带无关未跟踪文件时优先按 OID 在**一次性隔离目录**检出检查；确需降级须明确写出未覆盖原因与 CI 接管范围（**PoC 必须至少实检一次非 `HEAD` 隔离运行**，禁全降级通过） | `10–45s`（小闭包） |
 | **5. 受保护 CI（平台无关）** | 指定提交 SHA / 提交区间（浅克隆先补齐历史；覆盖合并提交决议差异）+ 独立控制面期望集合 | **CI 裁决输出（平台侧分支保护由使用方所在 CI 平台负责，属 Out of Scope）**：<br>• 禁止无流水线、关键 job 缺失、`allow_failure`（由平台规则保障）<br>• 干净全编译 + 全图 ArchUnit + 真实聚合根 Enforcer + 显式全量 L1<br>• 约定区间 `commit-msg` 与新增提交区间 `Gitleaks`（隔离配置与忽略集）<br>• 禁向不可信构建发放验收凭据<br>• 按需/阶段触发 L2（Phase 2）与 L3（等待下游实测结果） | 分钟级；必选项 `UNCOVERED`/`ERROR` 均阻断 |
 
-### `Stop` 续跑分支防死循环原子记账（仅 PoC B 显式开启时启用）
+### `Stop` 续跑分支说明（已退役）
 
-- 账本外部存放并加锁去重，主键：`repo + worktree + client + session + agent + logical_turn`（结合 `stop_hook_active`、`turn_id`、工具调用去重、内容/错误指纹与 TTL）。
-- 缺可辨识轮次不继续；续跑不得重置计数；无变化、网络失败、超时、客户端拒信立即停止打回；最多 **2 次**，仍未通过明确报未通过；用户中断清理子进程与账本。
+- 原 `Stop` 防死循环外部账本（`internal/hooks/ledger.go`、`lock_*.go`）已移除，`xzhi check --stage=stop` 统一采用只读反馈、零续跑模式；旧配置若设置 `allow_continue: true` 或 `stop_max_retries != 0` 将在配置加载阶段显式报错拒执行，不静默忽略。历史实现保留于 `v0.4.0-rc.2`。
 
 ---
 

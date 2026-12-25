@@ -10,15 +10,15 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
-
-	"xiezhi/internal/hooks"
 )
 
 func TestCLIAgentStagesAlwaysSingleJSONExit0OnBadFlags(t *testing.T) {
 	cases := [][]string{
 		{"check", "--client=claude", "--stage=stop", "--json=bad"},
+		{"check", "--client=claude", "--stage=stop", "--allow-continue=true"},
+		{"check", "--client=claude", "--stage=stop", "--stop-max-retries=1"},
+		{"check", "--client=claude", "--stage=stop", "--ledger-dir=/tmp/l"},
 		{"check", "--stage=post-tool", "--unknown-flag"},
 		{"check", "--stage=post-tool", "extra-pos"},
 		{"check", "--client=codex", "--stage=stop", "--json=false"},
@@ -172,78 +172,6 @@ func TestCLIDoctorManifestAndFixFlags(t *testing.T) {
 	code := run([]string{"fix", "--files=a.java", "--import-order=", "--json"}, strings.NewReader(""), &out, &errBuf)
 	if code != 2 || !strings.Contains(out.String(), `"empty_flag_value"`) {
 		t.Fatalf("empty --import-order expected empty_flag_value/2, got %d: %s", code, out.String())
-	}
-}
-
-func TestLedgerTwoProcessConcurrentFlock(t *testing.T) {
-	if os.Getenv("XZHI_LEDGER_HELPER") == "1" {
-		l, err := hooks.NewLedger(os.Getenv("XZHI_LEDGER_DIR"), os.Getenv("XZHI_LEDGER_REPO"))
-		if err != nil {
-			os.Exit(9)
-		}
-		d := l.EvaluateAndRecord(hooks.ContinueRequest{
-			KeyParts: hooks.LedgerKeyParts{
-				RepoRoot: os.Getenv("XZHI_LEDGER_REPO"), Worktree: os.Getenv("XZHI_LEDGER_REPO"),
-				Client: "claude", SessionID: "sess", AgentID: "agent", LogicalTurn: "turn-1",
-			},
-			EventID:       os.Getenv("XZHI_LEDGER_EV"),
-			ContentFP:     "same-code-fp",
-			ErrorFP:       "err-" + os.Getenv("XZHI_LEDGER_EV"),
-			MaxRetries:    2,
-			Retryable:     true,
-			AttributionOK: true,
-		})
-		if d.Allow {
-			os.Exit(10)
-		}
-		os.Exit(20)
-	}
-
-	ledgerDir := filepath.Join(t.TempDir(), "ledger")
-	repoDir := t.TempDir()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var wg sync.WaitGroup
-	codes := make([]int, 2)
-	for i := 0; i < 2; i++ {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			cmd := exec.Command(exe, "-test.run=TestLedgerTwoProcessConcurrentFlock")
-			cmd.Env = append(os.Environ(),
-				"XZHI_LEDGER_HELPER=1",
-				"XZHI_LEDGER_DIR="+ledgerDir,
-				"XZHI_LEDGER_REPO="+repoDir,
-				"XZHI_LEDGER_EV=ev-"+string(rune('a'+idx)),
-			)
-			err := cmd.Run()
-			if err == nil {
-				codes[idx] = 0
-			} else if ee, ok := err.(*exec.ExitError); ok {
-				codes[idx] = ee.ExitCode()
-			} else {
-				codes[idx] = -1
-			}
-		}(i)
-	}
-	wg.Wait()
-
-	allowed := 0
-	denied := 0
-	for _, c := range codes {
-		if c == 10 {
-			allowed++
-		} else if c == 20 {
-			denied++
-		} else {
-			t.Fatalf("unexpected helper exit code: %v", codes)
-		}
-	}
-	if allowed != 1 || denied != 1 {
-		t.Fatalf("expected exactly 1 allowed and 1 denied under concurrent processes, got codes=%v", codes)
 	}
 }
 
