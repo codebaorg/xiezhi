@@ -542,6 +542,7 @@ func Run(ctx context.Context, o Options) (res Result) {
 	res.ExitCode = 0
 	res.Readiness["git_hooks"] = "READY"
 	if o.Mode == "uninstall" {
+		_ = root.Remove(".xiezhi") // Remove only if completely empty; never touches manual files.
 		res.Status = "removed"
 		res.Readiness["git_hooks"] = "NOT_INSTALLED"
 	} else if res.Candidate != nil {
