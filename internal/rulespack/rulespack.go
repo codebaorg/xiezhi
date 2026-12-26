@@ -661,9 +661,10 @@ func Install(opts InstallOptions) (InstallResult, error) {
 	}
 
 	var unlock func()
+	ownedByInstaller := false
 	if !dryRun {
 		var lockErr error
-		unlock, lockErr = acquireStateLock(rootDir)
+		unlock, ownedByInstaller, lockErr = acquireStateLock(rootDir)
 		if lockErr != nil {
 			return InstallResult{}, lockErr
 		}
@@ -725,7 +726,7 @@ func Install(opts InstallOptions) (InstallResult, error) {
 			Version:            ver,
 			CurrentXzhiVersion: opts.CurrentXzhiVersion,
 			DryRun:             false,
-		}, "switch")
+		}, "switch", !ownedByInstaller)
 		if sErr != nil {
 			return InstallResult{}, sErr
 		}
@@ -820,11 +821,13 @@ func Rollback(opts RollbackOptions) (SwitchResult, error) {
 	if err != nil {
 		return SwitchResult{}, err
 	}
+	ownedByInstaller := false
 	if !opts.DryRun {
-		unlock, lockErr := acquireStateLock(rootDir)
+		unlock, owned, lockErr := acquireStateLock(rootDir)
 		if lockErr != nil {
 			return SwitchResult{}, lockErr
 		}
+		ownedByInstaller = owned
 		defer unlock()
 	}
 	targetVer := opts.Version
@@ -846,48 +849,56 @@ func Rollback(opts RollbackOptions) (SwitchResult, error) {
 		Version:            targetVer,
 		CurrentXzhiVersion: opts.CurrentXzhiVersion,
 		DryRun:             opts.DryRun,
-	}, "rollback")
+	}, "rollback", !ownedByInstaller)
 }
 
-func acquireStateLock(rootDir string) (func(), error) {
+func acquireStateLock(rootDir string) (func(), bool, error) {
 	rfi, err := os.Lstat(rootDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, ErrVersionNotFound
+			return nil, false, ErrVersionNotFound
 		}
-		return nil, ErrPackInvalid
+		return nil, false, ErrPackInvalid
 	}
 	if safeio.IsReparsePoint(rfi) || !rfi.IsDir() {
-		return nil, ErrSymlinkForbidden
+		return nil, false, ErrSymlinkForbidden
 	}
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {
-		return nil, ErrPackInvalid
+		return nil, false, ErrPackInvalid
 	}
 	f, err := safeio.OpenLockFile(rootDir, root, StateLockFileName)
 	_ = root.Close()
 	if err != nil {
 		if safeio.IsSymlinkError(err) {
-			return nil, ErrSymlinkForbidden
+			return nil, false, ErrSymlinkForbidden
 		}
-		return nil, ErrPackInvalid
+		return nil, false, ErrPackInvalid
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		err := safeio.TryLockExclusive(f)
 		if err == nil {
+			// Check installer lock after holding .state.lock so in-flight CLI ops drain
+			// before install snapshots, and queued ops abort once .install.lock is held.
+			owned, cErr := checkInstallLock(rootDir)
+			if cErr != nil {
+				_ = safeio.UnlockFile(f)
+				_ = f.Close()
+				return nil, false, cErr
+			}
 			return func() {
 				_ = safeio.UnlockFile(f)
 				_ = f.Close()
-			}, nil
+			}, owned, nil
 		}
 		if !errors.Is(err, safeio.ErrWouldBlock) {
 			_ = f.Close()
-			return nil, ErrPackInvalid
+			return nil, false, ErrPackInvalid
 		}
 		if !time.Now().Before(deadline) {
 			_ = f.Close()
-			return nil, fmt.Errorf("%w: state_lock_timeout", ErrPackInvalid)
+			return nil, false, fmt.Errorf("%w: state_lock_timeout", ErrPackInvalid)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -901,18 +912,20 @@ func switchVersion(opts SwitchOptions, kind string) (SwitchResult, error) {
 	if err != nil {
 		return SwitchResult{}, err
 	}
+	ownedByInstaller := false
 	if !opts.DryRun {
-		unlock, lockErr := acquireStateLock(rootDir)
+		unlock, owned, lockErr := acquireStateLock(rootDir)
 		if lockErr != nil {
 			return SwitchResult{}, lockErr
 		}
+		ownedByInstaller = owned
 		defer unlock()
 	}
 	opts.Root = rootDir
-	return switchVersionLocked(opts, kind)
+	return switchVersionLocked(opts, kind, !ownedByInstaller)
 }
 
-func switchVersionLocked(opts SwitchOptions, kind string) (SwitchResult, error) {
+func switchVersionLocked(opts SwitchOptions, kind string, syncCombo bool) (SwitchResult, error) {
 	if opts.Root == "" || !ValidVersion(opts.Version) {
 		return SwitchResult{}, ErrPackInvalid
 	}
@@ -980,8 +993,45 @@ func switchVersionLocked(opts SwitchOptions, kind string) (SwitchResult, error) 
 		}, nil
 	}
 
+	var (
+		comboPath string
+		comboTmp  string
+		comboPre  os.FileInfo
+		snap      switchStateSnapshot
+	)
+	if syncCombo {
+		var comboData []byte
+		comboPath, comboData, err = prepareComboActiveSync(rootDir, opts.Version)
+		if err != nil {
+			return SwitchResult{}, err
+		}
+		if comboPath != "" {
+			// Stage combo update before mutating rules pointers so read-only parent dirs fail cleanly.
+			comboTmp, comboPre, err = writeTempFileSynced(comboPath, comboData, ".active.json.tmp-")
+			if err != nil {
+				return SwitchResult{}, err
+			}
+			snap, err = snapshotSwitchState(rootDir)
+			if err != nil {
+				_ = os.Remove(comboTmp)
+				return SwitchResult{}, err
+			}
+		}
+	}
 	if err := commitSwitchState(rootDir, opts.Version, prevVer); err != nil {
+		if comboTmp != "" {
+			_ = os.Remove(comboTmp)
+		}
 		return SwitchResult{}, err
+	}
+	if comboTmp != "" {
+		if err := renameTempReplace(comboTmp, comboPath, comboPre); err != nil {
+			_ = os.Remove(comboTmp)
+			if rbErr := restoreSwitchState(rootDir, snap); rbErr != nil {
+				return SwitchResult{}, fmt.Errorf("%w: combo_commit_and_rollback_failed: %v", err, rbErr)
+			}
+			return SwitchResult{}, err
+		}
 	}
 
 	return SwitchResult{
@@ -994,6 +1044,113 @@ func switchVersionLocked(opts SwitchOptions, kind string) (SwitchResult, error) 
 		ManifestSHA256:  pack.ManifestSHA256,
 		CurrentLink:     currentLink,
 	}, nil
+}
+
+type comboEntry struct {
+	RuntimeVersion string `json:"runtime_version"`
+	RulesVersion   string `json:"rules_version"`
+	RuntimeDir     string `json:"runtime_dir"`
+	RulesDir       string `json:"rules_dir"`
+}
+
+type comboFile struct {
+	SchemaVersion  int         `json:"schema_version"`
+	RuntimeVersion string      `json:"runtime_version"`
+	RulesVersion   string      `json:"rules_version"`
+	RuntimeDir     string      `json:"runtime_dir"`
+	RulesDir       string      `json:"rules_dir"`
+	Previous       *comboEntry `json:"previous,omitempty"`
+}
+
+func validComboEntry(e comboEntry) bool {
+	return ValidVersion(e.RuntimeVersion) &&
+		ValidVersion(e.RulesVersion) &&
+		e.RuntimeDir == "runtime/releases/"+e.RuntimeVersion &&
+		e.RulesDir == "rules/releases/"+e.RulesVersion
+}
+
+func isComboRulesRoot(rootDir string) bool {
+	if filepath.Base(rootDir) == "rules" {
+		return true
+	}
+	rfi, err := os.Lstat(rootDir)
+	if err != nil {
+		return false
+	}
+	cfi, err := os.Lstat(filepath.Join(filepath.Dir(rootDir), "rules"))
+	if err != nil {
+		return false
+	}
+	return os.SameFile(rfi, cfi)
+}
+
+func checkInstallLock(rootDir string) (bool, error) {
+	if !isComboRulesRoot(rootDir) {
+		return false, nil
+	}
+	lockPath := filepath.Join(filepath.Dir(rootDir), ".install.lock")
+	held, tokenPath, err := installLockHeld(lockPath)
+	if err != nil {
+		return false, err
+	}
+	if !held {
+		return false, nil
+	}
+	envToken := os.Getenv("XZHI_INSTALL_LOCK_TOKEN")
+	if envToken != "" && tokenPath != "" {
+		if data, rErr := readRegularFileBounded(tokenPath, 256); rErr == nil {
+			tok := strings.TrimSpace(string(data))
+			if tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(envToken)) == 1 {
+				return true, nil
+			}
+		}
+	}
+	return false, fmt.Errorf("%w: install_lock_held", ErrPackInvalid)
+}
+
+func prepareComboActiveSync(rootDir, targetVer string) (string, []byte, error) {
+	if !isComboRulesRoot(rootDir) {
+		return "", nil, nil
+	}
+	activePath := filepath.Join(filepath.Dir(rootDir), "active.json")
+	data, err := readRegularFileBounded(activePath, MaxStateBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil, nil
+		}
+		return "", nil, err
+	}
+	if err := strictjson.RejectNullKeys(data, nil); err != nil {
+		return "", nil, ErrPackInvalid
+	}
+	var cur comboFile
+	if err := strictjson.UnmarshalStrict(data, strictjson.Options{
+		MaxBytes: MaxStateBytes, MaxDepth: 4, MaxElements: 32,
+	}, &cur); err != nil {
+		return "", nil, ErrPackInvalid
+	}
+	oldEntry := comboEntry{
+		RuntimeVersion: cur.RuntimeVersion,
+		RulesVersion:   cur.RulesVersion,
+		RuntimeDir:     cur.RuntimeDir,
+		RulesDir:       cur.RulesDir,
+	}
+	if cur.SchemaVersion != SchemaVersion || !validComboEntry(oldEntry) {
+		return "", nil, ErrPackInvalid
+	}
+	next := comboFile{
+		SchemaVersion:  SchemaVersion,
+		RuntimeVersion: cur.RuntimeVersion,
+		RulesVersion:   targetVer,
+		RuntimeDir:     cur.RuntimeDir,
+		RulesDir:       "rules/releases/" + targetVer,
+	}
+	if oldEntry.RulesVersion != targetVer {
+		next.Previous = &oldEntry
+	} else if cur.Previous != nil && validComboEntry(*cur.Previous) && *cur.Previous != oldEntry {
+		next.Previous = cur.Previous
+	}
+	return activePath, MarshalJSONBytes(next), nil
 }
 
 // --- Safe archive extraction ---

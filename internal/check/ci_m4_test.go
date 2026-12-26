@@ -479,3 +479,79 @@ func TestBoundArchitectureRequiresLockedDefaultRules(t *testing.T) {
 		t.Fatalf("missing locked rules must fail closed, got %v", err)
 	}
 }
+
+func TestCITimingsSidecarFailurePreservesVerdictAndKeys(t *testing.T) {
+	f := setupCIFixture(t)
+	planPath, _ := writeCIPlanFile(t, []verdict.CheckExpectation{
+		ciExpectation("unimplemented-check", "", true),
+	})
+	dir := t.TempDir()
+	resultsPath := filepath.Join(dir, "results.json")
+	if err := os.Mkdir(resultsPath+".evidence.json", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planPath, ResultsOutPath: resultsPath, RepoPath: f.repo,
+		Runner: &ciStubRunner{},
+	})
+	if out.ExitCode != 3 {
+		t.Fatalf("timings-only sidecar failure must preserve UNCOVERED/3, got %d: %s", out.ExitCode, out.JSON)
+	}
+	// Normal path emits all 8 *_ms keys.
+	resultsOK := filepath.Join(t.TempDir(), "results.json")
+	outOK := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planPath, ResultsOutPath: resultsOK, RepoPath: f.repo,
+		Runner: &ciStubRunner{},
+	})
+	if outOK.ExitCode != 3 {
+		t.Fatalf("expected UNCOVERED/3, got %d: %s", outOK.ExitCode, outOK.JSON)
+	}
+	raw, err := os.ReadFile(resultsOK + ".evidence.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		TimingsMS map[string]int64 `json:"timings_ms"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"manifest_rules_ms", "compile_ms", "discovery_ms", "pmd_ms", "spotless_ms", "archunit_ms", "enforcer_ms", "verdict_write_ms"} {
+		if _, ok := doc.TimingsMS[k]; !ok {
+			t.Errorf("missing timings_ms key %q in %v", k, doc.TimingsMS)
+		}
+	}
+
+	// Mandatory coverage evidence aliasing the plan file must fail closed without overwriting results.json.
+	aliasDir := t.TempDir()
+	aliasResults := filepath.Join(aliasDir, "results.json")
+	aliasPlan := aliasResults + ".evidence.json"
+	if err := os.WriteFile(aliasResults, []byte("sentinel-keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srcPlan, _ := writeCIPlanFile(t, []verdict.CheckExpectation{ciExpectation("archunit", "", true)})
+	planBytes, err := os.ReadFile(srcPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(aliasPlan, planBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	archRunner := &ciStubRunner{fn: func(ctx context.Context, spec executil.Spec) (executil.Result, error) {
+		reportV2 := `{"schema_version":2,"tool":"archunit-runner","status":"PASS","executed_count":5,"rule_coverage":{"package_cycle":5,"domain_forbidden_dependency":4},"violations":[],"missing_shards":[],"reason":"all_rules_passed"}`
+		_ = os.WriteFile(ciArgPrefix(spec.Args, "--report="), []byte(reportV2), 0o600)
+		return executil.Result{ExitCode: 0}, nil
+	}}
+	outAlias := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: aliasPlan, ResultsOutPath: aliasResults, RepoPath: f.repo,
+		JRE21Home: f.jre, ArchUnitJar: f.archJar, ArchUnitConfig: f.archConfig,
+		CompileOK: true, CompileOKSet: true, Runner: archRunner,
+	})
+	if outAlias.ExitCode != 2 || !strings.Contains(string(outAlias.JSON), "results_out_must_not_alias_plan") {
+		t.Fatalf("expected results_out_must_not_alias_plan/2, got %d: %s", outAlias.ExitCode, outAlias.JSON)
+	}
+	kept, err := os.ReadFile(aliasResults)
+	if err != nil || string(kept) != "sentinel-keep\n" {
+		t.Fatalf("existing results.json was overwritten: %q err=%v", kept, err)
+	}
+}

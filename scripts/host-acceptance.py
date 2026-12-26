@@ -235,7 +235,19 @@ def observe_claude_trust(repo, env, accept):
     else:
         print("Decline the project trust prompt in Claude Code and let it exit.", flush=True)
         confirmation, exit_codes = "declined", (0, 1)
-    result = subprocess.run(["claude"], cwd=repo, env=env, timeout=180)
+    saved_tty = None
+    tty_fd = None
+    termios_mod = None
+    if os.name != "nt":
+        import termios as termios_mod
+        tty_fd = sys.stdin.fileno()
+        saved_tty = termios_mod.tcgetattr(tty_fd)
+    try:
+        result = subprocess.run(["claude"], cwd=repo, env=env, timeout=180)
+    finally:
+        # Claude Code can leave ICRNL/ICANON disabled on trust decline exit.
+        if saved_tty is not None:
+            termios_mod.tcsetattr(tty_fd, termios_mod.TCSADRAIN, saved_tty)
     if result.returncode not in exit_codes:
         raise ValueError("claude_interactive_trust_failed")
     if input(f"Type {confirmation} if you observed the prompt and selected that answer: ") != confirmation:

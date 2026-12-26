@@ -143,15 +143,8 @@ func commitSwitchState(rootDir, targetVer, prevVer string) error {
 		return ErrPackInvalid
 	}
 
-	// Record previous version only when moving to a different version so repeated
-	// switch(X -> X) does not erase the real rollback target.
-	if prevVer != "" && prevVer != targetVer {
-		if err := writePreviousVersion(rootDir, prevVer); err != nil {
-			return err
-		}
-	}
-
-	// Atomically swap <root>/current using a relative symlink target inside <root>.
+	// Stage new symlink before touching .previous, and snapshot .previous so a failed
+	// rename (e.g., immutable current symlink) restores .previous cleanly.
 	relTarget := filepath.Join(ReleasesDirName, targetVer)
 	tmpLink, err := tempLinkName(rootDir)
 	if err != nil {
@@ -160,8 +153,37 @@ func commitSwitchState(rootDir, targetVer, prevVer string) error {
 	if err := os.Symlink(relTarget, tmpLink); err != nil {
 		return ErrPackInvalid
 	}
+	prevChanged := false
+	hadPrev := false
+	var prevData []byte
+	prevPath := filepath.Join(rootDir, PreviousFileName)
+	if prevVer != "" && prevVer != targetVer {
+		if d, pErr := readRegularFileBounded(prevPath, 256); pErr == nil {
+			hadPrev = true
+			prevData = d
+		} else if !errors.Is(pErr, os.ErrNotExist) {
+			_ = os.Remove(tmpLink)
+			return pErr
+		}
+		if err := writePreviousVersion(rootDir, prevVer); err != nil {
+			_ = os.Remove(tmpLink)
+			return err
+		}
+		prevChanged = true
+	}
 	if err := os.Rename(tmpLink, currentLink); err != nil {
 		_ = os.Remove(tmpLink)
+		if prevChanged {
+			var rbErr error
+			if hadPrev {
+				rbErr = writeFileAtomic(prevPath, prevData, ".previous-restore-")
+			} else if rErr := os.Remove(prevPath); rErr != nil && !errors.Is(rErr, os.ErrNotExist) {
+				rbErr = rErr
+			}
+			if rbErr != nil {
+				return errors.Join(ErrPackInvalid, rbErr)
+			}
+		}
 		return ErrPackInvalid
 	}
 	return nil
@@ -211,4 +233,132 @@ func tempLinkName(dir string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, ".current-tmp-"+hex.EncodeToString(b[:])), nil
+}
+
+func installLockHeld(lockPath string) (bool, string, error) {
+	lfi, err := os.Lstat(lockPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, "", nil
+	}
+	if err != nil {
+		return true, "", ErrPackInvalid
+	}
+	if safeio.IsReparsePoint(lfi) {
+		return true, "", ErrSymlinkForbidden
+	}
+	if lfi.IsDir() {
+		return true, filepath.Join(lockPath, "token"), nil
+	}
+	return true, lockPath, nil
+}
+
+type switchStateSnapshot struct {
+	hadCurrent bool
+	currentRef string
+	hadPrev    bool
+	prevData   []byte
+}
+
+func snapshotSwitchState(rootDir string) (switchStateSnapshot, error) {
+	var snap switchStateSnapshot
+	cur := filepath.Join(rootDir, CurrentLinkName)
+	if lfi, err := os.Lstat(cur); err == nil {
+		if lfi.Mode()&os.ModeSymlink == 0 {
+			return snap, ErrSymlinkForbidden
+		}
+		target, rErr := os.Readlink(cur)
+		if rErr != nil {
+			return snap, ErrPackInvalid
+		}
+		snap.hadCurrent = true
+		snap.currentRef = target
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return snap, ErrPackInvalid
+	}
+	prevPath := filepath.Join(rootDir, PreviousFileName)
+	data, err := readRegularFileBounded(prevPath, 256)
+	if err == nil {
+		snap.hadPrev = true
+		snap.prevData = data
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return snap, err
+	}
+	return snap, nil
+}
+
+func restoreSwitchState(rootDir string, snap switchStateSnapshot) error {
+	var firstErr error
+	cur := filepath.Join(rootDir, CurrentLinkName)
+	if snap.hadCurrent {
+		tmpLink, err := tempLinkName(rootDir)
+		if err != nil {
+			firstErr = err
+		} else if err := os.Symlink(snap.currentRef, tmpLink); err != nil {
+			firstErr = err
+		} else if err := os.Rename(tmpLink, cur); err != nil {
+			_ = os.Remove(tmpLink)
+			firstErr = err
+		}
+	} else if err := os.Remove(cur); err != nil && !errors.Is(err, os.ErrNotExist) {
+		firstErr = err
+	}
+	prevPath := filepath.Join(rootDir, PreviousFileName)
+	if snap.hadPrev {
+		if err := writeFileAtomic(prevPath, snap.prevData, ".previous-restore-"); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	} else if err := os.Remove(prevPath); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+func writeTempFileSynced(dstPath string, data []byte, tmpPrefix string) (string, os.FileInfo, error) {
+	if lfi, lErr := os.Lstat(dstPath); lErr == nil {
+		if safeio.IsReparsePoint(lfi) || !lfi.Mode().IsRegular() {
+			return "", nil, ErrSymlinkForbidden
+		}
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		return "", nil, ErrPackInvalid
+	}
+	var rnd [8]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", nil, ErrPackInvalid
+	}
+	tmpPath := filepath.Join(filepath.Dir(dstPath), tmpPrefix+hex.EncodeToString(rnd[:]))
+	f, err := safeio.OpenExclusiveCreate(tmpPath, 0o600)
+	if err != nil {
+		return "", nil, ErrPackInvalid
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return "", nil, ErrPackInvalid
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return "", nil, ErrPackInvalid
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", nil, ErrPackInvalid
+	}
+	return tmpPath, nil, nil
+}
+
+func renameTempReplace(tmpPath, dstPath string, _ os.FileInfo) error {
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return ErrPackInvalid
+	}
+	return nil
+}
+
+func writeFileAtomic(dstPath string, data []byte, tmpPrefix string) error {
+	tmpPath, preFI, err := writeTempFileSynced(dstPath, data, tmpPrefix)
+	if err != nil {
+		return err
+	}
+	return renameTempReplace(tmpPath, dstPath, preFI)
 }

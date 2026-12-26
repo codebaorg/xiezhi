@@ -2,15 +2,20 @@
 """Materialize only digest-locked Git tools and licenses into a runtime stage."""
 import argparse
 import hashlib
+import http.client
 import io
 import json
 from pathlib import Path
+import random
 import stat
 import tarfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 
 MAX_BYTES = 160 << 20
+RETRYABLE_HTTP = frozenset({429, 502, 503, 504})
 
 
 def verify(data, digest):
@@ -19,11 +24,36 @@ def verify(data, digest):
     return data
 
 
+def _retry_delay(exc, attempt):
+    if isinstance(exc, urllib.error.HTTPError) and exc.headers:
+        ra = exc.headers.get("Retry-After", "").strip()
+        if ra.isascii() and ra.isdigit():
+            return min(float(ra), 10.0)
+    return min(float(2 ** attempt) + random.uniform(0.0, 0.5), 10.0)
+
+
 def fetch(url, digest):
     if not url.startswith("https://"):
         raise ValueError("https_required")
-    with urllib.request.urlopen(url, timeout=60) as response:
-        data = response.read(MAX_BYTES + 1)
+    last_err = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                data = response.read(MAX_BYTES + 1)
+            break
+        except urllib.error.HTTPError as exc:
+            last_err = exc
+            if exc.code not in RETRYABLE_HTTP or attempt == 2:
+                raise
+            time.sleep(_retry_delay(exc, attempt))
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError, http.client.IncompleteRead) as exc:
+            last_err = exc
+            # Do not retry TLS verification errors.
+            if "CERTIFICATE_VERIFY_FAILED" in str(exc) or attempt == 2:
+                raise
+            time.sleep(_retry_delay(exc, attempt))
+    else:
+        raise last_err
     if len(data) > MAX_BYTES:
         raise ValueError("download_too_large")
     return verify(data, digest)

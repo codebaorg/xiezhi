@@ -109,16 +109,36 @@ jobs:
           set -eu
           git switch -c "chore/defaults-$STABLE_TAG"
           python - <<'PY'
-          import os,re
+          import json, os, re
           from pathlib import Path
-          version=os.environ['STABLE_TAG'][1:]
-          current=re.search(r'XZHI_VERSION:-([^}]+)',Path('scripts/install.sh').read_text()).group(1)
-          old_rules=re.search(r'XZHI_RULES_VERSION:-([^}]+)',Path('scripts/install.sh').read_text()).group(1)
-          new_rules=os.environ['RULES_TAG'][1:]
-          for name in ('scripts/install.sh','scripts/install.ps1','README.md','.github/workflows/windows-rules-smoke.yml'):
-              p=Path(name); p.write_text(p.read_text().replace(current,version).replace(old_rules,new_rules))
+          version = os.environ['STABLE_TAG'][1:]
+          new_rules = os.environ['RULES_TAG'][1:]
+          cm_path = Path('scripts/compat-manifest.json')
+          cm = json.loads(cm_path.read_text(encoding='utf-8'))
+          current = cm['runtime_version']
+          old_rules = cm['rules_version']
+          cm['runtime_version'] = version
+          cm['rules_version'] = new_rules
+          cm['runtime_base_url'] = f'https://github.com/codebaorg/xiezhi/releases/download/v{version}'
+          cm['rules_base_url'] = f'https://github.com/codebaorg/xzhi-rules/releases/download/v{new_rules}'
+          if 'runtime_sha256' in cm:
+              digests = json.loads(Path('artifact-digests.json').read_text(encoding='utf-8'))
+              expected = ('darwin-arm64', 'linux-amd64', 'linux-arm64', 'windows-amd64')
+              if set(digests) != set(expected) or any(not re.fullmatch(r'[0-9a-f]{64}', digests[k]) for k in expected):
+                  raise SystemExit('invalid artifact-digests.json')
+              cm['runtime_sha256'] = {k: digests[k] for k in expected}
+          if 'rules_sha256' in cm:
+              rules_sha_file = Path('rules-dist') / f'xzhi-rules-{new_rules}.tar.gz.sha256'
+              rules_archive_sha = rules_sha_file.read_text(encoding='utf-8').split()[0]
+              if not re.fullmatch(r'[0-9a-f]{64}', rules_archive_sha):
+                  raise SystemExit('invalid rules archive sha256')
+              cm['rules_sha256'] = rules_archive_sha
+          cm_path.write_text(json.dumps(cm, indent=2) + '\n', encoding='utf-8')
+          for name in ('scripts/install.sh', 'scripts/install.ps1', 'README.md', '.github/workflows/windows-rules-smoke.yml'):
+              p = Path(name)
+              p.write_text(p.read_text(encoding='utf-8').replace(current, version).replace(old_rules, new_rules), encoding='utf-8')
           PY
-          git add scripts/install.sh scripts/install.ps1 README.md .github/workflows/windows-rules-smoke.yml
+          git add scripts/compat-manifest.json scripts/install.sh scripts/install.ps1 README.md .github/workflows/windows-rules-smoke.yml
           if git diff --cached --quiet; then exit 0; fi
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "chore(release): update stable runtime defaults"
           git push origin HEAD

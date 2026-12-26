@@ -117,51 +117,111 @@ func commitSwitchState(rootDir, targetVer, _ string) error {
 	return writeStateFileAtomic(rootDir, next)
 }
 
+func installLockHeld(lockPath string) (bool, string, error) {
+	lfi, err := os.Lstat(lockPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, "", nil
+	}
+	if err != nil {
+		return true, "", ErrPackInvalid
+	}
+	if safeio.IsReparsePoint(lfi) {
+		return true, "", ErrSymlinkForbidden
+	}
+	if lfi.IsDir() {
+		return true, filepath.Join(lockPath, "token"), nil
+	}
+	f, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	if err == nil {
+		_ = f.Close()
+		return false, "", nil
+	}
+	if errors.Is(err, errSharingViolation) {
+		return true, lockPath, nil
+	}
+	return true, "", ErrPackInvalid
+}
+
 func writeStateFileAtomic(rootDir string, st stateFile) error {
 	data, err := marshalStateJSON(st)
 	if err != nil {
 		return ErrPackInvalid
 	}
-	statePath := filepath.Join(rootDir, StateFileName)
+	return writeFileAtomic(filepath.Join(rootDir, StateFileName), data, ".state-tmp-")
+}
+
+type switchStateSnapshot struct {
+	hadState bool
+	data     []byte
+}
+
+func snapshotSwitchState(rootDir string) (switchStateSnapshot, error) {
+	var snap switchStateSnapshot
+	p := filepath.Join(rootDir, StateFileName)
+	data, err := readRegularFileBounded(p, MaxStateBytes)
+	if err == nil {
+		snap.hadState = true
+		snap.data = data
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return snap, err
+	}
+	return snap, nil
+}
+
+func restoreSwitchState(rootDir string, snap switchStateSnapshot) error {
+	p := filepath.Join(rootDir, StateFileName)
+	if snap.hadState {
+		return writeFileAtomic(p, snap.data, ".state-restore-")
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func writeTempFileSynced(dstPath string, data []byte, tmpPrefix string) (string, os.FileInfo, error) {
 	var preFI os.FileInfo
-	if lfi, lErr := os.Lstat(statePath); lErr == nil {
+	if lfi, lErr := os.Lstat(dstPath); lErr == nil {
 		if safeio.IsReparsePoint(lfi) || !lfi.Mode().IsRegular() {
-			return ErrSymlinkForbidden
+			return "", nil, ErrSymlinkForbidden
 		}
 		preFI = lfi
 	} else if !errors.Is(lErr, os.ErrNotExist) {
-		return ErrPackInvalid
+		return "", nil, ErrPackInvalid
 	}
 
 	var rnd [8]byte
 	if _, err := rand.Read(rnd[:]); err != nil {
-		return ErrPackInvalid
+		return "", nil, ErrPackInvalid
 	}
-	tmpPath := filepath.Join(rootDir, ".state-tmp-"+hex.EncodeToString(rnd[:]))
+	tmpPath := filepath.Join(filepath.Dir(dstPath), tmpPrefix+hex.EncodeToString(rnd[:]))
 	f, err := safeio.OpenExclusiveCreate(tmpPath, 0o600)
 	if err != nil {
-		return ErrPackInvalid
+		return "", nil, ErrPackInvalid
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
-		return ErrPackInvalid
+		return "", nil, ErrPackInvalid
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
-		return ErrPackInvalid
+		return "", nil, ErrPackInvalid
 	}
 	if err := f.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return ErrPackInvalid
+		return "", nil, ErrPackInvalid
 	}
+	return tmpPath, preFI, nil
+}
 
+func renameTempReplace(tmpPath, dstPath string, preFI os.FileInfo) error {
 	for attempt := 0; attempt < maxRenameRetries; attempt++ {
 		if attempt > 0 || preFI == nil {
 			// Re-verify target state before rename/retry: never overwrite a file
 			// that appeared when preFI == nil or was replaced by a different object.
-			curFI, cErr := os.Lstat(statePath)
+			curFI, cErr := os.Lstat(dstPath)
 			if cErr == nil {
 				if safeio.IsReparsePoint(curFI) || !curFI.Mode().IsRegular() {
 					_ = os.Remove(tmpPath)
@@ -176,7 +236,7 @@ func writeStateFileAtomic(rootDir string, st stateFile) error {
 				return ErrPackInvalid
 			}
 		}
-		rErr := os.Rename(tmpPath, statePath)
+		rErr := os.Rename(tmpPath, dstPath)
 		if rErr == nil {
 			return nil
 		}
@@ -187,4 +247,12 @@ func writeStateFileAtomic(rootDir string, st stateFile) error {
 	}
 	_ = os.Remove(tmpPath)
 	return ErrPackInvalid
+}
+
+func writeFileAtomic(dstPath string, data []byte, tmpPrefix string) error {
+	tmpPath, preFI, err := writeTempFileSynced(dstPath, data, tmpPrefix)
+	if err != nil {
+		return err
+	}
+	return renameTempReplace(tmpPath, dstPath, preFI)
 }

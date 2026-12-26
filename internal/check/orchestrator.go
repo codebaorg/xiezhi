@@ -724,74 +724,91 @@ func runPrePush(ctx context.Context, opts Options) Outcome {
 	return statusOutcome(overall, "pre-push", "inspected", details)
 }
 
-func safeWriteResultFile(planFI os.FileInfo, planPath, outPath string, data []byte) error {
+func validateResultOutputPath(planFI os.FileInfo, planPath, outPath string) (string, string, error) {
 	absPlan, err := filepath.Abs(planPath)
 	if err != nil {
-		return errors.New("invalid_plan_path")
+		return "", "", errors.New("invalid_plan_path")
 	}
 	absOut, err := filepath.Abs(outPath)
 	if err != nil {
-		return errors.New("invalid_results_out_path")
+		return "", "", errors.New("invalid_results_out_path")
 	}
 	if absPlan == absOut {
-		return errors.New("results_out_must_not_alias_plan")
+		return "", "", errors.New("results_out_must_not_alias_plan")
 	}
 	// Resolve symlinks on BOTH parent directories to catch parent-dir symlink aliases (link/plan == real/plan)!
 	realOutDir, err := filepath.EvalSymlinks(filepath.Dir(absOut))
 	if err != nil {
-		return errors.New("results_out_dir_invalid")
+		return "", "", errors.New("results_out_dir_invalid")
 	}
 	if realPlanDir, pErr := filepath.EvalSymlinks(filepath.Dir(absPlan)); pErr == nil {
 		if filepath.Join(realOutDir, filepath.Base(absOut)) == filepath.Join(realPlanDir, filepath.Base(absPlan)) {
-			return errors.New("results_out_must_not_alias_plan")
+			return "", "", errors.New("results_out_must_not_alias_plan")
 		}
 	}
 	realOutPath := filepath.Join(realOutDir, filepath.Base(absOut))
 
 	if lfi, lErr := os.Lstat(realOutPath); lErr == nil {
 		if lfi.Mode()&os.ModeSymlink != 0 {
-			return errors.New("results_out_symlink_forbidden")
+			return "", "", errors.New("results_out_symlink_forbidden")
 		}
 		if !lfi.Mode().IsRegular() {
-			return errors.New("results_out_not_regular_file")
+			return "", "", errors.New("results_out_not_regular_file")
 		}
 		if os.SameFile(planFI, lfi) {
-			return errors.New("results_out_must_not_alias_plan")
+			return "", "", errors.New("results_out_must_not_alias_plan")
 		}
 	} else if !errors.Is(lErr, os.ErrNotExist) {
-		return errors.New("results_out_stat_failed")
+		return "", "", errors.New("results_out_stat_failed")
 	}
+	return realOutDir, realOutPath, nil
+}
 
+func stageResultFile(planFI os.FileInfo, planPath, outPath string, data []byte) (tmpName, realOutPath string, err error) {
+	realOutDir, realOutPath, err := validateResultOutputPath(planFI, planPath, outPath)
+	if err != nil {
+		return "", "", err
+	}
 	tmp, err := os.CreateTemp(realOutDir, ".xzhi-res-*")
 	if err != nil {
-		return errors.New("results_out_create_temp_failed")
+		return "", "", errors.New("results_out_create_temp_failed")
 	}
-	tmpName := tmp.Name()
+	staged := tmp.Name()
+	tmpName = staged
 	cleanup := true
 	defer func() {
 		if cleanup {
-			_ = os.Remove(tmpName)
+			_ = os.Remove(staged)
 		}
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return errors.New("results_out_chmod_failed")
+		return "", "", errors.New("results_out_chmod_failed")
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return errors.New("results_out_write_failed")
+		return "", "", errors.New("results_out_write_failed")
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return errors.New("results_out_sync_failed")
+		return "", "", errors.New("results_out_sync_failed")
 	}
 	if err := tmp.Close(); err != nil {
-		return errors.New("results_out_close_failed")
-	}
-	if err := os.Rename(tmpName, realOutPath); err != nil {
-		return errors.New("results_out_rename_failed")
+		return "", "", errors.New("results_out_close_failed")
 	}
 	cleanup = false
+	return tmpName, realOutPath, nil
+}
+
+func safeWriteResultFile(planFI os.FileInfo, planPath, outPath string, data []byte) error {
+	tmpName, realOutPath, err := stageResultFile(planFI, planPath, outPath, data)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, realOutPath); err != nil {
+		_ = os.Remove(tmpName)
+		return errors.New("results_out_rename_failed")
+	}
 	return nil
 }
 
