@@ -30,7 +30,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
+	"sync"
 
 	"xiezhi/internal/rulespack"
 	xzruntime "xiezhi/internal/runtime"
@@ -109,36 +111,62 @@ func resolveAndLaunch(exePath string, args, env []string, stdin io.Reader, stdou
 		return fail(stderr, err.Error())
 	}
 
-	for name, entry := range m.Tools {
-		if name == "xzhi" {
-			continue
+	// Verify all remaining manifest tools in parallel (preserving release tamper checks
+	// while overlapping SHA-256 I/O across multi-core hosts) with deterministic error order.
+	names := make([]string, 0, len(m.Tools))
+	for name := range m.Tools {
+		if name != "xzhi" {
+			names = append(names, name)
 		}
-		localPath, rErr := resolveToolLocalPath(bundleDir, entry.Path, false)
-		if rErr != nil {
-			return fail(stderr, name+"_path_invalid")
-		}
-		allowJar := strings.EqualFold(filepath.Ext(localPath), ".jar")
-		if err := verifyLocalTool(name, entry, localPath, allowJar); err != nil {
-			return fail(stderr, err.Error())
+	}
+	sort.Strings(names)
+	errs := make([]error, len(names))
+	var wg sync.WaitGroup
+	for i, name := range names {
+		entry := m.Tools[name]
+		wg.Add(1)
+		go func(idx int, n string, e xzruntime.ToolEntry) {
+			defer wg.Done()
+			localPath, rErr := resolveToolLocalPath(bundleDir, e.Path, false)
+			if rErr != nil {
+				errs[idx] = fmt.Errorf("%s_path_invalid", n)
+				return
+			}
+			allowJar := strings.EqualFold(filepath.Ext(localPath), ".jar")
+			errs[idx] = verifyLocalTool(n, e, localPath, allowJar)
+		}(i, name, entry)
+	}
+	wg.Wait()
+	for _, vErr := range errs {
+		if vErr != nil {
+			return fail(stderr, vErr.Error())
 		}
 	}
 
-	rulesCurrent, hasRulesCurrentEnv := lookupEnv(env, "XZHI_RULES_CURRENT")
-	if hasRulesCurrentEnv && rulesCurrent == "" {
-		return fail(stderr, "rules_current_empty")
-	}
-	boundRulesPack, hasRulesPackEnv := lookupEnv(env, rulespack.EnvRulesPack)
-	if hasRulesPackEnv && boundRulesPack == "" {
-		return fail(stderr, "empty_rules_pack_env")
-	}
+	isUninstall := isUninstallCommand(args)
 	var envUpdates []string
-	if !hasRulesPackEnv && hasRulesCurrentEnv {
-		resolvedRules, rErr := resolveControlledEnvDir(rulesCurrent, "rules_current")
-		if rErr != nil {
-			return fail(stderr, rErr.Error())
+	var boundRulesPack string
+	if isUninstall {
+		// Uninstall needs no rules pack; ignore stale/empty profile rules env vars.
+		env = filterEnvKeys(env, "XZHI_RULES_CURRENT", rulespack.EnvRulesPack)
+	} else {
+		rulesCurrent, hasRulesCurrentEnv := lookupEnv(env, "XZHI_RULES_CURRENT")
+		if hasRulesCurrentEnv && rulesCurrent == "" {
+			return fail(stderr, "rules_current_empty")
 		}
-		boundRulesPack = resolvedRules
-		envUpdates = append(envUpdates, rulespack.EnvRulesPack+"="+resolvedRules)
+		var hasRulesPackEnv bool
+		boundRulesPack, hasRulesPackEnv = lookupEnv(env, rulespack.EnvRulesPack)
+		if hasRulesPackEnv && boundRulesPack == "" {
+			return fail(stderr, "empty_rules_pack_env")
+		}
+		if !hasRulesPackEnv && hasRulesCurrentEnv {
+			resolvedRules, rErr := resolveControlledEnvDir(rulesCurrent, "rules_current")
+			if rErr != nil {
+				return fail(stderr, rErr.Error())
+			}
+			boundRulesPack = resolvedRules
+			envUpdates = append(envUpdates, rulespack.EnvRulesPack+"="+resolvedRules)
+		}
 	}
 	if err := validateCLIOverrides(args, manifestPath, boundRulesPack); err != nil {
 		return fail(stderr, err.Error())
@@ -278,6 +306,48 @@ func validateCLIOverrides(args []string, boundManifest, boundRulesPack string) e
 		}
 	}
 	return nil
+}
+
+func isUninstallCommand(args []string) bool {
+	if len(args) == 0 || (args[0] != "setup" && args[0] != "sync") {
+		return false
+	}
+	for _, a := range args[1:] {
+		if a == "--" {
+			break
+		}
+		if a == "--uninstall" || a == "-uninstall" {
+			return true
+		}
+	}
+	return false
+}
+
+func filterEnvKeys(env []string, keys ...string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			out = append(out, entry)
+			continue
+		}
+		drop := false
+		for _, bad := range keys {
+			if runtime.GOOS == "windows" {
+				if strings.EqualFold(k, bad) {
+					drop = true
+					break
+				}
+			} else if k == bad {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 func lookupEnv(env []string, key string) (string, bool) {

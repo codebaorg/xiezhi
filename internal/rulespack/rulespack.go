@@ -62,19 +62,18 @@ const (
 	RelPMDRuleset     = "pmd/ruleset.xml"
 	RelFormatterXML   = "spotless/eclipse-formatter.xml"
 	RelArchUnitConfig = "archunit/default-rules.json"
-	RelAgentsBlock    = "sync/AGENTS.block.md"
-	RelMCPCatalog     = "mcp/catalog.json"
 )
 
 var (
 	controlledDirs = map[string]bool{
-		"gitleaks": true,
-		"pmd":      true,
-		"spotless": true,
-		"archunit": true,
-		"sync":     true,
-		"skills":   true,
-		"mcp":      true,
+		".rulesync": true,
+		"gitleaks":  true,
+		"pmd":       true,
+		"spotless":  true,
+		"archunit":  true,
+		"sync":      true,
+		"skills":    true,
+		"mcp":       true,
 	}
 
 	ErrPackInvalid         = errors.New("rules_pack_invalid")
@@ -234,18 +233,6 @@ func (p Pack) FormatterXMLPath() string {
 // ArchUnitConfigPath returns the verified archunit/default-rules.json path if present.
 func (p Pack) ArchUnitConfigPath() string {
 	path, _ := p.FilePath(RelArchUnitConfig)
-	return path
-}
-
-// AgentsBlockPath returns the verified sync/AGENTS.block.md path if present.
-func (p Pack) AgentsBlockPath() string {
-	path, _ := p.FilePath(RelAgentsBlock)
-	return path
-}
-
-// MCPCatalogPath returns the verified mcp/catalog.json path if present.
-func (p Pack) MCPCatalogPath() string {
-	path, _ := p.FilePath(RelMCPCatalog)
 	return path
 }
 

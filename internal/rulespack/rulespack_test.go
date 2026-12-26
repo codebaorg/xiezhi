@@ -138,7 +138,8 @@ func defaultRuleFiles(tag string) map[string][]byte {
 		RelPMDRuleset:     []byte("<ruleset name=\"" + tag + "\"/>\n"),
 		RelFormatterXML:   []byte("<profiles version=\"21\"/>\n"),
 		RelArchUnitConfig: []byte("{\"schema_version\":1,\"check_cycles\":true}\n"),
-		RelAgentsBlock:    []byte("<!-- " + tag + " -->\n"),
+		"rulesync.jsonc":  []byte("{\"targets\":{\"claudecode\":{\"rules\":true}}}\n"),
+		".rulesync/rules/overview.md": []byte("<!-- " + tag + " -->\n"),
 	}
 }
 
@@ -153,7 +154,7 @@ func TestVerifySuccessAndTamperCases(t *testing.T) {
 	if pack.Manifest.RulesVersion != "2026.12.1" {
 		t.Fatalf("unexpected version: %s", pack.Manifest.RulesVersion)
 	}
-	if pack.PMDRulesetPath() == "" || pack.FormatterXMLPath() == "" || pack.ArchUnitConfigPath() == "" || pack.AgentsBlockPath() == "" {
+	if pack.PMDRulesetPath() == "" || pack.FormatterXMLPath() == "" || pack.ArchUnitConfigPath() == "" {
 		t.Fatalf("expected resolved asset paths: %+v", pack)
 	}
 
@@ -393,7 +394,8 @@ func TestInstallRejectsTarSlipAndBadArchiveSHA(t *testing.T) {
 				{name: RelPMDRuleset, body: files[RelPMDRuleset]},
 				{name: RelFormatterXML, body: files[RelFormatterXML]},
 				{name: RelArchUnitConfig, body: files[RelArchUnitConfig]},
-				{name: RelAgentsBlock, body: files[RelAgentsBlock]},
+				{name: "rulesync.jsonc", body: files["rulesync.jsonc"]},
+				{name: ".rulesync/rules/overview.md", body: files[".rulesync/rules/overview.md"]},
 				{name: "extra/sneaky.txt", body: []byte("sneaky")},
 			},
 			wantErr: ErrPackInvalid,

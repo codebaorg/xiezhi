@@ -664,17 +664,17 @@ func cmdSync(args []string, ctx context.Context, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 
 	var repoFlag, sourceFlag, clientFlag, targetsFlag, manifestFlag, rsBinFlag, rsSHAFlag multiOnceFlag
-	fs.Var(&repoFlag, "repo", "target repository path (default current directory; resolved to real git root)")
+	fs.Var(&repoFlag, "repo", "target repository path (default current directory; resolved to real git root when inside Git)")
 	fs.Var(&sourceFlag, "source", "controlled xzhi-rules checkout or unpacked rules pack directory containing rulesync.jsonc")
 	fs.Var(&clientFlag, "client", "target client alias: claude|codex|all (default all)")
-	fs.Var(&targetsFlag, "targets", "comma-separated rulesync target names (e.g. claudecode,codexcli,antigravity-cli)")
+	fs.Var(&targetsFlag, "targets", "comma-separated rulesync target names (preserves source feature disables)")
 	fs.Var(&manifestFlag, "manifest", "explicit trusted manifest.json path providing rulesync")
-	fs.Var(&rsBinFlag, "rulesync-bin", "explicit absolute rulesync binary path override")
-	fs.Var(&rsSHAFlag, "rulesync-sha256", "expected lowercase SHA-256 for --rulesync-bin")
+	fs.Var(&rsBinFlag, "rulesync-bin", "explicit absolute rulesync binary path override (requires --rulesync-sha256)")
+	fs.Var(&rsSHAFlag, "rulesync-sha256", "expected lowercase SHA-256 for --rulesync-bin (required with --rulesync-bin)")
 	dryRun := fs.Bool("dry-run", false, "preview planned changes without writing (default mode)")
-	apply := fs.Bool("apply", false, "apply sync via rulesync with pre-adoption backups for un-fenced AGENTS.md/CLAUDE.md/.mcp.json")
+	apply := fs.Bool("apply", false, "apply sync via rulesync with isolated staging and out-of-tree backups")
 	chk := fs.Bool("check", false, "drift detection: exit 0 consistent, 1 drift, 2 error")
-	uninstall := fs.Bool("uninstall", false, "remove rulesync-managed outputs via controlled retire.jsonc")
+	uninstall := fs.Bool("uninstall", false, "remove only sync-owned outputs recorded in ownership state")
 	jsonOut := fs.Bool("json", false, "output JSON")
 
 	if err := fs.Parse(args); err != nil {
@@ -758,7 +758,6 @@ func cmdSync(args []string, ctx context.Context, stdout, stderr io.Writer) int {
 		ManifestPath:   manifestFlag.val,
 		RulesyncBin:    rsBinFlag.val,
 		RulesyncSHA256: rsSHAFlag.val,
-		XzhiVersion:    Version,
 	})
 	if *jsonOut {
 		_, _ = stdout.Write(res.JSON())

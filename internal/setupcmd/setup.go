@@ -212,7 +212,7 @@ func Run(ctx context.Context, o Options) (res Result) {
 	for _, event := range events {
 		managedPaths = append(managedPaths, ".git/hooks/"+event)
 	}
-	managedPaths = append(managedPaths, StatePath)
+	managedPaths = append(managedPaths, synccmd.StatePath, StatePath)
 	snapshots, err := capture(root, managedPaths)
 	if err != nil {
 		return fail("setup_snapshot_failed")
@@ -314,21 +314,20 @@ func Run(ctx context.Context, o Options) (res Result) {
 		o.Client = old.Client
 	}
 	initOpts := initcmd.Options{Repo: repo, Mode: initcmd.ModeApply, PlanOnly: true, Client: o.Client, XzhiBin: o.Launcher, ConfigPath: filepath.Join(repo, initcmd.ConfigYAMLRel), GitleaksBin: o.GitleaksBin, GitleaksSHA256: o.GitleaksSHA256, GitleaksConfig: o.GitleaksConfig, GitleaksIgnore: o.GitleaksIgnore}
-	syncOpts := synccmd.Options{Repo: repo, Source: o.RulesPack, Client: synccmd.Client(o.Client), Mode: synccmd.ModeApply, PlanOnly: true, ManifestPath: o.Manifest, XzhiVersion: o.Version}
+	syncOpts := synccmd.Options{Repo: repo, Source: o.RulesPack, Client: synccmd.Client(o.Client), Mode: synccmd.ModeApply, ManifestPath: o.Manifest}
 	if o.Mode == "uninstall" {
 		initOpts.Mode = initcmd.ModeUninstall
 		syncOpts.Mode = synccmd.ModeUninstall
 		syncOpts.Source = ""
-		if old.Manifest != "" {
-			syncOpts.ManifestPath = old.Manifest
-		}
 	}
 	ir := initcmd.Run(initOpts)
 	res.Init = &ir
 	if ir.ExitCode != 0 || len(ir.Conflicts) > 0 {
 		return fail("init_preflight_failed")
 	}
-	sr := synccmd.Run(ctx, syncOpts)
+	// Plan sync once and reuse the exact validated plan during commit (avoids running rulesync twice).
+	syncPlan := synccmd.PlanSync(ctx, syncOpts)
+	sr := syncPlan.Result
 	res.Sync = &sr
 	if sr.ExitCode != 0 || len(sr.Conflicts) > 0 {
 		return fail("sync_preflight_failed")
@@ -488,8 +487,7 @@ func Run(ctx context.Context, o Options) (res Result) {
 	if ir.ExitCode != 0 {
 		return fail("init_apply_failed")
 	}
-	syncOpts.PlanOnly = false
-	sr = synccmd.Run(ctx, syncOpts)
+	sr = syncPlan.Commit(mutate)
 	res.Sync = &sr
 	if sr.ExitCode != 0 {
 		return fail("sync_apply_failed")
@@ -523,6 +521,7 @@ func Run(ctx context.Context, o Options) (res Result) {
 		}
 	}
 	success = true
+	syncPlan.CleanupEmptyDirs()
 	res.Status = "ready"
 	res.ExitCode = 0
 	res.Readiness["git_hooks"] = "READY"

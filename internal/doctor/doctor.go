@@ -79,24 +79,24 @@ func RunWithOptions(ctx context.Context, runner executil.Runner, opts Options) R
 	for _, s := range specs {
 		tools = append(tools, probeTool(ctx, runner, s))
 	}
-	manifestCheck, manifest := probeManifest(opts.ManifestPath)
+	manifestCheck, manifest, toolErrs := probeManifest(opts.ManifestPath)
 	if manifest != nil {
 		for i := range tools {
 			name := tools[i].Name
 			if name == "gitleaks" || name == "lefthook" {
 				if _, ok := manifest.Tools[name]; ok {
-					tools[i] = probeManifestTool(manifest, manifestCheck.Status, name, name, tools[i].RequiredForStage, "manifest version and SHA-256 verified", "manifest tool missing")
+					tools[i] = probeManifestToolCached(manifest, manifestCheck.Status, toolErrs, name, name, tools[i].RequiredForStage, "manifest version and SHA-256 verified", "manifest tool missing")
 				}
 			}
 		}
 	}
 	tools = append(tools,
 		manifestCheck,
-		probePrivateJRE21(manifest, manifest != nil),
-		probeManifestTool(manifest, manifestCheck.Status, "pmd", "pmd", "ci", "manifest 已核验入口文件版本与 SHA-256（未覆盖 lib/conf 安装后修改）", "manifest 未包含 pmd；默认 CI 将报 UNCOVERED，可显式传 --pmd-bin"),
-		probeManifestTool(manifest, manifestCheck.Status, "spotless_cli", "spotless_cli", "ci", "manifest 已核验版本与 SHA-256", "manifest 未包含 spotless_cli；默认 CI 将报 UNCOVERED"),
-		probeManifestTool(manifest, manifestCheck.Status, "archunit_runner", "archunit_runner", "ci", "manifest 已核验版本与 SHA-256", "manifest 未包含 archunit_runner；默认 CI 将报 UNCOVERED"),
-		probeManifestTool(manifest, manifestCheck.Status, "rulesync", "rulesync", "sync", "manifest 已核验版本与 SHA-256", "manifest 未包含 rulesync；sync 将报 UNCOVERED"),
+		probePrivateJRE21(manifest, manifest != nil, toolErrs),
+		probeManifestToolCached(manifest, manifestCheck.Status, toolErrs, "pmd", "pmd", "ci", "manifest 已核验入口文件版本与 SHA-256（未覆盖 lib/conf 安装后修改）", "manifest 未包含 pmd；默认 CI 将报 UNCOVERED，可显式传 --pmd-bin"),
+		probeManifestToolCached(manifest, manifestCheck.Status, toolErrs, "spotless_cli", "spotless_cli", "ci", "manifest 已核验版本与 SHA-256", "manifest 未包含 spotless_cli；默认 CI 将报 UNCOVERED"),
+		probeManifestToolCached(manifest, manifestCheck.Status, toolErrs, "archunit_runner", "archunit_runner", "ci", "manifest 已核验版本与 SHA-256", "manifest 未包含 archunit_runner；默认 CI 将报 UNCOVERED"),
+		probeManifestToolCached(manifest, manifestCheck.Status, toolErrs, "rulesync", "rulesync", "sync", "manifest 已核验版本与 SHA-256", "manifest 未包含 rulesync；sync 将报 UNCOVERED"),
 	)
 
 	cmdChecks := []ToolCheck{
@@ -212,7 +212,7 @@ func validateRawPath(p string) bool {
 // probeManifest reports trusted manifest.json load and per-tool verification status.
 // When explicitPath is non-empty, it never falls back to DefaultManifestPath().
 // It never echoes manifest contents or file content in notes.
-func probeManifest(explicitPath string) (ToolCheck, *xzruntime.Manifest) {
+func probeManifest(explicitPath string) (ToolCheck, *xzruntime.Manifest, map[string]error) {
 	tc := ToolCheck{
 		Name:             "manifest",
 		RequiredForStage: "pre-commit,pre-push,ci",
@@ -226,10 +226,10 @@ func probeManifest(explicitPath string) (ToolCheck, *xzruntime.Manifest) {
 		if err != nil {
 			tc.Status = "UNAVAILABLE"
 			tc.Note = err.Error()
-			return tc, nil
+			return tc, nil, nil
 		}
 		if path == "" {
-			return tc, nil
+			return tc, nil, nil
 		}
 	} else {
 		tc.Note = "指定的 manifest.json 不存在"
@@ -238,7 +238,7 @@ func probeManifest(explicitPath string) (ToolCheck, *xzruntime.Manifest) {
 		tc.Found = false
 		tc.Status = "UNAVAILABLE"
 		tc.Note = "manifest_path_invalid"
-		return tc, nil
+		return tc, nil, nil
 	}
 	absPath := path
 	if !filepath.IsAbs(absPath) {
@@ -247,26 +247,26 @@ func probeManifest(explicitPath string) (ToolCheck, *xzruntime.Manifest) {
 		if err != nil {
 			tc.Status = "UNAVAILABLE"
 			tc.Note = "manifest_path_invalid"
-			return tc, nil
+			return tc, nil, nil
 		}
 	}
 	fi, err := os.Lstat(absPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return tc, nil
+			return tc, nil, nil
 		}
 		tc.Found = true
 		tc.DiscoveredPath = absPath
 		tc.Status = "UNAVAILABLE"
 		tc.Note = "manifest_stat_failed"
-		return tc, nil
+		return tc, nil, nil
 	}
 	tc.Found = true
 	tc.DiscoveredPath = absPath
 	if safeio.IsReparsePoint(fi) || !fi.Mode().IsRegular() {
 		tc.Status = "UNAVAILABLE"
 		tc.Note = "manifest_not_regular_file"
-		return tc, nil
+		return tc, nil, nil
 	}
 	f, err := safeio.OpenNoFollowReadNonBlock(absPath)
 	if err != nil {
@@ -276,38 +276,50 @@ func probeManifest(explicitPath string) (ToolCheck, *xzruntime.Manifest) {
 		} else {
 			tc.Note = "manifest_open_failed"
 		}
-		return tc, nil
+		return tc, nil, nil
 	}
 	ffi, fErr := f.Stat()
 	_ = f.Close()
 	if fErr != nil || !ffi.Mode().IsRegular() {
 		tc.Status = "UNAVAILABLE"
 		tc.Note = "manifest_not_regular_file"
-		return tc, nil
+		return tc, nil, nil
 	}
 	m, err := xzruntime.LoadManifest(absPath)
 	if err != nil {
 		tc.Status = "UNAVAILABLE"
 		tc.Note = "manifest_invalid"
-		return tc, nil
+		return tc, nil, nil
 	}
+	verifyErrs := make(map[string]error, len(m.Tools))
 	failed := 0
-	for _, entry := range m.Tools {
-		if err := xzruntime.VerifyTool(entry); err != nil {
+	for name, entry := range m.Tools {
+		vErr := xzruntime.VerifyTool(entry)
+		verifyErrs[name] = vErr
+		if vErr != nil {
 			failed++
 		}
 	}
 	if failed > 0 {
 		tc.Status = "UNVERIFIED"
 		tc.Note = fmt.Sprintf("manifest 工具版本/SHA-256 核验失败数=%d", failed)
-		return tc, &m
+		return tc, &m, verifyErrs
 	}
 	tc.Status = "OK"
 	tc.Note = fmt.Sprintf("manifest 已核验 %d 个工具的版本与 SHA-256", len(m.Tools))
-	return tc, &m
+	return tc, &m, verifyErrs
 }
 
-func verifyManifestJREEntry(tc ToolCheck, entry xzruntime.ToolEntry) ToolCheck {
+func cachedVerifyTool(verifyErrs map[string]error, key string, entry xzruntime.ToolEntry) error {
+	if verifyErrs != nil {
+		if err, ok := verifyErrs[key]; ok {
+			return err
+		}
+	}
+	return xzruntime.VerifyTool(entry)
+}
+
+func verifyManifestJREEntry(tc ToolCheck, verifyErrs map[string]error, entry xzruntime.ToolEntry) ToolCheck {
 	tc.DiscoveredPath = entry.Path
 	binBase := filepath.Base(filepath.Dir(entry.Path))
 	binOK := binBase == "bin"
@@ -320,7 +332,7 @@ func verifyManifestJREEntry(tc ToolCheck, entry xzruntime.ToolEntry) ToolCheck {
 		tc.Note = "manifest rule_runner_jdk 路径不是有效的 bin/java"
 		return tc
 	}
-	if err := xzruntime.VerifyTool(entry); err != nil {
+	if err := cachedVerifyTool(verifyErrs, "rule_runner_jdk", entry); err != nil {
 		if errors.Is(err, xzruntime.ErrToolNotFound) {
 			tc.Found = false
 			tc.DiscoveredPath = ""
@@ -345,7 +357,7 @@ func verifyManifestJREEntry(tc ToolCheck, entry xzruntime.ToolEntry) ToolCheck {
 // filepath.Clean folding. When an explicit manifest provides rule_runner_jdk
 // and XZHI_JRE21_HOME is unset, it is verified directly without being shadowed
 // by another JRE in the default user-local directory.
-func probePrivateJRE21(manifest *xzruntime.Manifest, explicitManifest bool) ToolCheck {
+func probePrivateJRE21(manifest *xzruntime.Manifest, explicitManifest bool, verifyErrs map[string]error) ToolCheck {
 	tc := ToolCheck{
 		Name:             "jre21",
 		RequiredForStage: "ci",
@@ -362,7 +374,7 @@ func probePrivateJRE21(manifest *xzruntime.Manifest, explicitManifest bool) Tool
 	}
 	if explicitManifest && envHome == "" && manifest != nil {
 		if entry, ok := manifest.Tools["rule_runner_jdk"]; ok {
-			return verifyManifestJREEntry(tc, entry)
+			return verifyManifestJREEntry(tc, verifyErrs, entry)
 		}
 	}
 	home, discovered := xzruntime.DiscoverPrivateJRE21("")
@@ -387,7 +399,7 @@ func probePrivateJRE21(manifest *xzruntime.Manifest, explicitManifest bool) Tool
 		tc.Note = "manifest rule_runner_jdk 路径与探测到的私有 JRE 不一致"
 		return tc
 	}
-	if err := xzruntime.VerifyTool(entry); err != nil {
+	if err := cachedVerifyTool(verifyErrs, "rule_runner_jdk", entry); err != nil {
 		if errors.Is(err, xzruntime.ErrToolNotFound) {
 			tc.Found = false
 			tc.DiscoveredPath = ""
@@ -407,7 +419,7 @@ func probePrivateJRE21(manifest *xzruntime.Manifest, explicitManifest bool) Tool
 
 // probeManifestTool reports a manifest-pinned execution tool without ever
 // executing the binary, script, or JAR.
-func probeManifestTool(manifest *xzruntime.Manifest, manifestStatus, displayName, manifestKey, requiredForStage, okNote, missingNote string) ToolCheck {
+func probeManifestToolCached(manifest *xzruntime.Manifest, manifestStatus string, verifyErrs map[string]error, displayName, manifestKey, requiredForStage, okNote, missingNote string) ToolCheck {
 	tc := ToolCheck{
 		Name:             displayName,
 		RequiredForStage: requiredForStage,
@@ -432,7 +444,7 @@ func probeManifestTool(manifest *xzruntime.Manifest, manifestStatus, displayName
 		tc.Note = fmt.Sprintf("manifest %s 路径非法", manifestKey)
 		return tc
 	}
-	if err := xzruntime.VerifyTool(entry); err != nil {
+	if err := cachedVerifyTool(verifyErrs, manifestKey, entry); err != nil {
 		if errors.Is(err, xzruntime.ErrToolNotFound) {
 			tc.Found = false
 			tc.DiscoveredPath = ""

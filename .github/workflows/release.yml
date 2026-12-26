@@ -13,7 +13,7 @@ env:
   PMD_VERSION: "7.7.0"
   PMD_URL: "https://github.com/pmd/pmd/releases/download/pmd_releases/7.7.0/pmd-dist-7.7.0-bin.zip"
   PMD_SHA256: "be8bf68f6c1d66984bd9645a93e631b78a1c2f42f5f0f8719082fead67553940"
-  ACCEPTANCE_RULES_REF: "v2026.12.2-rc.1"
+  ACCEPTANCE_RULES_REF: "v2026.12.2-rc.2"
 
 jobs:
   build:
@@ -46,6 +46,12 @@ jobs:
           repository: codebaorg/xzhi-rules
           ref: ${{ env.ACCEPTANCE_RULES_REF }}
           path: .acceptance-rules
+
+      - name: Verify acceptance rules layout
+        shell: bash
+        run: |
+          test -f .acceptance-rules/rulesync.jsonc || { echo "ACCEPTANCE_RULES_REF (${ACCEPTANCE_RULES_REF}) is missing rulesync.jsonc; tag and point to v2026.12.2-rc.2+" >&2; exit 2; }
+          test -f .acceptance-rules/.rulesync/rules/overview.md || { echo "ACCEPTANCE_RULES_REF (${ACCEPTANCE_RULES_REF}) is missing .rulesync/rules/overview.md" >&2; exit 2; }
 
       - name: Package acceptance rules
         shell: bash
