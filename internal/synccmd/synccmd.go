@@ -3046,12 +3046,25 @@ func snapshotDigests(root *os.Root, rels []string) map[string]string {
 			out[rel] = "<non-regular>"
 			continue
 		}
-		data, err := root.ReadFile(rel)
+		f, err := root.Open(rel)
 		if err != nil {
 			out[rel] = "<unreadable>"
 			continue
 		}
-		out[rel] = sha256Hex(data)
+		ofi, statErr := f.Stat()
+		if statErr != nil || safeio.IsReparsePoint(ofi) || !ofi.Mode().IsRegular() {
+			_ = f.Close()
+			out[rel] = "<non-regular>"
+			continue
+		}
+		h := sha256.New()
+		_, copyErr := io.Copy(h, f)
+		closeErr := f.Close()
+		if copyErr != nil || closeErr != nil {
+			out[rel] = "<unreadable>"
+			continue
+		}
+		out[rel] = hex.EncodeToString(h.Sum(nil))
 	}
 	return out
 }

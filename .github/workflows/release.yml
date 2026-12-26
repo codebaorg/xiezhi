@@ -38,10 +38,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Checkout compatible acceptance rules
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: codebaorg/xzhi-rules
           ref: ${{ env.ACCEPTANCE_RULES_REF }}
@@ -58,12 +58,12 @@ jobs:
         run: bash .acceptance-rules/scripts/package-rules-pack.sh --version 2026.12.2 --out "$RUNNER_TEMP/acceptance-rules"
 
       - name: Set up Go 1.25
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version: "1.25.x"
 
       - name: Set up JDK 21 (Zulu)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: zulu
           java-version: "21"
@@ -128,7 +128,6 @@ jobs:
           GOPROXY: "off"
           GOWORK: "off"
           GOTOOLCHAIN: local
-          GOCACHE: "${{ runner.temp }}/go-cache"
         shell: sh
         run: |
           ./scripts/package-bundle.sh \
@@ -216,7 +215,6 @@ jobs:
           GOPROXY: "off"
           GOWORK: "off"
           GOTOOLCHAIN: local
-          GOCACHE: "${{ runner.temp }}/go-cache"
         run: |
           ./scripts/package-bundle.ps1 `
             -Version "${{ steps.meta.outputs.version }}" `
@@ -419,10 +417,11 @@ jobs:
           python scripts/tests/product_smoke.py --archive "$ARCHIVE" --rules-archive "$RUNNER_TEMP/acceptance-rules/xzhi-rules-2026.12.2.tar.gz"
 
       - name: Upload bundle artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: xzhi-runtime-${{ matrix.target_os }}-${{ matrix.target_arch }}
           if-no-files-found: error
+          compression-level: 0
           path: |
             dist/xzhi-runtime-*.tar.gz
             dist/xzhi-runtime-*.tar.gz.sha256
@@ -438,7 +437,7 @@ jobs:
       contents: write
     steps:
       - name: Download built runtime bundles
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true

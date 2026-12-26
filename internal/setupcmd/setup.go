@@ -63,6 +63,22 @@ type State struct {
 func (r Result) JSON() []byte { b, _ := json.MarshalIndent(r, "", "  "); return append(b, '\n') }
 func (r Result) Human() string {
 	summary := fmt.Sprintf("xzhi setup mode=%s status=%s git_hooks=%s architecture=%s agent_hosts=UNVERIFIED\n", r.Mode, r.Status, r.Readiness["git_hooks"], r.Readiness["architecture"]) + r.Error + "\n"
+	if r.Init != nil {
+		for _, c := range r.Init.Conflicts {
+			summary += "init conflict: " + c + "\n"
+		}
+		for _, e := range r.Init.Errors {
+			summary += "init error: " + e + "\n"
+		}
+	}
+	if r.Sync != nil {
+		for _, c := range r.Sync.Conflicts {
+			summary += "sync conflict: " + c + "\n"
+		}
+		for _, e := range r.Sync.Errors {
+			summary += "sync error: " + e + "\n"
+		}
+	}
 	if r.Candidate != nil {
 		b, _ := json.MarshalIndent(r.Candidate, "", "  ")
 		summary += "Architecture candidate (requires confirmation)\n" + string(b) + "\n"

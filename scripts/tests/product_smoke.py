@@ -19,7 +19,9 @@ STAGES = []
 
 def unpack(archive):
     expected = Path(str(archive) + ".sha256").read_text(encoding="utf-8").split()[0]
-    assert digest(archive.read_bytes()) == expected, "archive checksum mismatch"
+    with archive.open("rb") as f:
+        actual = hashlib.file_digest(f, "sha256").hexdigest()
+    assert actual == expected, "archive checksum mismatch"
     stage = tempfile.TemporaryDirectory(prefix="xzhi artifact smoke ")
     STAGES.append(stage)
     root = Path(stage.name)

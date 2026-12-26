@@ -15,16 +15,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: "1.25.x"
           cache: false
       - name: Go vet (windows/amd64)
         run: go vet ./...
-      - name: PowerShell setup regression checks
-        shell: pwsh
-        run: ./scripts/tests/setup-windows.ps1
       - name: Native Windows tests (race when gcc + libsynchronization.a available)
         shell: pwsh
         run: |

@@ -37,10 +37,11 @@ jobs:
       BINDINGS_SHA: ${{ inputs.bindings_sha256 }}
       RULES_TAG: ${{ inputs.rules_tag }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: '1.25.x'
+          cache: false
       - name: Check candidate and protected evidence provenance
         shell: bash
         run: |
@@ -70,7 +71,8 @@ jobs:
           for target in targets:
               name = f'xzhi-runtime-{version}-{target}' + ('.zip' if target.startswith('windows') else '.tar.gz')
               archive = Path('dist') / name
-              sha = hashlib.sha256(archive.read_bytes()).hexdigest()
+              with archive.open('rb') as f:
+                  sha = hashlib.file_digest(f, 'sha256').hexdigest()
               assert Path(str(archive)+'.sha256').read_text() == f'{sha}  {name}\n'
               expected.update((name, name+'.sha256'))
               digests[target] = sha
@@ -81,7 +83,9 @@ jobs:
           release=json.loads((Path(os.environ['RUNNER_TEMP'])/'rules-release.json').read_text())
           assert not release['draft'] and not release['prerelease']
           rules=Path('rules-dist')/f'xzhi-rules-{rules_tag[1:]}.tar.gz'
-          assert Path(str(rules)+'.sha256').read_text().split()[0] == hashlib.sha256(rules.read_bytes()).hexdigest()
+          with rules.open('rb') as f:
+              rules_sha = hashlib.file_digest(f, 'sha256').hexdigest()
+          assert Path(str(rules)+'.sha256').read_text().split()[0] == rules_sha
           with tarfile.open(rules) as tf:
               data=tf.extractfile(f'xzhi-rules-{rules_tag[1:]}/rules-manifest.json').read()
               assert hashlib.sha256(data).hexdigest() == os.environ['RULES_SHA']

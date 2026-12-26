@@ -243,7 +243,6 @@ type VerifyOptions struct {
 	CurrentXzhiVersion string
 	ExpectedVersion    string
 	ExpectedSHA256     string
-	StrictNoExtraFiles bool
 }
 
 // InstallOptions configures Install.
@@ -422,7 +421,7 @@ func Verify(opts VerifyOptions) (Pack, error) {
 
 	// Always enforce strict audit: refuse ANY symlink anywhere in the pack
 	// (including root-level symlinks) and ANY unlisted file.
-	if err := auditPackEntries(resolvedDir, filesMap, true); err != nil {
+	if err := auditPackEntries(resolvedDir, filesMap); err != nil {
 		return Pack{}, err
 	}
 
@@ -435,7 +434,7 @@ func Verify(opts VerifyOptions) (Pack, error) {
 	}, nil
 }
 
-func auditPackEntries(resolvedDir string, listed map[string]FileEntry, strictNoExtra bool) error {
+func auditPackEntries(resolvedDir string, listed map[string]FileEntry) error {
 	return filepath.WalkDir(resolvedDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return ErrPackInvalid
@@ -448,31 +447,17 @@ func auditPackEntries(resolvedDir string, listed map[string]FileEntry, strictNoE
 			return ErrUnsafePath
 		}
 		relPOSIX := filepath.ToSlash(rel)
-		top, _, _ := strings.Cut(relPOSIX, "/")
-		inControlled := controlledDirs[top]
 
 		if d.Type()&os.ModeSymlink != 0 {
-			if strictNoExtra || inControlled {
-				return ErrSymlinkForbidden
-			}
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
+			return ErrSymlinkForbidden
 		}
 		if d.IsDir() {
-			if !strictNoExtra && !inControlled {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 		if !d.Type().IsRegular() {
-			if strictNoExtra || inControlled {
-				return ErrPackInvalid
-			}
-			return nil
+			return ErrPackInvalid
 		}
-		if strictNoExtra && relPOSIX != ManifestFileName {
+		if relPOSIX != ManifestFileName {
 			if _, ok := listed[relPOSIX]; !ok {
 				return fmt.Errorf("%w: unexpected_file", ErrPackInvalid)
 			}
@@ -655,7 +640,6 @@ func Install(opts InstallOptions) (InstallResult, error) {
 	pack, err := Verify(VerifyOptions{
 		PackDir:            stageDir,
 		CurrentXzhiVersion: opts.CurrentXzhiVersion,
-		StrictNoExtraFiles: true,
 	})
 	if err != nil {
 		return InstallResult{}, err
@@ -696,7 +680,6 @@ func Install(opts InstallOptions) (InstallResult, error) {
 			PackDir:            targetDir,
 			BaseDir:            rootDir,
 			CurrentXzhiVersion: opts.CurrentXzhiVersion,
-			StrictNoExtraFiles: true,
 		})
 		if vErr != nil || subtle.ConstantTimeCompare([]byte(existingPack.ManifestSHA256), []byte(pack.ManifestSHA256)) != 1 ||
 			!equalFileMaps(existingPack.Files, pack.Files) {
@@ -843,26 +826,6 @@ func Rollback(opts RollbackOptions) (SwitchResult, error) {
 			return SwitchResult{}, lockErr
 		}
 		defer unlock()
-		targetVer := opts.Version
-		if targetVer == "" {
-			prev, pErr := readPreviousVersion(rootDir)
-			if pErr != nil {
-				if errors.Is(pErr, os.ErrNotExist) {
-					return SwitchResult{}, ErrPreviousMissing
-				}
-				return SwitchResult{}, pErr
-			}
-			if prev == "" {
-				return SwitchResult{}, ErrPreviousMissing
-			}
-			targetVer = prev
-		}
-		return switchVersionLocked(SwitchOptions{
-			Root:               rootDir,
-			Version:            targetVer,
-			CurrentXzhiVersion: opts.CurrentXzhiVersion,
-			DryRun:             false,
-		}, "rollback")
 	}
 	targetVer := opts.Version
 	if targetVer == "" {
@@ -882,7 +845,7 @@ func Rollback(opts RollbackOptions) (SwitchResult, error) {
 		Root:               rootDir,
 		Version:            targetVer,
 		CurrentXzhiVersion: opts.CurrentXzhiVersion,
-		DryRun:             true,
+		DryRun:             opts.DryRun,
 	}, "rollback")
 }
 
@@ -991,7 +954,6 @@ func switchVersionLocked(opts SwitchOptions, kind string) (SwitchResult, error) 
 		BaseDir:            rootDir,
 		CurrentXzhiVersion: opts.CurrentXzhiVersion,
 		ExpectedVersion:    opts.Version,
-		StrictNoExtraFiles: true,
 	})
 	if err != nil {
 		return SwitchResult{}, err

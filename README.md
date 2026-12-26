@@ -35,57 +35,13 @@ pwsh -File scripts/setup.ps1 -Repo C:\path\to\your-repo
 
 ---
 
-## 详细手动安装（离线 / 审计场景）
+## 离线 / 审计安装
 
-### macOS / Linux（默认直装到 `/opt/xzhi`，免改 `manifest.json`）
+手动或内网镜像场景请直接复用 [scripts/install.sh](scripts/install.sh)（macOS / Linux）与 [scripts/install.ps1](scripts/install.ps1)（Windows PowerShell 7），避免复制另一份缺少 staging / 备份 / 回滚逻辑的命令：
 
-```bash
-set -euo pipefail
-VER=0.3.8
-RULES_VER=2026.12.1
-BASE="${XZHI_BASE:-$HOME/opt/xzhi}"
-
-OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-ARCH="$(uname -m)"; [ "$ARCH" = "x86_64" ] && ARCH=amd64 || { [ "$ARCH" = "aarch64" ] && ARCH=arm64; }
-RT_PKG="xzhi-runtime-${VER}-${OS}-${ARCH}.tar.gz"
-RULES_PKG="xzhi-rules-${RULES_VER}.tar.gz"
-DL="$(mktemp -d)"; trap 'rm -rf "$DL"' EXIT
-
-# 1. 下载并强校验 SHA-256
-curl -fsSL -o "${DL}/${RT_PKG}" "https://github.com/codebaorg/xiezhi/releases/download/v${VER}/${RT_PKG}"
-curl -fsSL -o "${DL}/${RT_PKG}.sha256" "https://github.com/codebaorg/xiezhi/releases/download/v${VER}/${RT_PKG}.sha256"
-curl -fsSL -o "${DL}/${RULES_PKG}" "https://github.com/codebaorg/xzhi-rules/releases/download/v${RULES_VER}/${RULES_PKG}"
-curl -fsSL -o "${DL}/${RULES_PKG}.sha256" "https://github.com/codebaorg/xzhi-rules/releases/download/v${RULES_VER}/${RULES_PKG}.sha256"
-(cd "$DL" && (command -v sha256sum >/dev/null && sha256sum -c "${RT_PKG}.sha256" "${RULES_PKG}.sha256" || shasum -a 256 -c "${RT_PKG}.sha256" "${RULES_PKG}.sha256"))
-
-# 2. 解压运行包并切换 current 软链
-RT_DIR="${BASE}/runtime/releases/${VER}"
-mkdir -p "${BASE}/runtime/releases" "${BASE}/rules"
-rm -rf "$RT_DIR" && mkdir -p "$RT_DIR"
-tar -xzf "${DL}/${RT_PKG}" -C "$RT_DIR" --strip-components=1
-ln -sfn "releases/${VER}" "${BASE}/runtime/current"
-
-# 3. 改写 manifest.json 中工具绝对路径（若 BASE=/opt/xzhi 可跳过）
-RT_REAL="$(cd "$RT_DIR" && pwd -P)"
-python3 - "${RT_DIR}/manifest.json" "$RT_REAL" <<'PY'
-import json, re, sys
-p, root = sys.argv[1], sys.argv[2].rstrip("/")
-d = json.loads(open(p, encoding="utf-8").read())
-for v in d["tools"].values():
-    v["path"] = root + "/" + re.sub(r"^.*/releases/[^/]+/", "", v["path"])
-open(p, "w", encoding="utf-8").write(json.dumps(d, indent=2) + "\n")
-PY
-
-# 4. 安装并激活规则包（写入 ${BASE}/rules/current）
-"${BASE}/runtime/current/bin/xzhi-launcher" rules install \
-  --archive "${DL}/${RULES_PKG}" --sha256-file "${DL}/${RULES_PKG}.sha256" \
-  --root "${BASE}/rules" --activate --json
-
-# 5. 自检（确认 manifest=OK, jre21=OK；脚本门禁须加 --strict 才对缺项/错摘要返回非 0，检查 pre-commit 依赖需加 --stage pre-commit --strict）
-"${BASE}/runtime/current/bin/xzhi-launcher" doctor --manifest "${RT_REAL}/manifest.json" --strict --json
-```
-
-配置到 `~/.zshrc` / `~/.bashrc`：
+- **覆盖环境变量 / 参数**：`XZHI_BASE` / `-Base`、`XZHI_VERSION` / `-Version`、`XZHI_RULES_VERSION` / `-RulesVersion`、`XZHI_RUNTIME_URL` / `-RuntimeUrl`、`XZHI_RULES_URL` / `-RulesUrl`（可指向内网镜像或 `file://` 目录）。
+- **必需资产与校验**：运行包与规则包均需配套 `.sha256` 文件（UTF-8 无 BOM、LF 换行），安装脚本会先完成 SHA-256 校验、`doctor`（含 `rulesync` 检查，脚本门禁如需非零退出码请加 `--strict`）和 `rules install --dry-run`，再原子切换指针并激活规则；失败时回滚运行包与规则状态快照。
+- **安装后环境变量（macOS / Linux）**：
 
 ```bash
 export XZHI_HOME="$HOME/opt/xzhi"
@@ -95,51 +51,7 @@ export PATH="$XZHI_RUNTIME_CURRENT/bin:$PATH"
 alias xzhi="$XZHI_RUNTIME_CURRENT/bin/xzhi-launcher"
 ```
 
-### Windows（PowerShell 7，推荐安装到 ASCII 路径如 `C:\xzhi`）
-
-```powershell
-$ErrorActionPreference = "Stop"
-$Ver = "0.3.8"; $RulesVer = "2026.12.1"; $Base = "C:\xzhi"
-$RtPkg = "xzhi-runtime-$Ver-windows-amd64.zip"
-$RulesPkg = "xzhi-rules-$RulesVer.tar.gz"
-$Dl = Join-Path $env:TEMP "xzhi-dl-$Ver"
-New-Item -ItemType Directory -Path $Dl -Force | Out-Null
-
-# 1. 下载并校验 SHA-256
-Invoke-WebRequest "https://github.com/codebaorg/xiezhi/releases/download/v$Ver/$RtPkg" -OutFile "$Dl\$RtPkg"
-Invoke-WebRequest "https://github.com/codebaorg/xiezhi/releases/download/v$Ver/$RtPkg.sha256" -OutFile "$Dl\$RtPkg.sha256"
-Invoke-WebRequest "https://github.com/codebaorg/xzhi-rules/releases/download/v$RulesVer/$RulesPkg" -OutFile "$Dl\$RulesPkg"
-Invoke-WebRequest "https://github.com/codebaorg/xzhi-rules/releases/download/v$RulesVer/$RulesPkg.sha256" -OutFile "$Dl\$RulesPkg.sha256"
-$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-foreach ($pair in @(@($RtPkg, "$Dl\$RtPkg"), @($RulesPkg, "$Dl\$RulesPkg"))) {
-  $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $pair[1]).Hash.ToLowerInvariant()
-  $want = [System.IO.File]::ReadAllText("$($pair[1]).sha256", $utf8NoBom)
-  if ($want -cne "$got  $($pair[0])`n") { throw "SHA-256 mismatch for $($pair[0])" }
-}
-
-# 2. 解压运行包并改写 manifest.json 为本机路径（UTF-8 无 BOM + LF）
-$Opt = Join-Path $Base "runtime\releases\$Ver"
-New-Item -ItemType Directory -Path $Opt, "$Base\rules" -Force | Out-Null
-Expand-Archive -LiteralPath "$Dl\$RtPkg" -DestinationPath "$Dl\unpacked" -Force
-Copy-Item "$Dl\unpacked\xzhi-runtime-$Ver-windows-amd64\*" -Destination $Opt -Recurse -Force
-$Manifest = Join-Path $Opt "manifest.json"
-$m = [System.IO.File]::ReadAllText($Manifest, $utf8NoBom) | ConvertFrom-Json
-foreach ($prop in $m.tools.PSObject.Properties) {
-  $rel = $prop.Value.path -replace '^.*\\releases\\[^\\]+\\', ''
-  $prop.Value.path = Join-Path $Opt $rel
-}
-[System.IO.File]::WriteAllText($Manifest, (($m | ConvertTo-Json -Depth 5).Replace("`r`n", "`n") + "`n"), $utf8NoBom)
-
-# 3. 安装并激活规则包（Windows 使用 state.json，无目录软链）
-$Launcher = Join-Path $Opt "bin\xzhi-launcher.exe"
-& $Launcher rules install --archive "$Dl\$RulesPkg" --sha256-file "$Dl\$RulesPkg.sha256" --root "$Base\rules" --activate --json
-
-# 4. 自检（确认 manifest=OK, jre21=OK；脚本门禁须加 --strict）
-& $Launcher doctor --manifest $Manifest --strict --json
-Remove-Item -LiteralPath $Dl -Recurse -Force
-```
-
-> 通过 `$Launcher` 启动会自动核验全部工具摘要并强制导出 `XZHI_MANIFEST`；可选将 `$Opt\bin` 加入 `PATH` 并设 `$env:XZHI_RULES_PACK = "$Base\rules\releases\$RulesVer"`。
+> Windows 可选将 `<Base>\runtime\releases\<Version>\bin` 加入 `PATH` 并设置 `$env:XZHI_RULES_PACK = "<Base>\rules\releases\<RulesVersion>"`；通过 `xzhi-launcher` 启动会自动核验全部工具摘要并强制导出 `XZHI_MANIFEST`。
 
 ---
 
