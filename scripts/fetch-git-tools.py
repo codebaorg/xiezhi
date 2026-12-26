@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import random
+import ssl
 import stat
 import tarfile
 import time
@@ -32,6 +33,14 @@ def _retry_delay(exc, attempt):
     return min(float(2 ** attempt) + random.uniform(0.0, 0.5), 10.0)
 
 
+def _is_tls_error(exc):
+    return (
+        isinstance(exc, ssl.SSLError)
+        or (isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLError))
+        or "CERTIFICATE_VERIFY_FAILED" in str(exc)
+    )
+
+
 def fetch(url, digest):
     if not url.startswith("https://"):
         raise ValueError("https_required")
@@ -40,6 +49,12 @@ def fetch(url, digest):
         try:
             with urllib.request.urlopen(url, timeout=60) as response:
                 data = response.read(MAX_BYTES + 1)
+                headers = response.headers
+            if len(data) <= MAX_BYTES and headers:
+                ce = (headers.get("Content-Encoding") or "").strip().lower()
+                cl = (headers.get("Content-Length") or "").strip()
+                if ce in ("", "identity") and cl.isascii() and cl.isdigit() and len(data) < int(cl):
+                    raise http.client.IncompleteRead(data, int(cl) - len(data))
             break
         except urllib.error.HTTPError as exc:
             last_err = exc
@@ -48,8 +63,7 @@ def fetch(url, digest):
             time.sleep(_retry_delay(exc, attempt))
         except (urllib.error.URLError, TimeoutError, ConnectionResetError, http.client.IncompleteRead) as exc:
             last_err = exc
-            # Do not retry TLS verification errors.
-            if "CERTIFICATE_VERIFY_FAILED" in str(exc) or attempt == 2:
+            if _is_tls_error(exc) or attempt == 2:
                 raise
             time.sleep(_retry_delay(exc, attempt))
     else:

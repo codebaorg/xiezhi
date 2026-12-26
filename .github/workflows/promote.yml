@@ -18,7 +18,7 @@ on:
       rules_tag:
         description: Published compatible stable rules tag
         required: true
-        default: v2026.12.2
+        default: v2026.12.3
 
 permissions:
   contents: write
@@ -121,18 +121,16 @@ jobs:
           cm['rules_version'] = new_rules
           cm['runtime_base_url'] = f'https://github.com/codebaorg/xiezhi/releases/download/v{version}'
           cm['rules_base_url'] = f'https://github.com/codebaorg/xzhi-rules/releases/download/v{new_rules}'
-          if 'runtime_sha256' in cm:
-              digests = json.loads(Path('artifact-digests.json').read_text(encoding='utf-8'))
-              expected = ('darwin-arm64', 'linux-amd64', 'linux-arm64', 'windows-amd64')
-              if set(digests) != set(expected) or any(not re.fullmatch(r'[0-9a-f]{64}', digests[k]) for k in expected):
-                  raise SystemExit('invalid artifact-digests.json')
-              cm['runtime_sha256'] = {k: digests[k] for k in expected}
-          if 'rules_sha256' in cm:
-              rules_sha_file = Path('rules-dist') / f'xzhi-rules-{new_rules}.tar.gz.sha256'
-              rules_archive_sha = rules_sha_file.read_text(encoding='utf-8').split()[0]
-              if not re.fullmatch(r'[0-9a-f]{64}', rules_archive_sha):
-                  raise SystemExit('invalid rules archive sha256')
-              cm['rules_sha256'] = rules_archive_sha
+          digests = json.loads(Path('artifact-digests.json').read_text(encoding='utf-8'))
+          expected = ('darwin-arm64', 'linux-amd64', 'linux-arm64', 'windows-amd64')
+          if set(digests) != set(expected) or any(not re.fullmatch(r'[0-9a-f]{64}', digests[k]) for k in expected):
+              raise SystemExit('invalid artifact-digests.json')
+          cm['runtime_sha256'] = {k: digests[k] for k in expected}
+          rules_sha_file = Path('rules-dist') / f'xzhi-rules-{new_rules}.tar.gz.sha256'
+          rules_archive_sha = rules_sha_file.read_text(encoding='utf-8').split()[0]
+          if not re.fullmatch(r'[0-9a-f]{64}', rules_archive_sha):
+              raise SystemExit('invalid rules archive sha256')
+          cm['rules_sha256'] = rules_archive_sha
           cm_path.write_text(json.dumps(cm, indent=2) + '\n', encoding='utf-8')
           for name in ('scripts/install.sh', 'scripts/install.ps1', 'README.md', '.github/workflows/windows-rules-smoke.yml'):
               p = Path(name)
