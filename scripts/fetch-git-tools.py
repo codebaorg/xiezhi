@@ -2,15 +2,21 @@
 """Materialize only digest-locked Git tools and licenses into a runtime stage."""
 import argparse
 import hashlib
+import http.client
 import io
 import json
 from pathlib import Path
+import random
+import ssl
 import stat
 import tarfile
+import time
+import urllib.error
 import urllib.request
 import zipfile
 
 MAX_BYTES = 160 << 20
+RETRYABLE_HTTP = frozenset({429, 502, 503, 504})
 
 
 def verify(data, digest):
@@ -19,11 +25,49 @@ def verify(data, digest):
     return data
 
 
+def _retry_delay(exc, attempt):
+    if isinstance(exc, urllib.error.HTTPError) and exc.headers:
+        ra = exc.headers.get("Retry-After", "").strip()
+        if ra.isascii() and ra.isdigit():
+            return min(float(ra), 10.0)
+    return min(float(2 ** attempt) + random.uniform(0.0, 0.5), 10.0)
+
+
+def _is_tls_error(exc):
+    return (
+        isinstance(exc, ssl.SSLError)
+        or (isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, ssl.SSLError))
+        or "CERTIFICATE_VERIFY_FAILED" in str(exc)
+    )
+
+
 def fetch(url, digest):
     if not url.startswith("https://"):
         raise ValueError("https_required")
-    with urllib.request.urlopen(url, timeout=60) as response:
-        data = response.read(MAX_BYTES + 1)
+    last_err = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                data = response.read(MAX_BYTES + 1)
+                headers = response.headers
+            if len(data) <= MAX_BYTES and headers:
+                ce = (headers.get("Content-Encoding") or "").strip().lower()
+                cl = (headers.get("Content-Length") or "").strip()
+                if ce in ("", "identity") and cl.isascii() and cl.isdigit() and len(data) < int(cl):
+                    raise http.client.IncompleteRead(data, int(cl) - len(data))
+            break
+        except urllib.error.HTTPError as exc:
+            last_err = exc
+            if exc.code not in RETRYABLE_HTTP or attempt == 2:
+                raise
+            time.sleep(_retry_delay(exc, attempt))
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError, http.client.IncompleteRead) as exc:
+            last_err = exc
+            if _is_tls_error(exc) or attempt == 2:
+                raise
+            time.sleep(_retry_delay(exc, attempt))
+    else:
+        raise last_err
     if len(data) > MAX_BYTES:
         raise ValueError("download_too_large")
     return verify(data, digest)

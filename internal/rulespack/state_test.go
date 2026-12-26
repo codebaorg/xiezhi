@@ -1,7 +1,12 @@
 package rulespack
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -86,6 +91,120 @@ func TestStateJSONParseAndTransitions(t *testing.T) {
 	for _, badRel := range []string{"pmd/CON.xml", "pmd/nul", "pmd/a:stream", "pmd/a.", "pmd/a ", "C:foo/bar"} {
 		if ValidRelPath(badRel) {
 			t.Errorf("ValidRelPath(%q) must return false", badRel)
+		}
+	}
+}
+
+func TestComboSyncAndInstallLock(t *testing.T) {
+	base := t.TempDir()
+	rulesRoot := filepath.Join(base, "rules")
+	if err := os.MkdirAll(rulesRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	activePath := filepath.Join(base, "active.json")
+	initCombo := comboFile{
+		SchemaVersion:  1,
+		RuntimeVersion: "0.4.0",
+		RulesVersion:   "2026.12.1",
+		RuntimeDir:     "runtime/releases/0.4.0",
+		RulesDir:       "rules/releases/2026.12.1",
+	}
+	if err := os.WriteFile(activePath, MarshalJSONBytes(initCombo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch to 2026.12.2 records previous combo; same-version keeps it.
+	p, data, err := prepareComboActiveSync(rulesRoot, "2026.12.2")
+	if err != nil || p != activePath {
+		t.Fatalf("prepareComboActiveSync failed: path=%q err=%v", p, err)
+	}
+	if err := writeFileAtomic(p, data, ".active.json.tmp-"); err != nil {
+		t.Fatal(err)
+	}
+	var got comboFile
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.RulesVersion != "2026.12.2" || got.RulesDir != "rules/releases/2026.12.2" || got.Previous == nil || got.Previous.RulesVersion != "2026.12.1" {
+		t.Fatalf("unexpected combo after switch: %+v", got)
+	}
+	_, dataSame, err := prepareComboActiveSync(rulesRoot, "2026.12.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotSame comboFile
+	if err := json.Unmarshal(dataSame, &gotSame); err != nil {
+		t.Fatal(err)
+	}
+	if gotSame.Previous == nil || gotSame.Previous.RulesVersion != "2026.12.1" {
+		t.Fatalf("same-version sync dropped previous: %+v", gotSame)
+	}
+
+	// Install lock rejects calls without matching token and allows owning token.
+	lockDir := filepath.Join(base, ".install.lock")
+	if err := os.Mkdir(lockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lockDir, "token"), []byte("tok-abc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XZHI_INSTALL_LOCK_TOKEN", "")
+	if owned, err := checkInstallLock(rulesRoot); owned || err == nil || !strings.Contains(err.Error(), "install_lock_held") {
+		t.Fatalf("expected install_lock_held, got owned=%v err=%v", owned, err)
+	}
+	t.Setenv("XZHI_INSTALL_LOCK_TOKEN", "wrong")
+	if owned, err := checkInstallLock(rulesRoot); owned || err == nil || !strings.Contains(err.Error(), "install_lock_held") {
+		t.Fatalf("expected install_lock_held on wrong token, got owned=%v err=%v", owned, err)
+	}
+	// Case-insensitive alias (e.g. Rules == rules on APFS/NTFS) must enforce install lock and combo sync.
+	aliasRoot := filepath.Join(base, "Rules")
+	if rfi, rErr := os.Lstat(rulesRoot); rErr == nil {
+		if afi, aErr := os.Lstat(aliasRoot); aErr == nil && os.SameFile(rfi, afi) {
+			t.Setenv("XZHI_INSTALL_LOCK_TOKEN", "")
+			if owned, err := checkInstallLock(aliasRoot); owned || err == nil || !strings.Contains(err.Error(), "install_lock_held") {
+				t.Fatalf("case alias bypassed install lock: owned=%v err=%v", owned, err)
+			}
+			if p, _, err := prepareComboActiveSync(aliasRoot, "2026.12.2"); err != nil || p == "" {
+				t.Fatalf("case alias bypassed combo sync: path=%q err=%v", p, err)
+			}
+		}
+	}
+	t.Setenv("XZHI_INSTALL_LOCK_TOKEN", "tok-abc")
+	if owned, err := checkInstallLock(rulesRoot); !owned || err != nil {
+		t.Fatalf("expected matching token to pass with owned=true, got owned=%v err=%v", owned, err)
+	}
+
+	// Verify snapshot/restore preserves rules pointer and .previous on simulated combo rename failure.
+	if runtime.GOOS != "windows" {
+		if err := os.RemoveAll(lockDir); err != nil {
+			t.Fatal(err)
+		}
+		for _, v := range []string{"2026.12.1", "2026.12.2"} {
+			if err := os.MkdirAll(filepath.Join(rulesRoot, ReleasesDirName, v), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(rulesRoot, PreviousFileName), []byte("2026.12.0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("releases/2026.12.1", filepath.Join(rulesRoot, CurrentLinkName)); err != nil {
+			t.Fatal(err)
+		}
+		snap, err := snapshotSwitchState(rulesRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := commitSwitchState(rulesRoot, "2026.12.2", "2026.12.1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := restoreSwitchState(rulesRoot, snap); err != nil {
+			t.Fatal(err)
+		}
+		if cur, err := readCurrentVersion(rulesRoot); err != nil || cur != "2026.12.1" {
+			t.Fatalf("expected restored current=2026.12.1, got %q err=%v", cur, err)
+		}
+		if prev, err := readPreviousVersion(rulesRoot); err != nil || prev != "2026.12.0" {
+			t.Fatalf("expected restored previous=2026.12.0, got %q err=%v", prev, err)
 		}
 	}
 }

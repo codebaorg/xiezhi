@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -532,6 +533,17 @@ func runCI(ctx context.Context, opts Options) Outcome {
 		return statusOutcome(verdict.StatusError, "ci", "plan_stage_must_be_ci", nil)
 	}
 
+	timings := map[string]time.Duration{
+		"manifest_rules": 0,
+		"compile":        0,
+		"discovery":      0,
+		"pmd":            0,
+		"spotless":       0,
+		"archunit":       0,
+		"enforcer":       0,
+		"verdict_write":  0,
+	}
+	tMR := time.Now()
 	repoRoot := normalizeCLIPath(opts.RepoPath)
 	if err := validateXiezhiDir(repoRoot); err != nil {
 		return statusOutcome(verdict.StatusError, "ci", xiezhiDirErrorReason(err), nil)
@@ -567,6 +579,7 @@ func runCI(ctx context.Context, opts Options) Outcome {
 	if err != nil {
 		return statusOutcome(verdict.StatusError, "ci", xiezhiDirErrorReason(err), nil)
 	}
+	timings["manifest_rules"] = time.Since(tMR)
 
 	// Validate concrete module path specs upfront before executing any subprocess.
 	moduleSlices := make(map[string]moduleSlice, len(plan.Expectations))
@@ -596,6 +609,7 @@ func runCI(ctx context.Context, opts Options) Outcome {
 			compileStatus = javacheck.CompileFailed
 		}
 	} else if planNeedsCompile(plan, cfg) && tools.buildBin != "" && tools.buildJDK != "" {
+		tCompile := time.Now()
 		cr := javacheck.RunCompile(ctx, javacheck.CompileOptions{
 			Runner:         opts.Runner,
 			RepoRoot:       repoRoot,
@@ -604,14 +618,17 @@ func runCI(ctx context.Context, opts Options) Outcome {
 			MavenRepoLocal: tools.mavenRepoLocal,
 			Offline:        true,
 		})
+		timings["compile"] = time.Since(tCompile)
 		compileStatus = cr.Status
 	}
 
+	tDisc := time.Now()
 	sourceDirs := discoverSourceDirs(repoRoot)
 	if len(sourceDirs) == 0 {
 		sourceDirs = []string{repoRoot}
 	}
 	classesDirs := discoverClassesDirs(repoRoot)
+	timings["discovery"] = time.Since(tDisc)
 	var (
 		javaFiles       []string
 		javaSkipped     int64
@@ -623,7 +640,9 @@ func runCI(ctx context.Context, opts Options) Outcome {
 		if javaFilesLoaded {
 			return
 		}
+		tWalk := time.Now()
 		javaFiles, javaSkipped, javaTooMany, javaWalkErr = discoverJavaFiles(repoRoot)
+		timings["discovery"] += time.Since(tWalk)
 		javaFilesLoaded = true
 	}
 
@@ -687,10 +706,12 @@ func runCI(ctx context.Context, opts Options) Outcome {
 			continue
 		}
 
-		start := time.Now()
+		var start time.Time
+		ranTool := false
 		var res javacheck.Result
 		switch kind {
 		case "pmd":
+			tMod := time.Now()
 			pmdSources := sourceDirs
 			if ms.concrete {
 				modSources := discoverSourceDirs(ms.abs)
@@ -699,7 +720,10 @@ func runCI(ctx context.Context, opts Options) Outcome {
 				}
 				pmdSources = modSources
 			}
+			timings["discovery"] += time.Since(tMod)
 			// Keep full classesDirs as AuxClasspath so cross-module types resolve.
+			start = time.Now()
+			ranTool = true
 			res = javacheck.RunPMD(ctx, javacheck.PMDOptions{
 				Common:        javacheck.Common{Runner: opts.Runner, JRE21Home: tools.jre21},
 				RepoRoot:      repoRoot,
@@ -719,7 +743,9 @@ func runCI(ctx context.Context, opts Options) Outcome {
 				sWalkErr error
 			)
 			if ms.concrete {
+				tWalk := time.Now()
 				modFiles, mSkipped, mTooMany, mWalkErr := discoverJavaFiles(ms.abs)
+				timings["discovery"] += time.Since(tWalk)
 				sSkipped, sTooMany, sWalkErr = mSkipped, mTooMany, mWalkErr
 				if mWalkErr == nil && !mTooMany {
 					sFiles = make([]string, 0, len(modFiles))
@@ -750,6 +776,8 @@ func runCI(ctx context.Context, opts Options) Outcome {
 					EvidenceRef:  verdict.MakeEvidenceRef("javacheck", exp.CheckID, exp.Module),
 				}}
 			default:
+				start = time.Now()
+				ranTool = true
 				res = javacheck.RunSpotless(ctx, javacheck.SpotlessOptions{
 					Common:       javacheck.Common{Runner: opts.Runner, JRE21Home: tools.jre21},
 					RepoRoot:     repoRoot,
@@ -768,6 +796,8 @@ func runCI(ctx context.Context, opts Options) Outcome {
 		case "archunit":
 			// Cross-module dependency cycle detection strictly requires the
 			// full-repository classes graph closure (never sliced by module).
+			start = time.Now()
+			ranTool = true
 			res = javacheck.RunArchUnit(ctx, javacheck.ArchUnitOptions{
 				Common:        javacheck.Common{Runner: opts.Runner, JRE21Home: tools.jre21},
 				RepoRoot:      repoRoot,
@@ -780,6 +810,8 @@ func runCI(ctx context.Context, opts Options) Outcome {
 				CompileStatus: compileStatus,
 			})
 		case "enforcer":
+			start = time.Now()
+			ranTool = true
 			res = javacheck.RunEnforcer(ctx, javacheck.EnforcerOptions{
 				Runner:         opts.Runner,
 				RepoRoot:       repoRoot,
@@ -791,7 +823,11 @@ func runCI(ctx context.Context, opts Options) Outcome {
 				Offline:        true,
 			})
 		}
-		res.DurationMs = time.Since(start).Milliseconds()
+		if ranTool {
+			elapsed := time.Since(start)
+			res.DurationMs = elapsed.Milliseconds()
+			timings[kind] += elapsed
+		}
 		if res.RuleCoverage != nil {
 			evidence[res.EvidenceRef] = map[string]any{"rule_coverage": res.RuleCoverage, "coverage_verified": res.CoverageVerified, "executed_count": res.ExecutedCount}
 		}
@@ -799,6 +835,7 @@ func runCI(ctx context.Context, opts Options) Outcome {
 		results = append(results, cloneResultForExpectation(res, exp))
 	}
 
+	tVerdict := time.Now()
 	bundle := verdict.ResultBundle{
 		SchemaVersion: verdict.SchemaVersion,
 		RunID:         plan.RunID,
@@ -815,18 +852,47 @@ func runCI(ctx context.Context, opts Options) Outcome {
 		return statusOutcome(verdict.StatusError, "ci", "generated_bundle_invalid", nil)
 	}
 
+	report := verdict.Adjudicate("run", plan, &bundle)
+	out, _ := json.MarshalIndent(report, "", "  ")
 	if opts.ResultsOutPath != "" {
+		evidencePath := opts.ResultsOutPath + ".evidence.json"
 		if len(evidence) > 0 {
-			detail, _ := json.MarshalIndent(map[string]any{"schema_version": 1, "evidence": evidence}, "", "  ")
-			if err := safeWriteResultFile(planFI, opts.PlanPath, opts.ResultsOutPath+".evidence.json", append(detail, '\n')); err != nil {
+			// Validate both paths upfront, stage and sync results.json first for consistent
+			// verdict_write_ms timing, then publish mandatory evidence before results.json.
+			if _, _, err := validateResultOutputPath(planFI, opts.PlanPath, evidencePath); err != nil {
 				return statusOutcome(verdict.StatusError, "ci", err.Error(), nil)
 			}
 		}
-		if err := safeWriteResultFile(planFI, opts.PlanPath, opts.ResultsOutPath, bundleBytes); err != nil {
+		tmpRes, realRes, err := stageResultFile(planFI, opts.PlanPath, opts.ResultsOutPath, bundleBytes)
+		if err != nil {
 			return statusOutcome(verdict.StatusError, "ci", err.Error(), nil)
 		}
+		timings["verdict_write"] = time.Since(tVerdict)
+		timingsMS := make(map[string]int64, len(timings))
+		for k, d := range timings {
+			timingsMS[k+"_ms"] = d.Milliseconds()
+		}
+		detail, _ := json.MarshalIndent(map[string]any{"schema_version": 1, "evidence": evidence, "timings_ms": timingsMS}, "", "  ")
+		detail = append(detail, '\n')
+		if len(evidence) > 0 {
+			if err := safeWriteResultFile(planFI, opts.PlanPath, evidencePath, detail); err != nil {
+				_ = os.Remove(tmpRes)
+				return statusOutcome(verdict.StatusError, "ci", err.Error(), nil)
+			}
+			if err := os.Rename(tmpRes, realRes); err != nil {
+				_ = os.Remove(tmpRes)
+				return statusOutcome(verdict.StatusError, "ci", "results_out_rename_failed", nil)
+			}
+		} else {
+			if err := os.Rename(tmpRes, realRes); err != nil {
+				_ = os.Remove(tmpRes)
+				return statusOutcome(verdict.StatusError, "ci", "results_out_rename_failed", nil)
+			}
+			if err := safeWriteResultFile(planFI, opts.PlanPath, evidencePath, detail); err != nil {
+				// Timings-only sidecar failure must not alter the adjudicated verdict.
+				fmt.Fprintf(os.Stderr, "warning: failed to write timings sidecar: %v\n", err)
+			}
+		}
 	}
-	report := verdict.Adjudicate("run", plan, &bundle)
-	out, _ := json.MarshalIndent(report, "", "  ")
 	return Outcome{ExitCode: report.ExitCode(), JSON: append(out, '\n')}
 }
