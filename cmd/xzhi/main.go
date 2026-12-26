@@ -111,7 +111,7 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 	jsonOut := fs.Bool("json", false, "output JSON")
 	strict := fs.Bool("strict", false, "exit 1 unless git, manifest, jre21, pmd, spotless_cli, and archunit_runner are all OK")
 	repo := fs.String("repo", "", "repository readiness")
-	stage := fs.String("stage", "", "pre-commit, ci or agent readiness")
+	stage := fs.String("stage", "", "pre-commit, ci, agent or sync readiness")
 	rules := fs.String("rules-pack", "", "verified rules pack for readiness")
 	evidence := fs.String("evidence-dir", "", "real CLI host evidence directory")
 	var manifestFlag multiOnceFlag
@@ -127,7 +127,7 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 		fmt.Fprintln(stderr, "error: --manifest cannot be empty")
 		return 2
 	}
-	if *stage != "" && *stage != "pre-commit" && *stage != "ci" && *stage != "agent" {
+	if *stage != "" && *stage != "pre-commit" && *stage != "ci" && *stage != "agent" && *stage != "sync" {
 		return 2
 	}
 	rep := doctor.RunWithOptions(ctx, nil, doctor.Options{ManifestPath: manifestFlag.val, Repo: *repo, Stage: *stage, RulesPack: *rules, Version: Version, EvidenceDir: *evidence})

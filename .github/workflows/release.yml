@@ -13,7 +13,7 @@ env:
   PMD_VERSION: "7.7.0"
   PMD_URL: "https://github.com/pmd/pmd/releases/download/pmd_releases/7.7.0/pmd-dist-7.7.0-bin.zip"
   PMD_SHA256: "be8bf68f6c1d66984bd9645a93e631b78a1c2f42f5f0f8719082fead67553940"
-  ACCEPTANCE_RULES_REF: "v2026.12.2-rc.2"
+  ACCEPTANCE_RULES_REF: "v2026.12.3-rc.1"
 
 jobs:
   build:
@@ -55,7 +55,7 @@ jobs:
 
       - name: Package acceptance rules
         shell: bash
-        run: bash .acceptance-rules/scripts/package-rules-pack.sh --version 2026.12.2 --out "$RUNNER_TEMP/acceptance-rules"
+        run: bash .acceptance-rules/scripts/package-rules-pack.sh --version 2026.12.3 --out "$RUNNER_TEMP/acceptance-rules"
 
       - name: Set up Go 1.25
         uses: actions/setup-go@v6
@@ -414,7 +414,7 @@ jobs:
         run: |
           ARCHIVE="dist/xzhi-runtime-${{ steps.meta.outputs.version }}-${{ matrix.target_os }}-${{ matrix.target_arch }}.tar.gz"
           if [ "${{ matrix.target_os }}" = windows ]; then ARCHIVE="dist/xzhi-runtime-${{ steps.meta.outputs.version }}-windows-amd64.zip"; fi
-          python scripts/tests/product_smoke.py --archive "$ARCHIVE" --rules-archive "$RUNNER_TEMP/acceptance-rules/xzhi-rules-2026.12.2.tar.gz"
+          python scripts/tests/product_smoke.py --archive "$ARCHIVE" --rules-archive "$RUNNER_TEMP/acceptance-rules/xzhi-rules-2026.12.3.tar.gz"
 
       - name: Upload bundle artifacts
         uses: actions/upload-artifact@v6

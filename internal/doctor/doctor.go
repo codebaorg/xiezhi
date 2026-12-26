@@ -468,8 +468,11 @@ func probeManifestToolCached(manifest *xzruntime.Manifest, manifestStatus string
 // (git + the five runtime bundle items) whose status is not OK.
 func StrictFailures(rep Report) []string {
 	required := []string{"manifest", "jre21", "pmd", "spotless_cli", "archunit_runner", "git"}
-	if rep.Stage == "pre-commit" {
+	switch rep.Stage {
+	case "pre-commit":
 		required = []string{"manifest", "gitleaks", "lefthook", "git"}
+	case "sync":
+		required = []string{"manifest", "rulesync"}
 	}
 	statusByName := make(map[string]string, len(rep.Tools))
 	for _, t := range rep.Tools {

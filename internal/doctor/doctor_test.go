@@ -432,3 +432,41 @@ func TestDoctorProbeToolPassesJavaHomeOnlyToJavaAndMvn(t *testing.T) {
 		t.Fatalf("git probe must not receive JAVA_HOME: %v", rec.envs["git"])
 	}
 }
+
+func TestStrictFailuresSyncStage(t *testing.T) {
+	missing := Report{
+		Stage: "sync",
+		Tools: []ToolCheck{
+			{Name: "manifest", Status: "OK"},
+			{Name: "rulesync", Status: "MISSING"},
+		},
+	}
+	if got := strings.Join(StrictFailures(missing), ","); got != "rulesync" {
+		t.Fatalf("expected rulesync failure for sync stage, got %q", got)
+	}
+	okRep := Report{
+		Stage: "sync",
+		Tools: []ToolCheck{
+			{Name: "manifest", Status: "OK"},
+			{Name: "rulesync", Status: "OK"},
+		},
+	}
+	if got := StrictFailures(okRep); len(got) != 0 {
+		t.Fatalf("expected no failures for ready sync stage, got %v", got)
+	}
+	// Default stage remains backward-compatible with older manifests without rulesync.
+	legacyDefault := Report{
+		Tools: []ToolCheck{
+			{Name: "manifest", Status: "OK"},
+			{Name: "jre21", Status: "OK"},
+			{Name: "pmd", Status: "OK"},
+			{Name: "spotless_cli", Status: "OK"},
+			{Name: "archunit_runner", Status: "OK"},
+			{Name: "git", Status: "OK"},
+			{Name: "rulesync", Status: "MISSING"},
+		},
+	}
+	if got := StrictFailures(legacyDefault); len(got) != 0 {
+		t.Fatalf("expected legacy default strict unchanged, got %v", got)
+	}
+}
