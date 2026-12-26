@@ -39,7 +39,6 @@ func ResolveCurrentPack(rootDir, currentXzhiVersion string) (Pack, error) {
 		BaseDir:            rootDir,
 		CurrentXzhiVersion: currentXzhiVersion,
 		ExpectedVersion:    ver,
-		StrictNoExtraFiles: true,
 	})
 }
 

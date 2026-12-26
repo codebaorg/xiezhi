@@ -537,11 +537,11 @@ func (w configWire) toConfig() (Config, error) {
 		if w.AgentHooks.MaxOutputLines != nil {
 			ah.MaxOutputLines = *w.AgentHooks.MaxOutputLines
 		}
-		if !ah.AllowContinue && ah.StopMaxRetries != 0 {
-			return Config{}, fmt.Errorf("stop_max_retries_must_be_zero_when_disabled")
+		if ah.AllowContinue {
+			return Config{}, fmt.Errorf("stop_continuation_removed")
 		}
-		if ah.AllowContinue && (ah.StopMaxRetries < 1 || ah.StopMaxRetries > 2) {
-			return Config{}, fmt.Errorf("stop_max_retries_out_of_range")
+		if ah.StopMaxRetries != 0 {
+			return Config{}, fmt.Errorf("stop_max_retries_must_be_zero")
 		}
 		if ah.StepTimeoutSeconds < 1 || ah.StepTimeoutSeconds > 60 {
 			return Config{}, fmt.Errorf("step_timeout_out_of_range")

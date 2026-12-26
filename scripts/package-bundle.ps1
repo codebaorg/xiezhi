@@ -155,10 +155,6 @@ function Write-Utf8NoBomLF([string]$Path, [string]$Content) {
   [System.IO.File]::WriteAllText($Path, $lf, $Utf8NoBom)
 }
 
-function Json-Escape([string]$s) {
-  return $s.Replace("\", "\\").Replace('"', '\"')
-}
-
 # --- Validate arguments ---
 if ($Version -notmatch '^[A-Za-z0-9._+-]+$' -or $Version.Contains("..") -or $Version.StartsWith(".") -or $Version.StartsWith("-")) {
   Fail "invalid -Version: $Version"
@@ -378,51 +374,33 @@ try {
   if ($LASTEXITCODE -ne 0) { Fail "pinned Git tool download failed" }
 
   # 6. Generate strict schema_version=1 manifest.json (UTF-8 no BOM, LF, Windows backslash paths)
-  $toolEntries = [System.Collections.Generic.List[string]]::new()
-  $xzhiSha = Get-LowerSha256 (Join-Path $StageDir "bin\xzhi.exe")
-  $xzhiInstallPath = "$InstallPrefix\bin\xzhi.exe"
-  $toolEntries.Add(
-    "    `"xzhi`": {`n" +
-    "      `"version`": `"$(Json-Escape $Version)`",`n" +
-    "      `"path`": `"$(Json-Escape $xzhiInstallPath)`",`n" +
-    "      `"sha256`": `"$xzhiSha`"`n" +
-    "    }"
-  )
+  $tools = [ordered]@{
+    xzhi = [ordered]@{
+      version = $Version
+      path    = "$InstallPrefix\bin\xzhi.exe"
+      sha256  = (Get-LowerSha256 (Join-Path $StageDir "bin\xzhi.exe"))
+    }
+  }
 
   if ($JreIncluded) {
-    $javaVer = Read-JavaVersion $StageJreDir
-    $javaSha = Get-LowerSha256 (Join-Path $StageJreDir "bin\java.exe")
-    $javaInstallPath = "$InstallPrefix\jre-21\bin\java.exe"
-    $toolEntries.Add(
-      "    `"rule_runner_jdk`": {`n" +
-      "      `"version`": `"$(Json-Escape $javaVer)`",`n" +
-      "      `"path`": `"$(Json-Escape $javaInstallPath)`",`n" +
-      "      `"sha256`": `"$javaSha`"`n" +
-      "    }"
-    )
+    $tools["rule_runner_jdk"] = [ordered]@{
+      version = (Read-JavaVersion $StageJreDir)
+      path    = "$InstallPrefix\jre-21\bin\java.exe"
+      sha256  = (Get-LowerSha256 (Join-Path $StageJreDir "bin\java.exe"))
+    }
   }
 
   if ($ToolsIncluded) {
-    $spotlessVer = Read-PomVersion (Join-Path $RepoRoot "tools\spotless-cli\pom.xml") "1.0.0"
-    $archunitVer = Read-PomVersion (Join-Path $RepoRoot "tools\archunit-runner\pom.xml") "1.0.0"
-    $spotlessSha = Get-LowerSha256 (Join-Path $StageDir "tools\spotless-cli.jar")
-    $archunitSha = Get-LowerSha256 (Join-Path $StageDir "tools\archunit-runner.jar")
-    $spotlessInstallPath = "$InstallPrefix\tools\spotless-cli.jar"
-    $archunitInstallPath = "$InstallPrefix\tools\archunit-runner.jar"
-    $toolEntries.Add(
-      "    `"spotless_cli`": {`n" +
-      "      `"version`": `"$(Json-Escape $spotlessVer)`",`n" +
-      "      `"path`": `"$(Json-Escape $spotlessInstallPath)`",`n" +
-      "      `"sha256`": `"$spotlessSha`"`n" +
-      "    }"
-    )
-    $toolEntries.Add(
-      "    `"archunit_runner`": {`n" +
-      "      `"version`": `"$(Json-Escape $archunitVer)`",`n" +
-      "      `"path`": `"$(Json-Escape $archunitInstallPath)`",`n" +
-      "      `"sha256`": `"$archunitSha`"`n" +
-      "    }"
-    )
+    $tools["spotless_cli"] = [ordered]@{
+      version = (Read-PomVersion (Join-Path $RepoRoot "tools\spotless-cli\pom.xml") "1.0.0")
+      path    = "$InstallPrefix\tools\spotless-cli.jar"
+      sha256  = (Get-LowerSha256 (Join-Path $StageDir "tools\spotless-cli.jar"))
+    }
+    $tools["archunit_runner"] = [ordered]@{
+      version = (Read-PomVersion (Join-Path $RepoRoot "tools\archunit-runner\pom.xml") "1.0.0")
+      path    = "$InstallPrefix\tools\archunit-runner.jar"
+      sha256  = (Get-LowerSha256 (Join-Path $StageDir "tools\archunit-runner.jar"))
+    }
   }
 
   if ($PmdIncluded) {
@@ -436,30 +414,27 @@ try {
     if ([string]::IsNullOrEmpty($pmdVer) -or $pmdVer -notmatch '^[A-Za-z0-9._+-]+$') {
       Fail "invalid PMD version parsed from $($pmdCore.Name)"
     }
-    $pmdSha = Get-LowerSha256 $pmdBin
-    $pmdInstallPath = "$InstallPrefix\tools\pmd\bin\pmd.bat"
-    $toolEntries.Add(
-      "    `"pmd`": {`n" +
-      "      `"version`": `"$(Json-Escape $pmdVer)`",`n" +
-      "      `"path`": `"$(Json-Escape $pmdInstallPath)`",`n" +
-      "      `"sha256`": `"$pmdSha`"`n" +
-      "    }"
-    )
+    $tools["pmd"] = [ordered]@{
+      version = $pmdVer
+      path    = "$InstallPrefix\tools\pmd\bin\pmd.bat"
+      sha256  = (Get-LowerSha256 $pmdBin)
+    }
   }
 
   $gitTools = (Get-Content -LiteralPath (Join-Path $StageDir "tool-sources.json") -Raw | ConvertFrom-Json).tools
-  foreach ($name in @("gitleaks", "lefthook")) {
+  foreach ($name in @("gitleaks", "lefthook", "rulesync")) {
     $entry = $gitTools.$name
-    $toolEntries.Add("    `"$name`": " + (([ordered]@{version=$entry.version; path=(Join-Path $InstallPrefix $entry.path); sha256=$entry.sha256}) | ConvertTo-Json -Compress))
+    $tools[$name] = [ordered]@{
+      version = $entry.version
+      path    = (Join-Path $InstallPrefix $entry.path)
+      sha256  = $entry.sha256
+    }
   }
 
-  $manifestJson =
-    "{`n" +
-    "  `"schema_version`": 1,`n" +
-    "  `"tools`": {`n" +
-    ($toolEntries -join ",`n") + "`n" +
-    "  }`n" +
-    "}`n"
+  $manifestJson = ([ordered]@{
+    schema_version = 1
+    tools          = $tools
+  } | ConvertTo-Json -Depth 5) + "`n"
 
   Write-Utf8NoBomLF (Join-Path $StageDir "manifest.json") $manifestJson
 

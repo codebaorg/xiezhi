@@ -35,7 +35,8 @@ func TestParseStrictConfigConstraints(t *testing.T) {
 		{"copy action rejected", `{"schema_version": 1, "protected_paths": [{"pattern": "a/**", "allow_actions": ["copy"]}]}`},
 		{"unapproved hint", `{"schema_version": 1, "path_hints": ["custom free text"]}`},
 		{"retries without allow_continue", `{"schema_version": 1, "agent_hooks": {"allow_continue": false, "stop_max_retries": 1}}`},
-		{"retries > 2", `{"schema_version": 1, "agent_hooks": {"allow_continue": true, "stop_max_retries": 3}}`},
+		{"allow_continue removed", `{"schema_version": 1, "agent_hooks": {"allow_continue": true, "stop_max_retries": 0}}`},
+		{"allow_continue with retries removed", `{"schema_version": 1, "agent_hooks": {"allow_continue": true, "stop_max_retries": 2}}`},
 		{"total < step", `{"schema_version": 1, "agent_hooks": {"step_timeout_seconds": 40, "total_timeout_seconds": 20}}`},
 	}
 	for _, tc := range invalidCases {

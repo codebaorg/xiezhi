@@ -63,6 +63,22 @@ type State struct {
 func (r Result) JSON() []byte { b, _ := json.MarshalIndent(r, "", "  "); return append(b, '\n') }
 func (r Result) Human() string {
 	summary := fmt.Sprintf("xzhi setup mode=%s status=%s git_hooks=%s architecture=%s agent_hosts=UNVERIFIED\n", r.Mode, r.Status, r.Readiness["git_hooks"], r.Readiness["architecture"]) + r.Error + "\n"
+	if r.Init != nil {
+		for _, c := range r.Init.Conflicts {
+			summary += "init conflict: " + c + "\n"
+		}
+		for _, e := range r.Init.Errors {
+			summary += "init error: " + e + "\n"
+		}
+	}
+	if r.Sync != nil {
+		for _, c := range r.Sync.Conflicts {
+			summary += "sync conflict: " + c + "\n"
+		}
+		for _, e := range r.Sync.Errors {
+			summary += "sync error: " + e + "\n"
+		}
+	}
 	if r.Candidate != nil {
 		b, _ := json.MarshalIndent(r.Candidate, "", "  ")
 		summary += "Architecture candidate (requires confirmation)\n" + string(b) + "\n"
@@ -212,7 +228,7 @@ func Run(ctx context.Context, o Options) (res Result) {
 	for _, event := range events {
 		managedPaths = append(managedPaths, ".git/hooks/"+event)
 	}
-	managedPaths = append(managedPaths, StatePath)
+	managedPaths = append(managedPaths, synccmd.StatePath, StatePath)
 	snapshots, err := capture(root, managedPaths)
 	if err != nil {
 		return fail("setup_snapshot_failed")
@@ -314,7 +330,7 @@ func Run(ctx context.Context, o Options) (res Result) {
 		o.Client = old.Client
 	}
 	initOpts := initcmd.Options{Repo: repo, Mode: initcmd.ModeApply, PlanOnly: true, Client: o.Client, XzhiBin: o.Launcher, ConfigPath: filepath.Join(repo, initcmd.ConfigYAMLRel), GitleaksBin: o.GitleaksBin, GitleaksSHA256: o.GitleaksSHA256, GitleaksConfig: o.GitleaksConfig, GitleaksIgnore: o.GitleaksIgnore}
-	syncOpts := synccmd.Options{Repo: repo, Source: o.RulesPack, Client: synccmd.Client(o.Client), Mode: synccmd.ModeApply, PlanOnly: true, XzhiVersion: o.Version}
+	syncOpts := synccmd.Options{Repo: repo, Source: o.RulesPack, Client: synccmd.Client(o.Client), Mode: synccmd.ModeApply, ManifestPath: o.Manifest}
 	if o.Mode == "uninstall" {
 		initOpts.Mode = initcmd.ModeUninstall
 		syncOpts.Mode = synccmd.ModeUninstall
@@ -325,7 +341,9 @@ func Run(ctx context.Context, o Options) (res Result) {
 	if ir.ExitCode != 0 || len(ir.Conflicts) > 0 {
 		return fail("init_preflight_failed")
 	}
-	sr := synccmd.Run(ctx, syncOpts)
+	// Plan sync once and reuse the exact validated plan during commit (avoids running rulesync twice).
+	syncPlan := synccmd.PlanSync(ctx, syncOpts)
+	sr := syncPlan.Result
 	res.Sync = &sr
 	if sr.ExitCode != 0 || len(sr.Conflicts) > 0 {
 		return fail("sync_preflight_failed")
@@ -479,15 +497,13 @@ func Run(ctx context.Context, o Options) (res Result) {
 		return nil
 	}
 	initOpts.Mutate = mutate
-	syncOpts.Mutate = mutate
 	initOpts.PlanOnly = false
 	ir = initcmd.Run(initOpts)
 	res.Init = &ir
 	if ir.ExitCode != 0 {
 		return fail("init_apply_failed")
 	}
-	syncOpts.PlanOnly = false
-	sr = synccmd.Run(ctx, syncOpts)
+	sr = syncPlan.Commit(mutate)
 	res.Sync = &sr
 	if sr.ExitCode != 0 {
 		return fail("sync_apply_failed")
@@ -521,6 +537,7 @@ func Run(ctx context.Context, o Options) (res Result) {
 		}
 	}
 	success = true
+	syncPlan.CleanupEmptyDirs()
 	res.Status = "ready"
 	res.ExitCode = 0
 	res.Readiness["git_hooks"] = "READY"

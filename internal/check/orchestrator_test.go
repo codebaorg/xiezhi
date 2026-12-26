@@ -13,11 +13,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"xiezhi/internal/executil"
 	"xiezhi/internal/fastcheck"
-	"xiezhi/internal/hooks"
 	"xiezhi/internal/verdict"
 )
 
@@ -59,35 +57,34 @@ func TestPostToolNoSecretLeakOnTrailingToken(t *testing.T) {
 	}
 }
 
-func TestStopRealCheckAndContinuation(t *testing.T) {
+func TestStopReadOnlyAndAllowContinueRejected(t *testing.T) {
 	repo := t.TempDir()
 	runGitTest(t, repo, "init", "-b", "main")
 	_ = os.WriteFile(filepath.Join(repo, "bad.json"), []byte(`{broken`), 0o644)
 
-	cfgPath := filepath.Join(t.TempDir(), "cfg.json")
-	_ = os.WriteFile(cfgPath, []byte(`{"schema_version":1,"rules":{"gitleaks":"block","fastcheck":"block","commit_msg":"block"},"agent_hooks":{"allow_continue":true,"stop_max_retries":2}}`), 0o600)
-	ledgerDir := filepath.Join(t.TempDir(), "ledger")
-
+	cfgDefault := filepath.Join(t.TempDir(), "cfg-default.json")
+	_ = os.WriteFile(cfgDefault, []byte(`{"schema_version":1,"rules":{"gitleaks":"block","fastcheck":"block","commit_msg":"block"}}`), 0o600)
 	payload := `{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1","tool_use_id":"u1","cwd":"` + repo + `"}`
 	out1 := Run(context.Background(), Options{
-		Stage: "stop", Client: "claude", RepoPath: repo, ConfigPath: cfgPath,
-		LedgerDir: ledgerDir, Stdin: strings.NewReader(payload),
+		Stage: "stop", Client: "claude", RepoPath: repo, ConfigPath: cfgDefault,
+		Stdin: strings.NewReader(payload),
 	})
 	if out1.ExitCode != 0 {
 		t.Fatalf("stop must exit 0, got %d", out1.ExitCode)
 	}
-	if !strings.Contains(string(out1.JSON), `"decision":"block"`) {
-		t.Fatalf("expected first Stop with broken json to emit decision:block, got %s", out1.JSON)
+	if strings.Contains(string(out1.JSON), `"decision":"block"`) || !strings.Contains(string(out1.JSON), "json-syntax") {
+		t.Fatalf("expected read-only systemMessage with json-syntax and no decision:block, got %s", out1.JSON)
 	}
 
-	// Second call with SAME file content (no progress) must emit [UNRESOLVED] and NOT block!
-	payload2 := `{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1","tool_use_id":"u2","cwd":"` + repo + `"}`
+	// Old config with allow_continue:true MUST fail closed with config_load_failed (never silently ignored!).
+	cfgLegacy := filepath.Join(t.TempDir(), "cfg-legacy.json")
+	_ = os.WriteFile(cfgLegacy, []byte(`{"schema_version":1,"rules":{"gitleaks":"block","fastcheck":"block","commit_msg":"block"},"agent_hooks":{"allow_continue":true,"stop_max_retries":2}}`), 0o600)
 	out2 := Run(context.Background(), Options{
-		Stage: "stop", Client: "claude", RepoPath: repo, ConfigPath: cfgPath,
-		LedgerDir: ledgerDir, Stdin: strings.NewReader(payload2),
+		Stage: "stop", Client: "claude", RepoPath: repo, ConfigPath: cfgLegacy,
+		Stdin: strings.NewReader(payload),
 	})
-	if strings.Contains(string(out2.JSON), `"decision":"block"`) || !strings.Contains(string(out2.JSON), "no_progress") {
-		t.Fatalf("expected no_progress unresolved without block, got %s", out2.JSON)
+	if out2.ExitCode != 0 || !strings.Contains(string(out2.JSON), "config_load_failed") || strings.Contains(string(out2.JSON), `"decision":"block"`) {
+		t.Fatalf("expected legacy allow_continue:true to fail closed with config_load_failed, got %d: %s", out2.ExitCode, out2.JSON)
 	}
 }
 
@@ -285,7 +282,7 @@ func TestStopExplicitSubdirUsesRealRepoRoot(t *testing.T) {
 	}
 }
 
-func TestStopExplicitAllowContinueFalseBeatsConfigAndDeletedMigrationCaught(t *testing.T) {
+func TestStopDeletedMigrationCaughtZeroContinuation(t *testing.T) {
 	repo := t.TempDir()
 	runGitTest(t, repo, "init", "-b", "main")
 	_ = os.MkdirAll(filepath.Join(repo, "src/main/resources/db/migration"), 0o755)
@@ -295,11 +292,10 @@ func TestStopExplicitAllowContinueFalseBeatsConfigAndDeletedMigrationCaught(t *t
 	_ = os.Remove(filepath.Join(repo, "src/main/resources/db/migration/V1.sql"))
 
 	cfgPath := filepath.Join(t.TempDir(), "cfg.json")
-	_ = os.WriteFile(cfgPath, []byte(`{"schema_version":1,"rules":{"gitleaks":"block","fastcheck":"block","commit_msg":"block"},"agent_hooks":{"allow_continue":true,"stop_max_retries":2}}`), 0o600)
+	_ = os.WriteFile(cfgPath, []byte(`{"schema_version":1,"rules":{"gitleaks":"block","fastcheck":"block","commit_msg":"block"}}`), 0o600)
 	payload := `{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1"}`
 	out := Run(context.Background(), Options{
 		Stage: "stop", Client: "claude", RepoPath: repo, ConfigPath: cfgPath,
-		LedgerDir: t.TempDir(), AllowContinueSet: true, AllowContinue: false,
 		Stdin: strings.NewReader(payload),
 	})
 	if out.ExitCode != 0 {
@@ -307,7 +303,7 @@ func TestStopExplicitAllowContinueFalseBeatsConfigAndDeletedMigrationCaught(t *t
 	}
 	s := string(out.JSON)
 	if strings.Contains(s, `"decision":"block"`) {
-		t.Fatalf("explicit --allow-continue=false MUST override config allow_continue=true: %s", s)
+		t.Fatalf("Stop MUST never emit decision:block: %s", s)
 	}
 	if !strings.Contains(s, "protected_path_delete_denied") {
 		t.Fatalf("expected deleted migration caught by Stop porcelain parser, got %s", s)
@@ -385,14 +381,10 @@ func TestCarriageReturnRepoPathDoesNotSwitchRepos(t *testing.T) {
 
 	outStop := Run(context.Background(), Options{
 		Stage: "stop", Client: "claude", RepoPath: crRepo, CallerCWD: crRepo, ConfigPath: cfgPath,
-		AllowContinueSet: true, AllowContinue: true,
-		LedgerDir: filepath.Join(crRepo, "ledger"), Stdin: strings.NewReader(`{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1"}`),
+		Stdin: strings.NewReader(`{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1"}`),
 	})
 	if !strings.Contains(string(outStop.JSON), "json-syntax") {
 		t.Fatalf("P0-E: expected carriage\\r Stop to catch its OWN bad.json, got %s", outStop.JSON)
-	}
-	if _, err := os.Stat(filepath.Join(crRepo, "ledger")); !os.IsNotExist(err) {
-		t.Fatalf("P0-E: Stop must NOT create ledger inside carriage\\r repo!")
 	}
 }
 
@@ -442,159 +434,6 @@ func TestCommitMsgSeparateGitDirTrailingCR(t *testing.T) {
 	})
 	if outSib.ExitCode != 2 {
 		t.Fatalf("P0-E: sibling metadata/COMMIT_EDITMSG must be rejected ERROR (2), got %d: %s", outSib.ExitCode, outSib.JSON)
-	}
-}
-
-func TestStopCleanOutsideCWDDoesNotClearLedger(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	repo := t.TempDir()
-	outside := t.TempDir()
-	runGitTest(t, repo, "init", "-b", "main")
-	cfgPath := filepath.Join(t.TempDir(), "cfg.json")
-	_ = os.WriteFile(cfgPath, []byte(`{"schema_version":1,"rules":{"gitleaks":"block","fastcheck":"block","commit_msg":"block"},"agent_hooks":{"allow_continue":true,"stop_max_retries":2}}`), 0o600)
-	ledgerDir := filepath.Join(t.TempDir(), "ledger")
-
-	// Seed an exhausted record via broken file stop with cwd=repo.
-	badFile := filepath.Join(repo, "bad.json")
-	_ = os.WriteFile(badFile, []byte("{broken"), 0o644)
-	p1 := `{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1","tool_use_id":"u1","cwd":"` + repo + `"}`
-	out1 := Run(context.Background(), Options{
-		Stage: "stop", Client: "claude", RepoPath: repo, CallerCWD: repo, ConfigPath: cfgPath,
-		LedgerDir: ledgerDir, Stdin: strings.NewReader(p1),
-	})
-	if !strings.Contains(string(out1.JSON), `"decision":"block"`) {
-		t.Fatalf("expected initial block, got %s", out1.JSON)
-	}
-	// Now repo is clean, but cwd is OUTSIDE repo -> MUST NOT clear ledger!
-	_ = os.Remove(badFile)
-	pCleanOut := `{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1","tool_use_id":"u2","cwd":"` + outside + `"}`
-	outClean := Run(context.Background(), Options{
-		Stage: "stop", Client: "claude", RepoPath: repo, CallerCWD: repo, ConfigPath: cfgPath,
-		LedgerDir: ledgerDir, Stdin: strings.NewReader(pCleanOut),
-	})
-	if outClean.ExitCode != 0 || string(outClean.JSON) != "{}\n" {
-		t.Fatalf("expected clean Stop {}, got %d: %s", outClean.ExitCode, outClean.JSON)
-	}
-	// Confirm ledger JSON still exists!
-	entries, err := os.ReadDir(ledgerDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	jsonCount := 0
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".json") {
-			jsonCount++
-		}
-	}
-	if jsonCount == 0 {
-		t.Fatal("C4: clean Stop with outside cwd MUST NOT clear existing ledger record!")
-	}
-	// Missing cwd on dirty Stop MUST return uncertain_attribution (no block), and on clean Stop MUST NOT clear ledger!
-	_ = os.WriteFile(badFile, []byte("{broken"), 0o644)
-	pDirtyNoCWD := `{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1","tool_use_id":"u3"}`
-	outNoCWD := Run(context.Background(), Options{
-		Stage: "stop", Client: "claude", RepoPath: repo, CallerCWD: repo, ConfigPath: cfgPath,
-		LedgerDir: ledgerDir, Stdin: strings.NewReader(pDirtyNoCWD),
-	})
-	if strings.Contains(string(outNoCWD.JSON), `"decision":"block"`) || !strings.Contains(string(outNoCWD.JSON), "uncertain_attribution") {
-		t.Fatalf("C4 P1: missing cwd on dirty Stop must return uncertain_attribution without block, got %s", outNoCWD.JSON)
-	}
-	_ = os.Remove(badFile)
-	pCleanNoCWD := `{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1","tool_use_id":"u4"}`
-	outCleanNoCWD := Run(context.Background(), Options{
-		Stage: "stop", Client: "claude", RepoPath: repo, CallerCWD: repo, ConfigPath: cfgPath,
-		LedgerDir: ledgerDir, Stdin: strings.NewReader(pCleanNoCWD),
-	})
-	if outCleanNoCWD.ExitCode != 0 || string(outCleanNoCWD.JSON) != "{}\n" {
-		t.Fatalf("expected clean Stop {}, got %d: %s", outCleanNoCWD.ExitCode, outCleanNoCWD.JSON)
-	}
-	entries2, _ := os.ReadDir(ledgerDir)
-	jsonCount2 := 0
-	for _, e := range entries2 {
-		if strings.HasSuffix(e.Name(), ".json") {
-			jsonCount2++
-		}
-	}
-	if jsonCount2 == 0 {
-		t.Fatal("C4 P1: clean Stop with missing cwd MUST NOT clear existing ledger record!")
-	}
-	// Invalid cwd (nonexistent dir inside repo, regular file .git/HEAD, whitespace) must be uncertain_attribution!
-	_ = os.WriteFile(badFile, []byte("{broken"), 0o644)
-	for name, badCWD := range map[string]string{
-		"nonexistent": filepath.Join(repo, "does-not-exist"),
-		"file":        filepath.Join(repo, ".git", "HEAD"),
-		"whitespace":  "   ",
-	} {
-		p := `{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1","tool_use_id":"u-` + name + `","cwd":"` + badCWD + `"}`
-		out := Run(context.Background(), Options{
-			Stage: "stop", Client: "claude", RepoPath: repo, CallerCWD: repo, ConfigPath: cfgPath,
-			LedgerDir: ledgerDir, Stdin: strings.NewReader(p),
-		})
-		if strings.Contains(string(out.JSON), `"decision":"block"`) || !strings.Contains(string(out.JSON), "uncertain_attribution") {
-			t.Fatalf("P1-2 cwd=%s: expected uncertain_attribution without block, got %s", name, out.JSON)
-		}
-	}
-}
-
-func TestStopStaleCleanCannotClearNewerDirtyBudget(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	repo := t.TempDir()
-	runGitTest(t, repo, "init", "-b", "main")
-	cfgPath := filepath.Join(t.TempDir(), "cfg.json")
-	_ = os.WriteFile(cfgPath, []byte(`{"schema_version":1,"rules":{"gitleaks":"block","fastcheck":"block","commit_msg":"block"},"agent_hooks":{"allow_continue":true,"stop_max_retries":2}}`), 0o600)
-	ledgerDir := filepath.Join(t.TempDir(), "ledger")
-
-	badFile := filepath.Join(repo, "bad.json")
-	_ = os.WriteFile(badFile, []byte("{v1"), 0o644)
-	p1 := `{"hook_event_name":"Stop","session_id":"s-cas","turn_id":"t1","tool_use_id":"e1","cwd":"` + repo + `"}`
-	out1 := Run(context.Background(), Options{
-		Stage: "stop", Client: "claude", RepoPath: repo, CallerCWD: repo, ConfigPath: cfgPath,
-		LedgerDir: ledgerDir, Stdin: strings.NewReader(p1),
-	})
-	if !strings.Contains(string(out1.JSON), `"decision":"block"`) {
-		t.Fatalf("expected t1 block, got %s", out1.JSON)
-	}
-
-	// Capture revision R1 (as clean t1 would do BEFORE checking files).
-	realRepo, _ := filepath.EvalSymlinks(repo)
-	l, err := hooks.NewLedger(ledgerDir, realRepo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t1Parts := hooks.LedgerKeyParts{RepoRoot: realRepo, Worktree: realRepo, Client: "claude", SessionID: "s-cas", AgentID: "", LogicalTurn: "t1"}
-	snap1 := l.Snapshot(context.Background(), t1Parts)
-	if snap1.Status != hooks.SnapshotPresent {
-		t.Fatalf("expected SnapshotPresent, got %+v", snap1)
-	}
-
-	// Dirty t2 arrives and consumes retry #2 -> advances state revision to R2.
-	_ = os.WriteFile(badFile, []byte("{v2"), 0o644)
-	p2 := `{"hook_event_name":"Stop","session_id":"s-cas","turn_id":"t2","parent_turn_id":"t1","stop_hook_active":true,"tool_use_id":"e2","cwd":"` + repo + `"}`
-	out2 := Run(context.Background(), Options{
-		Stage: "stop", Client: "claude", RepoPath: repo, CallerCWD: repo, ConfigPath: cfgPath,
-		LedgerDir: ledgerDir, Stdin: strings.NewReader(p2),
-	})
-	if !strings.Contains(string(out2.JSON), `"decision":"block"`) {
-		t.Fatalf("expected t2 block (#2), got %s", out2.JSON)
-	}
-
-	// Stale clean t1 attempts conditional clear with R1 -> MUST fail with ErrStaleRevision, leaving R2 intact!
-	if err := l.ClearIfRevisionMatches(context.Background(), t1Parts, "", snap1.Revision); err != hooks.ErrStaleRevision {
-		t.Fatalf("Round 6 P0: stale clean t1 MUST fail with ErrStaleRevision, got %v", err)
-	}
-
-	// Replaying t2 (with or without parent) on v2 MUST NOT emit a 3rd block!
-	p2Replay := `{"hook_event_name":"Stop","session_id":"s-cas","turn_id":"t2","tool_use_id":"e3","cwd":"` + repo + `"}`
-	out3 := Run(context.Background(), Options{
-		Stage: "stop", Client: "claude", RepoPath: repo, CallerCWD: repo, ConfigPath: cfgPath,
-		LedgerDir: ledgerDir, Stdin: strings.NewReader(p2Replay),
-	})
-	if strings.Contains(string(out3.JSON), `"decision":"block"`) {
-		t.Fatalf("Round 6 P0: replayed t2 MUST NOT emit 3rd block: %s", out3.JSON)
 	}
 }
 
@@ -697,304 +536,6 @@ func TestCIRoundTripAndLongIDRejected(t *testing.T) {
 	outBad := Run(context.Background(), Options{Stage: "ci", PlanPath: badPath})
 	if outBad.ExitCode != 2 {
 		t.Fatalf("oversized check_id must return ERROR (2), got %d: %s", outBad.ExitCode, outBad.JSON)
-	}
-}
-
-func writeStopConfig(t *testing.T) string {
-	t.Helper()
-	cfgPath := filepath.Join(t.TempDir(), "cfg.json")
-	if err := os.WriteFile(cfgPath, []byte(`{"schema_version":1,"rules":{"gitleaks":"block","fastcheck":"block","commit_msg":"block"},"agent_hooks":{"allow_continue":true,"stop_max_retries":2}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	return cfgPath
-}
-
-func stopStatePaths(t *testing.T, ledgerDir string) []string {
-	t.Helper()
-	entries, err := os.ReadDir(ledgerDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		t.Fatal(err)
-	}
-	var out []string
-	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".state.json") {
-			out = append(out, filepath.Join(ledgerDir, e.Name()))
-		}
-	}
-	return out
-}
-
-func runStopCheck(t *testing.T, repo, cfgPath, ledgerDir, client, payload string, mutate func(*Options)) Outcome {
-	t.Helper()
-	opts := Options{
-		Stage: "stop", Client: client, RepoPath: repo, CallerCWD: repo,
-		ConfigPath: cfgPath, LedgerDir: ledgerDir, Stdin: strings.NewReader(payload),
-	}
-	if mutate != nil {
-		mutate(&opts)
-	}
-	return Run(context.Background(), opts)
-}
-
-func TestStopCleanAfterFixingUntrackedBadJSONClearsLedgerAndFreshTurn(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	for _, client := range []string{"claude", "codex"} {
-		t.Run(client, func(t *testing.T) {
-			repo := t.TempDir()
-			runGitTest(t, repo, "init", "-b", "main")
-			if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("init\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			runGitTest(t, repo, "add", "README.md")
-			runGitTest(t, repo, "commit", "-m", "chore: init")
-			cfgPath := writeStopConfig(t)
-			ledgerDir := filepath.Join(t.TempDir(), "ledger")
-			bad := filepath.Join(repo, "bad.json")
-			_ = os.WriteFile(bad, []byte("{v1"), 0o644)
-
-			p1 := `{"hook_event_name":"Stop","session_id":"s-loop","turn_id":"t1","tool_use_id":"e1","cwd":"` + repo + `"}`
-			out1 := runStopCheck(t, repo, cfgPath, ledgerDir, client, p1, nil)
-			if !strings.Contains(string(out1.JSON), `"decision":"block"`) {
-				t.Fatalf("expected t1 block, got %s", out1.JSON)
-			}
-			if len(stopStatePaths(t, ledgerDir)) != 1 {
-				t.Fatal("expected one ledger state after t1 block")
-			}
-
-			// Agent repairs the untracked bad.json but does NOT commit it.
-			_ = os.WriteFile(bad, []byte("{\"ok\": true}\n"), 0o644)
-			p2 := `{"hook_event_name":"Stop","session_id":"s-loop","turn_id":"t2","parent_turn_id":"t1","stop_hook_active":true,"tool_use_id":"e2","cwd":"` + repo + `"}`
-			out2 := runStopCheck(t, repo, cfgPath, ledgerDir, client, p2, nil)
-			if out2.ExitCode != 0 || string(out2.JSON) != "{}\n" {
-				t.Fatalf("R8 P0-1: repaired clean Stop must return {}, got %d: %s", out2.ExitCode, out2.JSON)
-			}
-			if paths := stopStatePaths(t, ledgerDir); len(paths) != 0 {
-				t.Fatalf("R8 P0-1: repaired clean Stop must clear ledger, remaining=%v", paths)
-			}
-
-			// Fresh logical turn t3 (no parent/active) works cleanly and opens a new budget.
-			p3clean := `{"hook_event_name":"Stop","session_id":"s-loop","turn_id":"t3","tool_use_id":"e3","cwd":"` + repo + `"}`
-			out3clean := runStopCheck(t, repo, cfgPath, ledgerDir, client, p3clean, nil)
-			if out3clean.ExitCode != 0 || string(out3clean.JSON) != "{}\n" {
-				t.Fatalf("R8 P0-1: fresh t3 clean Stop must return {}, got %d: %s", out3clean.ExitCode, out3clean.JSON)
-			}
-			_ = os.WriteFile(bad, []byte("{v3"), 0o644)
-			p3dirty := `{"hook_event_name":"Stop","session_id":"s-loop","turn_id":"t3","tool_use_id":"e4","cwd":"` + repo + `"}`
-			out3dirty := runStopCheck(t, repo, cfgPath, ledgerDir, client, p3dirty, nil)
-			if !strings.Contains(string(out3dirty.JSON), `"decision":"block"`) {
-				t.Fatalf("R8 P0-1: fresh t3 after cleanup must open a new budget and block, got %s", out3dirty.JSON)
-			}
-			paths := stopStatePaths(t, ledgerDir)
-			if len(paths) != 1 {
-				t.Fatalf("expected one fresh t3 ledger state, got %v", paths)
-			}
-			raw, err := os.ReadFile(paths[0])
-			if err != nil {
-				t.Fatal(err)
-			}
-			var rec hooks.LedgerRecord
-			if err := json.Unmarshal(raw, &rec); err != nil {
-				t.Fatal(err)
-			}
-			if rec.RetriesUsed != 1 {
-				t.Fatalf("fresh t3 must start with retries_used=1, got %d", rec.RetriesUsed)
-			}
-		})
-	}
-}
-
-func TestStopCleanAfterFixingTrackedFileClearsLedger(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	repo := t.TempDir()
-	runGitTest(t, repo, "init", "-b", "main")
-	app := filepath.Join(repo, "app.json")
-	_ = os.WriteFile(app, []byte("{\"v\":1}\n"), 0o644)
-	runGitTest(t, repo, "add", "app.json")
-	runGitTest(t, repo, "commit", "-m", "chore: init")
-	cfgPath := writeStopConfig(t)
-	ledgerDir := filepath.Join(t.TempDir(), "ledger")
-
-	_ = os.WriteFile(app, []byte("{broken"), 0o644)
-	p1 := `{"hook_event_name":"Stop","session_id":"s-tracked","turn_id":"t1","tool_use_id":"e1","cwd":"` + repo + `"}`
-	out1 := runStopCheck(t, repo, cfgPath, ledgerDir, "claude", p1, nil)
-	if !strings.Contains(string(out1.JSON), `"decision":"block"`) {
-		t.Fatalf("expected t1 block on broken tracked app.json, got %s", out1.JSON)
-	}
-	_ = os.WriteFile(app, []byte("{\"v\":2}\n"), 0o644)
-	p2 := `{"hook_event_name":"Stop","session_id":"s-tracked","turn_id":"t2","parent_turn_id":"t1","stop_hook_active":true,"tool_use_id":"e2","cwd":"` + repo + `"}`
-	out2 := runStopCheck(t, repo, cfgPath, ledgerDir, "claude", p2, nil)
-	if out2.ExitCode != 0 || string(out2.JSON) != "{}\n" {
-		t.Fatalf("R8 P0-1: repaired tracked-file clean Stop must return {}, got %d: %s", out2.ExitCode, out2.JSON)
-	}
-	if paths := stopStatePaths(t, ledgerDir); len(paths) != 0 {
-		t.Fatalf("R8 P0-1: repaired tracked-file clean Stop must clear ledger, remaining=%v", paths)
-	}
-}
-
-func TestStopCleanAfterDeletingBadFileKeepingValidUntracked(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	repo := t.TempDir()
-	runGitTest(t, repo, "init", "-b", "main")
-	_ = os.WriteFile(filepath.Join(repo, "README.md"), []byte("init\n"), 0o644)
-	runGitTest(t, repo, "add", "README.md")
-	runGitTest(t, repo, "commit", "-m", "chore: init")
-	cfgPath := writeStopConfig(t)
-	ledgerDir := filepath.Join(t.TempDir(), "ledger")
-
-	_ = os.MkdirAll(filepath.Join(repo, "src"), 0o755)
-	mainJava := filepath.Join(repo, "src", "Main.java")
-	_ = os.WriteFile(mainJava, []byte("public class Main {}\n"), 0o644)
-	bad := filepath.Join(repo, "bad.json")
-	_ = os.WriteFile(bad, []byte("{broken"), 0o644)
-
-	p1 := `{"hook_event_name":"Stop","session_id":"s-del","turn_id":"t1","tool_use_id":"e1","cwd":"` + repo + `"}`
-	out1 := runStopCheck(t, repo, cfgPath, ledgerDir, "codex", p1, nil)
-	if !strings.Contains(string(out1.JSON), `"decision":"block"`) {
-		t.Fatalf("expected t1 block, got %s", out1.JSON)
-	}
-	_ = os.Remove(bad)
-	p2 := `{"hook_event_name":"Stop","session_id":"s-del","turn_id":"t2","parent_turn_id":"t1","stop_hook_active":true,"tool_use_id":"e2","cwd":"` + repo + `"}`
-	out2 := runStopCheck(t, repo, cfgPath, ledgerDir, "codex", p2, nil)
-	if out2.ExitCode != 0 || string(out2.JSON) != "{}\n" {
-		t.Fatalf("R8 P0-1: deleting bad file while keeping valid untracked src/Main.java must return {}, got %d: %s", out2.ExitCode, out2.JSON)
-	}
-	if paths := stopStatePaths(t, ledgerDir); len(paths) != 0 {
-		t.Fatalf("R8 P0-1: clean Stop with valid untracked file must clear ledger, remaining=%v", paths)
-	}
-	if _, err := os.Stat(mainJava); err != nil {
-		t.Fatalf("valid untracked src/Main.java must be untouched: %v", err)
-	}
-}
-
-type statusHookRunner struct {
-	inner       executil.Runner
-	onStatus    func(call int)
-	statusCalls int
-}
-
-func (r *statusHookRunner) Run(ctx context.Context, spec executil.Spec) (executil.Result, error) {
-	if len(spec.Args) > 0 && spec.Args[0] == "status" {
-		r.statusCalls++
-		if r.onStatus != nil {
-			r.onStatus(r.statusCalls)
-		}
-	}
-	return r.inner.Run(ctx, spec)
-}
-
-func TestStopInLockRecheckRestoredBrokenFilePreservesLedger(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	repo := t.TempDir()
-	runGitTest(t, repo, "init", "-b", "main")
-	_ = os.WriteFile(filepath.Join(repo, "README.md"), []byte("init\n"), 0o644)
-	runGitTest(t, repo, "add", "README.md")
-	runGitTest(t, repo, "commit", "-m", "chore: init")
-	cfgPath := writeStopConfig(t)
-	ledgerDir := filepath.Join(t.TempDir(), "ledger")
-
-	bad := filepath.Join(repo, "bad.json")
-	_ = os.WriteFile(bad, []byte("{v1"), 0o644)
-	p1 := `{"hook_event_name":"Stop","session_id":"s-recheck","turn_id":"t1","tool_use_id":"e1","cwd":"` + repo + `"}`
-	out1 := runStopCheck(t, repo, cfgPath, ledgerDir, "claude", p1, nil)
-	if !strings.Contains(string(out1.JSON), `"decision":"block"`) {
-		t.Fatalf("expected t1 block, got %s", out1.JSON)
-	}
-	paths := stopStatePaths(t, ledgerDir)
-	if len(paths) != 1 {
-		t.Fatalf("expected one ledger state, got %v", paths)
-	}
-	origState, err := os.ReadFile(paths[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Agent repairs bad.json; outer check sees a clean worktree...
-	_ = os.WriteFile(bad, []byte("{\"ok\": true}\n"), 0o644)
-	// ...but before the in-lock recheck's git status runs, the broken file is restored!
-	runner := &statusHookRunner{
-		inner: executil.SystemRunner{},
-		onStatus: func(call int) {
-			if call == 2 {
-				_ = os.WriteFile(bad, []byte("{regressed"), 0o644)
-			}
-		},
-	}
-	p2 := `{"hook_event_name":"Stop","session_id":"s-recheck","turn_id":"t2","parent_turn_id":"t1","stop_hook_active":true,"tool_use_id":"e2","cwd":"` + repo + `"}`
-	out2 := runStopCheck(t, repo, cfgPath, ledgerDir, "claude", p2, func(o *Options) { o.Runner = runner })
-	if out2.ExitCode != 0 || !strings.Contains(string(out2.JSON), "ledger_dirty_recheck") {
-		t.Fatalf("R7 P0-2: restored broken file must fail in-lock recheck with ledger_dirty_recheck, got %d: %s", out2.ExitCode, out2.JSON)
-	}
-	if runner.statusCalls != 2 {
-		t.Fatalf("expected exactly 2 git status calls (outer + in-lock recheck), got %d", runner.statusCalls)
-	}
-	afterState, err := os.ReadFile(paths[0])
-	if err != nil {
-		t.Fatalf("ledger state must be preserved after ledger_dirty_recheck: %v", err)
-	}
-	if !bytes.Equal(origState, afterState) {
-		t.Fatal("ledger state bytes must be unchanged after ledger_dirty_recheck")
-	}
-}
-
-func TestStopExpiredTTLRecordAllowsCleanFreshTurn(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	repo := t.TempDir()
-	runGitTest(t, repo, "init", "-b", "main")
-	_ = os.WriteFile(filepath.Join(repo, "README.md"), []byte("init\n"), 0o644)
-	runGitTest(t, repo, "add", "README.md")
-	runGitTest(t, repo, "commit", "-m", "chore: init")
-	cfgPath := writeStopConfig(t)
-	ledgerDir := filepath.Join(t.TempDir(), "ledger")
-
-	bad := filepath.Join(repo, "bad.json")
-	_ = os.WriteFile(bad, []byte("{v1"), 0o644)
-	p1 := `{"hook_event_name":"Stop","session_id":"s-ttl","turn_id":"t1","tool_use_id":"e1","cwd":"` + repo + `"}`
-	out1 := runStopCheck(t, repo, cfgPath, ledgerDir, "claude", p1, nil)
-	if !strings.Contains(string(out1.JSON), `"decision":"block"`) {
-		t.Fatalf("expected t1 block, got %s", out1.JSON)
-	}
-	paths := stopStatePaths(t, ledgerDir)
-	if len(paths) != 1 {
-		t.Fatalf("expected one ledger state, got %v", paths)
-	}
-	raw, err := os.ReadFile(paths[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	var rec map[string]any
-	if err := json.Unmarshal(raw, &rec); err != nil {
-		t.Fatal(err)
-	}
-	rec["updated_at_unix"] = time.Now().Add(-90000 * time.Second).Unix()
-	backdated, err := json.Marshal(rec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(paths[0], backdated, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Worktree is completely clean now.
-	_ = os.Remove(bad)
-	pFresh := `{"hook_event_name":"Stop","session_id":"s-ttl","turn_id":"t_new_day","tool_use_id":"e2","cwd":"` + repo + `"}`
-	out := runStopCheck(t, repo, cfgPath, ledgerDir, "claude", pFresh, nil)
-	if out.ExitCode != 0 || string(out.JSON) != "{}\n" {
-		t.Fatalf("R8 P2: expired TTL record must not block clean fresh turn, got %d: %s", out.ExitCode, out.JSON)
-	}
-	if remaining := stopStatePaths(t, ledgerDir); len(remaining) != 0 {
-		t.Fatalf("R8 P2: expired state file must be cleaned, remaining=%v", remaining)
 	}
 }
 
@@ -1119,17 +660,17 @@ func TestStagesFromSubdirLoadRepoRootYAMLConfig(t *testing.T) {
 	})
 
 	t.Run("stop", func(t *testing.T) {
-		repo, sub := setupRepoWithSubdirAndConfig(t, "schema_version: 1\nrules:\n  fastcheck: block\n  gitleaks: block\nagent_hooks:\n  allow_continue: true\n  stop_max_retries: 2\n")
+		repo, sub := setupRepoWithSubdirAndConfig(t, "schema_version: 1\nrules:\n  fastcheck: off\n  gitleaks: block\n")
 		if err := os.WriteFile(filepath.Join(repo, "bad.json"), []byte("{broken"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		payload := `{"hook_event_name":"Stop","session_id":"s1","turn_id":"t1","tool_use_id":"u1","cwd":"` + sub + `"}`
 		out := Run(context.Background(), Options{
 			Stage: "stop", Client: "claude", RepoPath: sub, CallerCWD: sub,
-			LedgerDir: filepath.Join(t.TempDir(), "ledger"), Stdin: strings.NewReader(payload),
+			Stdin: strings.NewReader(payload),
 		})
-		if out.ExitCode != 0 || !strings.Contains(string(out.JSON), `"decision":"block"`) {
-			t.Fatalf("expected repo-root config allow_continue=true from subdir to block, got %d: %s", out.ExitCode, out.JSON)
+		if out.ExitCode != 0 || string(out.JSON) != "{}\n" {
+			t.Fatalf("expected repo-root config fastcheck=off from subdir to emit {}, got %d: %s", out.ExitCode, out.JSON)
 		}
 	})
 }

@@ -12,8 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"xiezhi/internal/config"
 )
 
 func buildManifestBytes(t *testing.T, ver, minXzhi string, files map[string][]byte) []byte {
@@ -140,7 +138,8 @@ func defaultRuleFiles(tag string) map[string][]byte {
 		RelPMDRuleset:     []byte("<ruleset name=\"" + tag + "\"/>\n"),
 		RelFormatterXML:   []byte("<profiles version=\"21\"/>\n"),
 		RelArchUnitConfig: []byte("{\"schema_version\":1,\"check_cycles\":true}\n"),
-		RelAgentsBlock:    []byte("<!-- " + tag + " -->\n"),
+		"rulesync.jsonc":  []byte("{\"targets\":{\"claudecode\":{\"rules\":true}}}\n"),
+		".rulesync/rules/overview.md": []byte("<!-- " + tag + " -->\n"),
 	}
 }
 
@@ -155,7 +154,7 @@ func TestVerifySuccessAndTamperCases(t *testing.T) {
 	if pack.Manifest.RulesVersion != "2026.12.1" {
 		t.Fatalf("unexpected version: %s", pack.Manifest.RulesVersion)
 	}
-	if pack.PMDRulesetPath() == "" || pack.FormatterXMLPath() == "" || pack.ArchUnitConfigPath() == "" || pack.AgentsBlockPath() == "" {
+	if pack.PMDRulesetPath() == "" || pack.FormatterXMLPath() == "" || pack.ArchUnitConfigPath() == "" {
 		t.Fatalf("expected resolved asset paths: %+v", pack)
 	}
 
@@ -395,7 +394,8 @@ func TestInstallRejectsTarSlipAndBadArchiveSHA(t *testing.T) {
 				{name: RelPMDRuleset, body: files[RelPMDRuleset]},
 				{name: RelFormatterXML, body: files[RelFormatterXML]},
 				{name: RelArchUnitConfig, body: files[RelArchUnitConfig]},
-				{name: RelAgentsBlock, body: files[RelAgentsBlock]},
+				{name: "rulesync.jsonc", body: files["rulesync.jsonc"]},
+				{name: ".rulesync/rules/overview.md", body: files[".rulesync/rules/overview.md"]},
 				{name: "extra/sneaky.txt", body: []byte("sneaky")},
 			},
 			wantErr: ErrPackInvalid,
@@ -441,55 +441,5 @@ func TestInstallRejectsEscapingCurrentSymlink(t *testing.T) {
 	}
 	if _, err := Verify(VerifyOptions{PackDir: filepath.Join(root, CurrentLinkName), BaseDir: root}); !errors.Is(err, ErrSymlinkForbidden) {
 		t.Fatalf("expected ErrSymlinkForbidden for Verify escaping current symlink, got %v", err)
-	}
-}
-
-func TestOverlayRulesRedlines(t *testing.T) {
-	base := config.RulesConfig{
-		Gitleaks:  "block",
-		Fastcheck: "warn",
-		CommitMsg: "block",
-		PMD:       "warn",
-		Spotless:  "warn",
-		Archunit:  "warn",
-		Enforcer:  "warn",
-	}
-
-	// Tightening warn -> block and inheriting empty fields succeeds.
-	merged, err := OverlayRules(base, config.RulesConfig{PMD: "block"}, []string{"commit_msg"})
-	if err != nil {
-		t.Fatalf("expected valid overlay, got %v", err)
-	}
-	if merged.PMD != "block" || merged.Gitleaks != "block" || merged.CommitMsg != "block" {
-		t.Fatalf("unexpected merged rules: %+v", merged)
-	}
-
-	// Downgrading gitleaks is always forbidden.
-	if _, err := OverlayRules(base, config.RulesConfig{Gitleaks: "warn"}, nil); !errors.Is(err, ErrOverlayProtected) {
-		t.Fatalf("expected ErrOverlayProtected for gitleaks downgrade, got %v", err)
-	}
-	// Downgrading custom protected redline is forbidden.
-	if _, err := OverlayRules(base, config.RulesConfig{CommitMsg: "warn"}, []string{"commit_msg"}); !errors.Is(err, ErrOverlayProtected) {
-		t.Fatalf("expected ErrOverlayProtected for commit_msg downgrade, got %v", err)
-	}
-	// Invalid level rejected.
-	if _, err := OverlayRules(base, config.RulesConfig{PMD: "ignore"}, nil); !errors.Is(err, ErrPackInvalid) {
-		t.Fatalf("expected ErrPackInvalid for invalid level, got %v", err)
-	}
-
-	// P1-2: Zero-value base + empty overlay defaults gitleaks and commit_msg to block.
-	defMerged, err := OverlayRules(config.RulesConfig{}, config.RulesConfig{}, nil)
-	if err != nil {
-		t.Fatalf("expected zero-value overlay to succeed with safe defaults, got %v", err)
-	}
-	if defMerged.Gitleaks != "block" || defMerged.CommitMsg != "block" {
-		t.Fatalf("expected gitleaks=block and commit_msg=block, got %+v", defMerged)
-	}
-
-	// P1-2: Base with gitleaks off or warn is rejected even with empty overlay.
-	for _, bad := range []string{"off", "warn"} {
-		if _, err := OverlayRules(config.RulesConfig{Gitleaks: bad}, config.RulesConfig{}, nil); !errors.Is(err, ErrOverlayProtected) {
-			t.Fatalf("expected ErrOverlayProtected for base gitleaks=%s, got %v", bad, err)
-		}
 	}
 }

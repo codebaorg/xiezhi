@@ -1,6 +1,6 @@
 // Package rulespack implements verification, safe archive installation, listing,
-// atomic symlink switching, rollback, and controlled overlay validation for
-// independent enterprise rules packs (xzhi-rules).
+// atomic symlink switching, and rollback for independent enterprise rules packs
+// (xzhi-rules).
 //
 // Security guarantees:
 //   - All manifest JSON parsing uses strictjson (rejects unknown fields,
@@ -12,8 +12,6 @@
 //     extraction begins.
 //   - Version switching and rollback atomically replace only the controlled
 //     <root>/current symlink via same-directory temp symlink + rename.
-//   - Optional two-layer rule overlay never permits downgrading protected
-//     redlines (e.g. gitleaks: block).
 package rulespack
 
 import (
@@ -37,7 +35,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"xiezhi/internal/config"
 	"xiezhi/internal/safeio"
 	"xiezhi/internal/strictjson"
 )
@@ -65,19 +62,18 @@ const (
 	RelPMDRuleset     = "pmd/ruleset.xml"
 	RelFormatterXML   = "spotless/eclipse-formatter.xml"
 	RelArchUnitConfig = "archunit/default-rules.json"
-	RelAgentsBlock    = "sync/AGENTS.block.md"
-	RelMCPCatalog     = "mcp/catalog.json"
 )
 
 var (
 	controlledDirs = map[string]bool{
-		"gitleaks": true,
-		"pmd":      true,
-		"spotless": true,
-		"archunit": true,
-		"sync":     true,
-		"skills":   true,
-		"mcp":      true,
+		".rulesync": true,
+		"gitleaks":  true,
+		"pmd":       true,
+		"spotless":  true,
+		"archunit":  true,
+		"sync":      true,
+		"skills":    true,
+		"mcp":       true,
 	}
 
 	ErrPackInvalid         = errors.New("rules_pack_invalid")
@@ -93,7 +89,6 @@ var (
 	ErrArchiveTooLarge     = errors.New("rules_archive_too_large")
 	ErrArchiveSHA256       = errors.New("rules_archive_sha256_mismatch")
 	ErrPreviousMissing     = errors.New("rules_previous_version_missing")
-	ErrOverlayProtected    = errors.New("rules_overlay_protected_redline")
 )
 
 // Manifest is the strict wire schema of rules-manifest.json (schema_version: 1).
@@ -241,18 +236,6 @@ func (p Pack) ArchUnitConfigPath() string {
 	return path
 }
 
-// AgentsBlockPath returns the verified sync/AGENTS.block.md path if present.
-func (p Pack) AgentsBlockPath() string {
-	path, _ := p.FilePath(RelAgentsBlock)
-	return path
-}
-
-// MCPCatalogPath returns the verified mcp/catalog.json path if present.
-func (p Pack) MCPCatalogPath() string {
-	path, _ := p.FilePath(RelMCPCatalog)
-	return path
-}
-
 // VerifyOptions configures Verify.
 type VerifyOptions struct {
 	PackDir            string
@@ -260,7 +243,6 @@ type VerifyOptions struct {
 	CurrentXzhiVersion string
 	ExpectedVersion    string
 	ExpectedSHA256     string
-	StrictNoExtraFiles bool
 }
 
 // InstallOptions configures Install.
@@ -439,7 +421,7 @@ func Verify(opts VerifyOptions) (Pack, error) {
 
 	// Always enforce strict audit: refuse ANY symlink anywhere in the pack
 	// (including root-level symlinks) and ANY unlisted file.
-	if err := auditPackEntries(resolvedDir, filesMap, true); err != nil {
+	if err := auditPackEntries(resolvedDir, filesMap); err != nil {
 		return Pack{}, err
 	}
 
@@ -452,7 +434,7 @@ func Verify(opts VerifyOptions) (Pack, error) {
 	}, nil
 }
 
-func auditPackEntries(resolvedDir string, listed map[string]FileEntry, strictNoExtra bool) error {
+func auditPackEntries(resolvedDir string, listed map[string]FileEntry) error {
 	return filepath.WalkDir(resolvedDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return ErrPackInvalid
@@ -465,31 +447,17 @@ func auditPackEntries(resolvedDir string, listed map[string]FileEntry, strictNoE
 			return ErrUnsafePath
 		}
 		relPOSIX := filepath.ToSlash(rel)
-		top, _, _ := strings.Cut(relPOSIX, "/")
-		inControlled := controlledDirs[top]
 
 		if d.Type()&os.ModeSymlink != 0 {
-			if strictNoExtra || inControlled {
-				return ErrSymlinkForbidden
-			}
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
+			return ErrSymlinkForbidden
 		}
 		if d.IsDir() {
-			if !strictNoExtra && !inControlled {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 		if !d.Type().IsRegular() {
-			if strictNoExtra || inControlled {
-				return ErrPackInvalid
-			}
-			return nil
+			return ErrPackInvalid
 		}
-		if strictNoExtra && relPOSIX != ManifestFileName {
+		if relPOSIX != ManifestFileName {
 			if _, ok := listed[relPOSIX]; !ok {
 				return fmt.Errorf("%w: unexpected_file", ErrPackInvalid)
 			}
@@ -672,7 +640,6 @@ func Install(opts InstallOptions) (InstallResult, error) {
 	pack, err := Verify(VerifyOptions{
 		PackDir:            stageDir,
 		CurrentXzhiVersion: opts.CurrentXzhiVersion,
-		StrictNoExtraFiles: true,
 	})
 	if err != nil {
 		return InstallResult{}, err
@@ -713,7 +680,6 @@ func Install(opts InstallOptions) (InstallResult, error) {
 			PackDir:            targetDir,
 			BaseDir:            rootDir,
 			CurrentXzhiVersion: opts.CurrentXzhiVersion,
-			StrictNoExtraFiles: true,
 		})
 		if vErr != nil || subtle.ConstantTimeCompare([]byte(existingPack.ManifestSHA256), []byte(pack.ManifestSHA256)) != 1 ||
 			!equalFileMaps(existingPack.Files, pack.Files) {
@@ -860,26 +826,6 @@ func Rollback(opts RollbackOptions) (SwitchResult, error) {
 			return SwitchResult{}, lockErr
 		}
 		defer unlock()
-		targetVer := opts.Version
-		if targetVer == "" {
-			prev, pErr := readPreviousVersion(rootDir)
-			if pErr != nil {
-				if errors.Is(pErr, os.ErrNotExist) {
-					return SwitchResult{}, ErrPreviousMissing
-				}
-				return SwitchResult{}, pErr
-			}
-			if prev == "" {
-				return SwitchResult{}, ErrPreviousMissing
-			}
-			targetVer = prev
-		}
-		return switchVersionLocked(SwitchOptions{
-			Root:               rootDir,
-			Version:            targetVer,
-			CurrentXzhiVersion: opts.CurrentXzhiVersion,
-			DryRun:             false,
-		}, "rollback")
 	}
 	targetVer := opts.Version
 	if targetVer == "" {
@@ -899,7 +845,7 @@ func Rollback(opts RollbackOptions) (SwitchResult, error) {
 		Root:               rootDir,
 		Version:            targetVer,
 		CurrentXzhiVersion: opts.CurrentXzhiVersion,
-		DryRun:             true,
+		DryRun:             opts.DryRun,
 	}, "rollback")
 }
 
@@ -1008,7 +954,6 @@ func switchVersionLocked(opts SwitchOptions, kind string) (SwitchResult, error) 
 		BaseDir:            rootDir,
 		CurrentXzhiVersion: opts.CurrentXzhiVersion,
 		ExpectedVersion:    opts.Version,
-		StrictNoExtraFiles: true,
 	})
 	if err != nil {
 		return SwitchResult{}, err
@@ -1049,88 +994,6 @@ func switchVersionLocked(opts SwitchOptions, kind string) (SwitchResult, error) 
 		ManifestSHA256:  pack.ManifestSHA256,
 		CurrentLink:     currentLink,
 	}, nil
-}
-
-// OverlayRules validates and merges a controlled two-layer rule-level policy:
-// an enterprise baseline (base) and an optional business-line overlay.
-// Empty fields in overlay inherit from base. Protected redlines (always
-// including gitleaks: block, plus any names in protected) may NEVER be
-// downgraded (block -> warn/off, warn -> off).
-func OverlayRules(base, overlay config.RulesConfig, protected []string) (config.RulesConfig, error) {
-	protSet := map[string]bool{"gitleaks": true}
-	for _, p := range protected {
-		if p != "" {
-			protSet[p] = true
-		}
-	}
-	mergeOne := func(name, baseVal, ovVal string) (string, error) {
-		if baseVal == "" {
-			if name == "gitleaks" || name == "commit_msg" {
-				baseVal = "block"
-			} else {
-				baseVal = "warn"
-			}
-		}
-		br, ok := ruleLevelRank(baseVal)
-		if !ok {
-			return "", fmt.Errorf("%w: invalid_base_level", ErrPackInvalid)
-		}
-		if name == "gitleaks" && baseVal != "block" {
-			return "", fmt.Errorf("%w: gitleaks", ErrOverlayProtected)
-		}
-		if ovVal == "" {
-			return baseVal, nil
-		}
-		or, ok := ruleLevelRank(ovVal)
-		if !ok {
-			return "", fmt.Errorf("%w: invalid_overlay_level", ErrPackInvalid)
-		}
-		if protSet[name] && or < br {
-			return "", fmt.Errorf("%w: %s", ErrOverlayProtected, name)
-		}
-		if name == "gitleaks" && ovVal != "block" {
-			return "", fmt.Errorf("%w: gitleaks", ErrOverlayProtected)
-		}
-		return ovVal, nil
-	}
-
-	var out config.RulesConfig
-	var err error
-	if out.Gitleaks, err = mergeOne("gitleaks", base.Gitleaks, overlay.Gitleaks); err != nil {
-		return config.RulesConfig{}, err
-	}
-	if out.Fastcheck, err = mergeOne("fastcheck", base.Fastcheck, overlay.Fastcheck); err != nil {
-		return config.RulesConfig{}, err
-	}
-	if out.CommitMsg, err = mergeOne("commit_msg", base.CommitMsg, overlay.CommitMsg); err != nil {
-		return config.RulesConfig{}, err
-	}
-	if out.PMD, err = mergeOne("pmd", base.PMD, overlay.PMD); err != nil {
-		return config.RulesConfig{}, err
-	}
-	if out.Spotless, err = mergeOne("spotless", base.Spotless, overlay.Spotless); err != nil {
-		return config.RulesConfig{}, err
-	}
-	if out.Archunit, err = mergeOne("archunit", base.Archunit, overlay.Archunit); err != nil {
-		return config.RulesConfig{}, err
-	}
-	if out.Enforcer, err = mergeOne("enforcer", base.Enforcer, overlay.Enforcer); err != nil {
-		return config.RulesConfig{}, err
-	}
-	return out, nil
-}
-
-func ruleLevelRank(lvl string) (int, bool) {
-	switch lvl {
-	case "off":
-		return 0, true
-	case "warn":
-		return 1, true
-	case "block":
-		return 2, true
-	default:
-		return 0, false
-	}
 }
 
 // --- Safe archive extraction ---

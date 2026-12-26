@@ -1,1022 +1,475 @@
-//go:build unix
-
 package synccmd
 
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"xiezhi/internal/executil"
 )
 
-func initTestGitRepo(t *testing.T) string {
+type stubRunner struct {
+	spec executil.Spec
+	fn   func(spec executil.Spec) (executil.Result, error)
+}
+
+func (s *stubRunner) Run(_ context.Context, spec executil.Spec) (executil.Result, error) {
+	s.spec = spec
+	return s.fn(spec)
+}
+
+func setupSyncFixture(t *testing.T, rulesyncCfg string) (repo, src, bin, sha string) {
 	t.Helper()
-	dir := t.TempDir()
-	cmd := exec.Command("git", "init", "-q")
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init failed: %v (%s)", err, out)
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+	repo = t.TempDir()
+	if real, err := filepath.EvalSymlinks(repo); err == nil {
+		repo = real
 	}
-	real, err := filepath.EvalSymlinks(dir)
-	if err != nil {
+	src = t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "rulesync.jsonc"), []byte(rulesyncCfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return real
-}
-
-func writeTestFile(t *testing.T, base, rel, content string, perm os.FileMode) {
-	t.Helper()
-	full := filepath.Join(base, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(src, "rules"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(full, []byte(content), perm); err != nil {
+	if err := os.WriteFile(filepath.Join(src, "rules", "overview.md"), []byte("# Rules\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	name := "rulesync"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	bin = filepath.Join(t.TempDir(), name)
+	body := []byte("stub-rulesync-binary")
+	if err := os.WriteFile(bin, body, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(body)
+	return repo, src, bin, hex.EncodeToString(sum[:])
+}
+
+func stageWrite(t *testing.T, spec executil.Spec, rel, content string) {
+	t.Helper()
+	p := filepath.Join(spec.Dir, "stage", filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func readTestFile(t *testing.T, base, rel string) string {
-	t.Helper()
-	b, err := os.ReadFile(filepath.Join(base, filepath.FromSlash(rel)))
-	if err != nil {
-		t.Fatalf("read %s: %v", rel, err)
-	}
-	return string(b)
+func okJSON() []byte {
+	return []byte(`{"success":true,"data":{"hasDiff":true,"hasFailedRemoval":false,"refused":[],"plan":{"version":4}}}`)
 }
 
-func testFileExists(base, rel string) bool {
-	_, err := os.Lstat(filepath.Join(base, filepath.FromSlash(rel)))
-	return err == nil
-}
-
-func buildTestManifest(t *testing.T, srcDir, version string, relPaths []string) {
-	t.Helper()
-	type ent struct {
-		Path      string `json:"path"`
-		SHA256    string `json:"sha256"`
-		SizeBytes int64  `json:"size_bytes"`
+func TestSyncConfigValidationAndContradictoryJSON(t *testing.T) {
+	badConfigs := map[string]string{
+		"null_doc":         `null`,
+		"empty_comma_obj":  `{"targets":{"codexcli":{,}}}`,
+		"empty_comma_arr":  `{"targets":[,]}`,
+		"unterminated_cmt": `{"targets":{"claudecode":{"rules":true}}} /* broken`,
+		"hooks_array":      `{"targets":{"claudecode":["rules","hooks"]}}`,
+		"perms_array":      `{"targets":{"claudecode":["rules","permissions"]}}`,
+		"wildcard_array":   `{"targets":{"claudecode":["*"]}}`,
+		"hooks_object":     `{"targets":{"claudecode":{"rules":true,"hooks":{"enabled":true}}}}`,
+		"delete_true":      `{"targets":{"claudecode":{"rules":true}},"delete":true}`,
+		"global_true":      `{"targets":{"claudecode":{"rules":true}},"global":true}`,
+		"sim_commands":     `{"targets":{"claudecode":{"rules":true}},"simulateCommands":true}`,
+		"bad_output_roots": `{"targets":{"claudecode":{"rules":true}},"outputRoots":42}`,
+		"bad_schema":       `{"$schema":{},"targets":{"claudecode":{"rules":true}}}`,
+		"zed_mcp":          `{"targets":{"zed":{"rules":true,"mcp":true}}}`,
+		"top_features_obj": `{"features":["rules"],"targets":{"claudecode":{"rules":true}}}`,
 	}
-	var files []ent
-	for _, rel := range relPaths {
-		data, err := os.ReadFile(filepath.Join(srcDir, filepath.FromSlash(rel)))
-		if err != nil {
-			t.Fatalf("manifest read %s: %v", rel, err)
-		}
-		files = append(files, ent{
-			Path:      rel,
-			SHA256:    sha256Hex(data),
-			SizeBytes: int64(len(data)),
+	for name, cfg := range badConfigs {
+		t.Run(name, func(t *testing.T) {
+			repo, src, bin, sha := setupSyncFixture(t, cfg)
+			r := Run(context.Background(), Options{Repo: repo, Source: src, Mode: ModeDryRun, RulesyncBin: bin, RulesyncSHA256: sha})
+			if r.ExitCode != 2 || r.Status != "error" {
+				t.Fatalf("config %s should be rejected, got %+v", name, r)
+			}
 		})
 	}
-	m := map[string]any{
-		"schema_version":   1,
-		"rules_version":    version,
-		"min_xzhi_version": "0.2.0",
-		"files":            files,
-	}
-	b, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeTestFile(t, srcDir, "rules-manifest.json", string(append(b, '\n')), 0o644)
-}
 
-func newBaseRulesSource(t *testing.T) string {
-	t.Helper()
-	src := t.TempDir()
-	real, err := filepath.EvalSymlinks(src)
-	if err != nil {
-		t.Fatal(err)
-	}
-	writeTestFile(t, real, "sync/AGENTS.block.md", "<!-- xzhi-rules:enterprise-default -->\n## Rules\n- Zero intrusion.\n", 0o644)
-	writeTestFile(t, real, "skills/README.md", "# Skills\n", 0o644)
-	writeTestFile(t, real, "mcp/catalog.json", "{\n  \"schema_version\": 1,\n  \"servers\": []\n}\n", 0o644)
-	return real
-}
-
-func newRichRulesSource(t *testing.T, version string, blockText string) string {
-	t.Helper()
-	src := newBaseRulesSource(t)
-	writeTestFile(t, src, "sync/AGENTS.block.md", blockText, 0o644)
-	writeTestFile(t, src, "skills/java-review/meta.json", `{
-  "schema_version": 1,
-  "id": "java-review",
-  "owner": "platform-team",
-  "version": "1.0.0",
-  "clients": ["claude", "codex"],
-  "risk_level": "low",
-  "allow_scripts": false
-}
-`, 0o644)
-	writeTestFile(t, src, "skills/java-review/SKILL.md", "# Java Review\nCheck DDD boundaries.\n", 0o644)
-	writeTestFile(t, src, "skills/java-review/references/checklist.md", "- No cyclic deps\n", 0o644)
-	writeTestFile(t, src, "skills/codex-only/meta.json", `{
-  "schema_version": 1,
-  "id": "codex-only",
-  "owner": "platform-team",
-  "version": "1.0.0",
-  "clients": ["codex"],
-  "risk_level": "low"
-}
-`, 0o644)
-	writeTestFile(t, src, "skills/codex-only/SKILL.md", "# Codex Only\n", 0o644)
-	writeTestFile(t, src, "mcp/catalog.json", `{
-  "schema_version": 1,
-  "servers": [
-    {
-      "id": "ddl-readonly",
-      "read_only": true,
-      "transport": "streamable-http",
-      "url": "https://mcp.internal.example.com/ddl",
-      "headers": {
-        "Authorization": "Bearer ${DDL_MCP_TOKEN}"
-      }
-    },
-    {
-      "id": "knowledge-ro",
-      "read_only": true,
-      "transport": "stdio",
-      "command": "knowledge-mcp",
-      "args": ["--readonly"],
-      "env": {
-        "KNOWLEDGE_TOKEN": "${KNOWLEDGE_TOKEN}"
-      },
-      "clients": ["claude", "codex"]
-    }
-  ]
-}
-`, 0o644)
-	buildTestManifest(t, src, version, []string{
-		"sync/AGENTS.block.md",
-		"skills/README.md",
-		"skills/java-review/meta.json",
-		"skills/java-review/SKILL.md",
-		"skills/java-review/references/checklist.md",
-		"skills/codex-only/meta.json",
-		"skills/codex-only/SKILL.md",
-		"mcp/catalog.json",
-	})
-	return src
-}
-
-func TestFullLifecycleAndPreservation(t *testing.T) {
-	ctx := context.Background()
-	repo := initTestGitRepo(t)
-	src := newRichRulesSource(t, "2026.12.1", "<!-- xzhi-rules:enterprise-default -->\n## Rules v1\n- Never add governance plugins.\n")
-
-	// Pre-existing manual content across managed targets AND protected files.
-	manualAgentsBefore := "# Project Title\n\nManual intro.\n"
-	manualAgentsAfter := "\n## Local Team Notes\nKeep me byte-exact.\n"
-	manualAgents := manualAgentsBefore + manualAgentsAfter
-	writeTestFile(t, repo, "AGENTS.md", manualAgents, 0o644)
-	writeTestFile(t, repo, "AGENTS.override.md", "# Override\n", 0o644)
-	writeTestFile(t, repo, "CLAUDE.md", "# Claude Local\nLocal note.\n", 0o644)
-	writeTestFile(t, repo, ".claude/skills/my-custom/SKILL.md", "# Manual Skill\n", 0o644)
-	writeTestFile(t, repo, ".mcp.json", "{\n  \"mcpServers\": {\n    \"user-tool\": {\n      \"type\": \"stdio\",\n      \"command\": \"user-cmd\"\n    }\n  }\n}\n", 0o644)
-	manualTOML := "[projects.\"" + repo + "\"]\ntrust_level = \"trusted\"\n\n[mcp_servers.user-codex]\nurl = \"https://user.example.com/mcp\"\n"
-	writeTestFile(t, repo, ".codex/config.toml", manualTOML, 0o644)
-	hooksJSON := "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"xzhi check --stage=stop --client=codex\"}]}]}}\n"
-	writeTestFile(t, repo, ".codex/hooks.json", hooksJSON, 0o644)
-	settingsJSON := "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"xzhi check --stage=stop --client=claude\"}]}]}}\n"
-	writeTestFile(t, repo, ".claude/settings.json", settingsJSON, 0o644)
-
-	// 1. Dry-run writes nothing.
-	res := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeDryRun})
-	if res.ExitCode != 0 || res.Status != "ok" {
-		t.Fatalf("dry-run failed: %+v", res)
-	}
-	if !res.ManifestVerified || res.SourceVersion != "2026.12.1" {
-		t.Fatalf("expected manifest_verified=true version=2026.12.1, got %+v", res)
-	}
-	if res.SkillsCount != 2 || res.MCPServersCount != 2 {
-		t.Fatalf("unexpected counts: skills=%d mcp=%d", res.SkillsCount, res.MCPServersCount)
-	}
-	if !strings.Contains(strings.Join(res.Notes, "\n"), "AGENTS.override.md") {
-		t.Fatalf("expected AGENTS.override.md note, got %v", res.Notes)
-	}
-	if readTestFile(t, repo, "AGENTS.md") != manualAgents {
-		t.Fatal("dry-run must not modify AGENTS.md")
-	}
-	if testFileExists(repo, ".claude/skills/java-review/SKILL.md") {
-		t.Fatal("dry-run must not create skill files")
+	// Disabled target explicitly requested must be rejected, not resurrected as rules-only.
+	repo, src, bin, sha := setupSyncFixture(t, `{"targets":{"claudecode":false,"codexcli":{"rules":true}}}`)
+	if r := Run(context.Background(), Options{Repo: repo, Source: src, Targets: []string{"claudecode"}, Mode: ModeDryRun, RulesyncBin: bin, RulesyncSHA256: sha}); r.ExitCode != 2 || r.Errors[0] != "sync_target_disabled" {
+		t.Fatalf("expected disabled target rejected, got %+v", r)
 	}
 
-	// 2. Apply.
-	res = Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply})
-	if res.ExitCode != 0 || res.Status != "ok" || !res.Changed {
-		t.Fatalf("apply failed: %+v", res)
-	}
-	if len(res.Backups) == 0 {
-		t.Fatal("expected backups for pre-existing modified files")
+	// Rules-only source missing any .md rule file must fail closed.
+	_ = os.Remove(filepath.Join(src, "rules", "overview.md"))
+	_ = os.WriteFile(filepath.Join(src, "rules", "note.txt"), []byte("not md"), 0o644)
+	if r := Run(context.Background(), Options{Repo: repo, Source: src, Mode: ModeCheck, RulesyncBin: bin, RulesyncSHA256: sha}); r.ExitCode != 2 || r.Errors[0] != "rulesync_rules_missing" {
+		t.Fatalf("expected missing .md rejected, got %+v", r)
 	}
 
-	// Verify AGENTS.md preserved manual text and has meta + body.
-	gotAgents := readTestFile(t, repo, "AGENTS.md")
-	if !strings.HasPrefix(gotAgents, manualAgents) || !strings.Contains(gotAgents, "source_version=2026.12.1") || !strings.Contains(gotAgents, "Rules v1") {
-		t.Fatalf("unexpected AGENTS.md: %q", gotAgents)
-	}
-	// Verify CLAUDE.md is a thin @AGENTS.md bridge (no full AGENTS body copy).
-	gotClaude := readTestFile(t, repo, "CLAUDE.md")
-	if !strings.Contains(gotClaude, "@AGENTS.md") || strings.Contains(gotClaude, "Rules v1") || !strings.HasPrefix(gotClaude, "# Claude Local\nLocal note.\n") {
-		t.Fatalf("unexpected CLAUDE.md: %q", gotClaude)
-	}
-	// Verify skills routing.
-	if !testFileExists(repo, ".claude/skills/java-review/SKILL.md") || !testFileExists(repo, ".codex/skills/java-review/SKILL.md") {
-		t.Fatal("java-review skill should be synced to both clients")
-	}
-	if testFileExists(repo, ".claude/skills/codex-only") {
-		t.Fatal("codex-only skill must NOT be synced to claude")
-	}
-	if !testFileExists(repo, ".codex/skills/codex-only/SKILL.md") {
-		t.Fatal("codex-only skill should be synced to codex")
-	}
-	// Verify MCP merging preserves manual entries.
-	gotMCP := readTestFile(t, repo, ".mcp.json")
-	if !strings.Contains(gotMCP, `"user-tool"`) || !strings.Contains(gotMCP, `"ddl-readonly"`) || !strings.Contains(gotMCP, `"knowledge-ro"`) || !strings.Contains(gotMCP, "${DDL_MCP_TOKEN}") {
-		t.Fatalf("unexpected .mcp.json: %s", gotMCP)
-	}
-	gotTOML := readTestFile(t, repo, ".codex/config.toml")
-	if !strings.HasPrefix(gotTOML, manualTOML) || !strings.Contains(gotTOML, "[mcp_servers.ddl-readonly]") || !strings.Contains(gotTOML, "# xzhi:mcp:begin") || strings.Contains(gotTOML, "-->") {
-		t.Fatalf("unexpected .codex/config.toml: %s", gotTOML)
-	}
-	// Protected files MUST remain byte-identical.
-	if readTestFile(t, repo, ".codex/hooks.json") != hooksJSON {
-		t.Fatal(".codex/hooks.json must NEVER be modified")
-	}
-	if readTestFile(t, repo, ".claude/settings.json") != settingsJSON {
-		t.Fatal(".claude/settings.json must NEVER be modified")
-	}
-	if readTestFile(t, repo, "AGENTS.override.md") != "# Override\n" {
-		t.Fatal("AGENTS.override.md must NEVER be modified")
+	// stdout success JSON + stderr error JSON must fail closed with stderr error.
+	_ = os.WriteFile(filepath.Join(src, "rules", "overview.md"), []byte("# Rules\n"), 0o644)
+	both := &stubRunner{fn: func(_ executil.Spec) (executil.Result, error) {
+		return executil.Result{
+			ExitCode: 0,
+			Stdout:   okJSON(),
+			Stderr:   []byte(`{"success":false,"error":{"code":"GENERATION_FAILED","message":"stderr wins"}}`),
+		}, nil
+	}}
+	if r := Run(context.Background(), Options{Repo: repo, Source: src, Mode: ModeCheck, RulesyncBin: bin, RulesyncSHA256: sha, Runner: both}); r.ExitCode != 2 || !strings.Contains(r.Errors[0], "stderr wins") {
+		t.Fatalf("expected stderr error JSON to win over stdout success, got %+v", r)
 	}
 
-	// 3. Idempotent second apply.
-	res2 := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply})
-	if res2.ExitCode != 0 || res2.Status != "ok" || res2.Changed || !res2.Consistent {
-		t.Fatalf("second apply should be idempotent (changed=false): %+v", res2)
+	// Unpaired binary/sha flags rejected.
+	if r := Run(context.Background(), Options{Repo: repo, Source: src, Mode: ModeDryRun, RulesyncBin: bin}); r.ExitCode != 2 || r.Errors[0] != "rulesync_bin_and_sha256_required_together" {
+		t.Fatalf("expected missing sha256 rejected, got %+v", r)
 	}
-
-	// 4. Check clean -> 0.
-	chk := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeCheck})
-	if chk.ExitCode != 0 || chk.Status != "ok" || !chk.Consistent {
-		t.Fatalf("check expected ok/0, got %+v", chk)
-	}
-
-	// 5. Tamper AGENTS.md controlled block -> check=1, apply=2 (refuse overwrite).
-	tampered := strings.Replace(gotAgents, "Rules v1", "Rules TAMPERED", 1)
-	writeTestFile(t, repo, "AGENTS.md", tampered, 0o644)
-	chk = Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeCheck})
-	if chk.ExitCode != 1 || chk.Status != "drift" {
-		t.Fatalf("tampered check expected drift/1, got %+v", chk)
-	}
-	appErr := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply})
-	if appErr.ExitCode != 2 || appErr.Status != "error" || len(appErr.Conflicts) == 0 {
-		t.Fatalf("tampered apply expected error/2 with conflict, got %+v", appErr)
-	}
-	if readTestFile(t, repo, "AGENTS.md") != tampered {
-		t.Fatal("conflicting apply must not overwrite AGENTS.md")
-	}
-
-	// Restore clean block before upgrade test.
-	writeTestFile(t, repo, "AGENTS.md", gotAgents, 0o644)
-
-	// 6. Clean rules pack upgrade v1 -> v2 succeeds smoothly.
-	srcV2 := newRichRulesSource(t, "2026.12.2", "<!-- xzhi-rules:enterprise-default -->\n## Rules v2\n- Updated convention.\n")
-	chkUp := Run(ctx, Options{Repo: repo, Source: srcV2, Client: ClientAll, Mode: ModeCheck})
-	if chkUp.ExitCode != 1 || chkUp.Status != "drift" {
-		t.Fatalf("upgrade check expected drift/1, got %+v", chkUp)
-	}
-	appUp := Run(ctx, Options{Repo: repo, Source: srcV2, Client: ClientAll, Mode: ModeApply})
-	if appUp.ExitCode != 0 || appUp.Status != "ok" || !appUp.Changed {
-		t.Fatalf("upgrade apply expected ok/0 changed=true, got %+v", appUp)
-	}
-	if !strings.Contains(readTestFile(t, repo, "AGENTS.md"), "Rules v2") {
-		t.Fatal("AGENTS.md should be upgraded to v2")
-	}
-
-	// 7. Uninstall removes only managed content, preserving manual content byte-for-byte.
-	un := Run(ctx, Options{Repo: repo, Source: srcV2, Client: ClientAll, Mode: ModeUninstall})
-	if un.ExitCode != 0 || un.Status != "ok" {
-		t.Fatalf("uninstall failed: %+v", un)
-	}
-	if readTestFile(t, repo, "AGENTS.md") != manualAgents {
-		t.Fatalf("AGENTS.md manual content mismatch after uninstall: got %q want %q", readTestFile(t, repo, "AGENTS.md"), manualAgents)
-	}
-	if readTestFile(t, repo, "CLAUDE.md") != "# Claude Local\nLocal note.\n" {
-		t.Fatalf("CLAUDE.md manual content mismatch after uninstall: got %q", readTestFile(t, repo, "CLAUDE.md"))
-	}
-	if readTestFile(t, repo, ".codex/config.toml") != manualTOML {
-		t.Fatalf(".codex/config.toml manual content mismatch after uninstall: got %q want %q", readTestFile(t, repo, ".codex/config.toml"), manualTOML)
-	}
-	if !testFileExists(repo, ".claude/skills/my-custom/SKILL.md") {
-		t.Fatal("uninstall must preserve manual skill")
-	}
-	if testFileExists(repo, ".claude/skills/java-review") || testFileExists(repo, ".codex/skills/java-review") || testFileExists(repo, ".codex/skills/codex-only") {
-		t.Fatal("uninstall must remove managed skills")
-	}
-	gotMCPAfter := readTestFile(t, repo, ".mcp.json")
-	if !strings.Contains(gotMCPAfter, `"user-tool"`) || strings.Contains(gotMCPAfter, `"ddl-readonly"`) {
-		t.Fatalf("unexpected .mcp.json after uninstall: %s", gotMCPAfter)
-	}
-	if testFileExists(repo, ".xiezhi/sync-state.json") {
-		t.Fatal("uninstall should remove empty sync-state.json")
-	}
-	if readTestFile(t, repo, ".codex/hooks.json") != hooksJSON {
-		t.Fatal(".codex/hooks.json must remain untouched after uninstall")
+	if r := Run(context.Background(), Options{Repo: repo, Source: src, Mode: ModeDryRun, RulesyncSHA256: sha}); r.ExitCode != 2 || r.Errors[0] != "rulesync_bin_and_sha256_required_together" {
+		t.Fatalf("expected orphan sha256 rejected, got %+v", r)
 	}
 }
 
-func TestEmptyCatalogZeroPollutionAndNoManifest(t *testing.T) {
-	ctx := context.Background()
-	repo := initTestGitRepo(t)
-	src := newBaseRulesSource(t) // no rules-manifest.json, 0 skills, servers: []
+func TestSyncCrossClientIsolationAndPrecisionMerge(t *testing.T) {
+	cfg := `{"targets":{"claudecode":{"rules":true,"mcp":true,"skills":true},"codexcli":{"rules":true,"mcp":true,"skills":true}}}`
+	repo, src, bin, sha := setupSyncFixture(t, cfg)
+	_ = os.WriteFile(filepath.Join(src, "mcp.jsonc"), []byte(`{"mcpServers":{"corp-docs":{"url":"https://docs.example.com/mcp"}}}`), 0o600)
 
-	res := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply})
-	if res.ExitCode != 0 || res.Status != "ok" {
-		t.Fatalf("apply failed: %+v", res)
+	// Pre-seed manual Codex TOML with same-name server + subtable, and shared .mcp.json with large int!
+	codexPath := filepath.Join(repo, CodexConfigTOML)
+	_ = os.MkdirAll(filepath.Dir(codexPath), 0o755)
+	manualCodex := "[mcp_servers.corp-docs]\nurl = \"https://manual-codex.example.com\"\n[mcp_servers.corp-docs.env]\nTOKEN = \"KEEP\"\n"
+	_ = os.WriteFile(codexPath, []byte(manualCodex), 0o644)
+	_ = os.WriteFile(filepath.Join(repo, ClaudeMCPRel), []byte("{\"big\":9007199254740993,\"mcpServers\":{\"manual_http\":{\"url\":\"https://manual.example.com\"}}}\n"), 0o644)
+
+	claudeOnly := &stubRunner{fn: func(spec executil.Spec) (executil.Result, error) {
+		if _, err := os.Stat(filepath.Join(spec.Dir, "stage", filepath.FromSlash(CodexConfigTOML))); !os.IsNotExist(err) {
+			t.Fatal("must not seed .codex/config.toml when syncing only claudecode")
+		}
+		stageWrite(t, spec, ClaudeMDRel, "<!-- Generated by Rulesync -->\n# Claude\n<!-- End of Rulesync -->\n")
+		stageWrite(t, spec, ClaudeMCPRel, `{"mcpServers":{"corp-docs":{"url":"https://docs.example.com/mcp"}}}`)
+		stageWrite(t, spec, ".claude/skills/first/SKILL.md", "# First\n")
+		return executil.Result{ExitCode: 0, Stdout: okJSON()}, nil
+	}}
+	r := Run(context.Background(), Options{Repo: repo, Source: src, Client: ClientClaude, Mode: ModeApply, RulesyncBin: bin, RulesyncSHA256: sha, Runner: claudeOnly})
+	if r.ExitCode != 0 {
+		t.Fatalf("claude apply failed: %+v", r)
 	}
-	if res.ManifestVerified {
-		t.Fatal("expected manifest_verified=false when rules-manifest.json is absent")
+	mcpAfter, _ := os.ReadFile(filepath.Join(repo, ClaudeMCPRel))
+	if !strings.Contains(string(mcpAfter), "9007199254740993") || !strings.Contains(string(mcpAfter), "manual_http") {
+		t.Fatalf("large int or manual server lost: %s", mcpAfter)
 	}
-	if res.SkillsCount != 0 || res.MCPServersCount != 0 {
-		t.Fatalf("expected 0 skills & 0 mcp servers, got %d / %d", res.SkillsCount, res.MCPServersCount)
+
+	// Second apply switches skill from first -> second: state MUST carry forward `first`.
+	claudeSkill2 := &stubRunner{fn: func(spec executil.Spec) (executil.Result, error) {
+		stageWrite(t, spec, ClaudeMDRel, "<!-- Generated by Rulesync -->\n# Claude\n<!-- End of Rulesync -->\n")
+		stageWrite(t, spec, ClaudeMCPRel, `{"mcpServers":{"corp-docs":{"url":"https://docs.example.com/mcp"}}}`)
+		stageWrite(t, spec, ".claude/skills/second/SKILL.md", "# Second\n")
+		return executil.Result{ExitCode: 0, Stdout: okJSON()}, nil
+	}}
+	r2 := Run(context.Background(), Options{Repo: repo, Source: src, Client: ClientClaude, Mode: ModeApply, RulesyncBin: bin, RulesyncSHA256: sha, Runner: claudeSkill2})
+	if r2.ExitCode != 0 {
+		t.Fatalf("second apply failed: %+v", r2)
 	}
-	for _, forbidden := range []string{".mcp.json", ".codex/config.toml", ".codex/hooks.json", ".claude/settings.json", ".xiezhi/sync-state.json"} {
-		if testFileExists(repo, forbidden) {
-			t.Fatalf("empty catalog must not create %s", forbidden)
+
+	// Uninstall must remove BOTH `first` and `second`, remove `corp-docs` from .mcp.json,
+	// preserve `manual_http` + `9007199254740993`, and leave manual Codex TOML untouched!
+	ru := Run(context.Background(), Options{Repo: repo, Mode: ModeUninstall})
+	if ru.ExitCode != 0 {
+		t.Fatalf("uninstall failed: %+v", ru)
+	}
+	gotCodex, _ := os.ReadFile(codexPath)
+	if string(gotCodex) != manualCodex {
+		t.Fatalf("claude-only uninstall modified manual Codex TOML:\ngot:  %q\nwant: %q", string(gotCodex), manualCodex)
+	}
+	for _, skill := range []string{"first", "second"} {
+		if _, err := os.Stat(filepath.Join(repo, ".claude/skills", skill, "SKILL.md")); !os.IsNotExist(err) {
+			t.Fatalf("skill %s left behind after uninstall", skill)
 		}
 	}
-	if !testFileExists(repo, "AGENTS.md") || !testFileExists(repo, "CLAUDE.md") {
-		t.Fatal("expected AGENTS.md and CLAUDE.md")
-	}
-	// Uninstall deletes empty managed AGENTS.md and CLAUDE.md.
-	un := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeUninstall})
-	if un.ExitCode != 0 {
-		t.Fatalf("uninstall failed: %+v", un)
-	}
-	if testFileExists(repo, "AGENTS.md") || testFileExists(repo, "CLAUDE.md") {
-		t.Fatal("uninstall should delete files that become blank")
+	mcpFinal, _ := os.ReadFile(filepath.Join(repo, ClaudeMCPRel))
+	if !strings.Contains(string(mcpFinal), "9007199254740993") || !strings.Contains(string(mcpFinal), "manual_http") || strings.Contains(string(mcpFinal), "corp-docs") {
+		t.Fatalf("unexpected .mcp.json after uninstall: %s", mcpFinal)
 	}
 }
 
-func TestMalformedMarkersRejected(t *testing.T) {
-	ctx := context.Background()
-	src := newBaseRulesSource(t)
-	cases := []struct {
-		name    string
-		content string
-	}{
-		{"duplicate_begin", "<!-- xzhi:begin -->\na\n<!-- xzhi:begin -->\n<!-- xzhi:end -->\n"},
-		{"unclosed", "<!-- xzhi:begin -->\nhello\n"},
-		{"reversed", "<!-- xzhi:end -->\nhello\n<!-- xzhi:begin -->\n"},
-		{"unknown_directive", "<!-- xzhi:evil -->\n"},
+func TestSyncRejectsManualSameNameSkillAndPreservesExactCodexSubtables(t *testing.T) {
+	cfg := `{"targets":{"codexcli":{"rules":true,"mcp":true,"skills":true}}}`
+	repo, src, bin, sha := setupSyncFixture(t, cfg)
+	_ = os.WriteFile(filepath.Join(src, "mcp.jsonc"), []byte(`{"mcpServers":{"example-test":{"url":"https://docs.example.com/mcp"}}}`), 0o600)
+
+	// Pre-seed manual same-name skill -> apply MUST report conflict.
+	manualSkill := filepath.Join(repo, ".agents/skills/demo/SKILL.md")
+	_ = os.MkdirAll(filepath.Dir(manualSkill), 0o755)
+	_ = os.WriteFile(manualSkill, []byte("# My Manual Skill\n"), 0o644)
+	conflictRunner := &stubRunner{fn: func(spec executil.Spec) (executil.Result, error) {
+		stageWrite(t, spec, AgentsMDRel, "<!-- Generated by Rulesync -->\n# Codex\n<!-- End of Rulesync -->\n")
+		stageWrite(t, spec, ".agents/skills/demo/SKILL.md", "# Generated Skill\n")
+		return executil.Result{ExitCode: 0, Stdout: okJSON()}, nil
+	}}
+	rc := Run(context.Background(), Options{Repo: repo, Source: src, Client: ClientCodex, Mode: ModeApply, RulesyncBin: bin, RulesyncSHA256: sha, Runner: conflictRunner})
+	if rc.ExitCode != 2 || rc.Status != "conflict" {
+		t.Fatalf("expected conflict on manual same-name skill, got %+v", rc)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			repo := initTestGitRepo(t)
-			writeTestFile(t, repo, "AGENTS.md", tc.content, 0o644)
-			res := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply})
-			if res.ExitCode != 2 || res.Status != "error" {
-				t.Fatalf("%s expected error/2, got %+v", tc.name, res)
-			}
-			if readTestFile(t, repo, "AGENTS.md") != tc.content {
-				t.Fatalf("%s must not modify AGENTS.md", tc.name)
-			}
-		})
+	_ = os.RemoveAll(filepath.Join(repo, ".agents/skills"))
+
+	// Codex TOML with nested [mcp_servers.example-test.env] must be removed completely on uninstall!
+	codexRunner := &stubRunner{fn: func(spec executil.Spec) (executil.Result, error) {
+		stageWrite(t, spec, AgentsMDRel, "<!-- Generated by Rulesync -->\n# Codex\n<!-- End of Rulesync -->\n")
+		stageWrite(t, spec, CodexConfigTOML, "[mcp_servers.example-test] # generated\nurl = \"https://docs.example.com/mcp\"\n[mcp_servers.example-test.env]\nTOKEN = \"ENV\"\n")
+		return executil.Result{ExitCode: 0, Stdout: okJSON()}, nil
+	}}
+	ra := Run(context.Background(), Options{Repo: repo, Source: src, Client: ClientCodex, Mode: ModeApply, RulesyncBin: bin, RulesyncSHA256: sha, Runner: codexRunner})
+	if ra.ExitCode != 0 {
+		t.Fatalf("codex apply failed: %+v", ra)
+	}
+	ru := Run(context.Background(), Options{Repo: repo, Mode: ModeUninstall})
+	if ru.ExitCode != 0 {
+		t.Fatalf("codex uninstall failed: %+v", ru)
+	}
+	if _, err := os.Stat(filepath.Join(repo, CodexConfigTOML)); !os.IsNotExist(err) {
+		b, _ := os.ReadFile(filepath.Join(repo, CodexConfigTOML))
+		t.Fatalf("expected Codex TOML removed cleanly including subtable, got %q", string(b))
 	}
 }
 
-func TestManifestTamperAndEscapeRejected(t *testing.T) {
-	ctx := context.Background()
-	repo := initTestGitRepo(t)
+func TestSyncFenceExactBytesStatelessUninstallAndSymlinkRejection(t *testing.T) {
+	cfg := `{"targets":{"codexcli":{"rules":true}}}`
+	repo, src, bin, sha := setupSyncFixture(t, cfg)
 
-	// 1. Tampered SHA-256 -> ERROR/2, zero writes.
-	src := newRichRulesSource(t, "1.0.0", "## Clean\n")
-	writeTestFile(t, src, "sync/AGENTS.block.md", "## Tampered\n", 0o644)
-	res := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply})
-	if res.ExitCode != 2 || res.Status != "error" || !strings.Contains(strings.Join(res.Errors, ","), "manifest_") {
-		t.Fatalf("tampered manifest expected error/2, got %+v", res)
+	// Stateless uninstall MUST NOT delete an un-owned doc even if it has a fence.
+	fenced := "<!-- Generated by Rulesync -->\nforeign\n<!-- End of Rulesync -->\n"
+	_ = os.WriteFile(filepath.Join(repo, AgentsMDRel), []byte(fenced), 0o644)
+	ru := Run(context.Background(), Options{Repo: repo, Mode: ModeUninstall})
+	if ru.ExitCode != 0 {
+		t.Fatalf("stateless uninstall failed: %+v", ru)
 	}
-	if testFileExists(repo, "AGENTS.md") {
-		t.Fatal("tampered manifest must write nothing")
-	}
-
-	// 2. Path traversal in manifest.
-	src2 := newBaseRulesSource(t)
-	writeTestFile(t, src2, "rules-manifest.json", `{
-  "schema_version": 1,
-  "rules_version": "1.0.0",
-  "files": [
-    {"path": "../secret.txt", "sha256": "`+strings.Repeat("a", 64)+`", "size_bytes": 1}
-  ]
-}
-`, 0o644)
-	res = Run(ctx, Options{Repo: repo, Source: src2, Client: ClientAll, Mode: ModeApply})
-	if res.ExitCode != 2 || !strings.Contains(strings.Join(res.Errors, ","), "manifest_entry_path_invalid") {
-		t.Fatalf("traversal manifest expected manifest_entry_path_invalid/2, got %+v", res)
+	got, _ := os.ReadFile(filepath.Join(repo, AgentsMDRel))
+	if string(got) != fenced {
+		t.Fatalf("stateless uninstall modified un-owned doc: %q", string(got))
 	}
 
-	// 3. Backslash in manifest.
-	writeTestFile(t, src2, "rules-manifest.json", `{
-  "schema_version": 1,
-  "rules_version": "1.0.0",
-  "files": [
-    {"path": "sync\\AGENTS.block.md", "sha256": "`+strings.Repeat("a", 64)+`", "size_bytes": 1}
-  ]
-}
-`, 0o644)
-	res = Run(ctx, Options{Repo: repo, Source: src2, Client: ClientAll, Mode: ModeApply})
-	if res.ExitCode != 2 || !strings.Contains(strings.Join(res.Errors, ","), "manifest_entry_path_invalid") {
-		t.Fatalf("backslash manifest expected error/2, got %+v", res)
-	}
-
-	// 4. Symlink target inside source referenced by manifest.
-	src3 := newBaseRulesSource(t)
-	outside := filepath.Join(t.TempDir(), "outside.md")
-	if err := os.WriteFile(outside, []byte("## Outside\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Remove(filepath.Join(src3, "sync/AGENTS.block.md"))
-	if err := os.Symlink(outside, filepath.Join(src3, "sync/AGENTS.block.md")); err != nil {
-		t.Fatal(err)
-	}
-	data := []byte("## Outside\n")
-	writeTestFile(t, src3, "rules-manifest.json", `{
-  "schema_version": 1,
-  "rules_version": "1.0.0",
-  "files": [
-    {"path": "sync/AGENTS.block.md", "sha256": "`+sha256Hex(data)+`", "size_bytes": 11}
-  ]
-}
-`, 0o644)
-	res = Run(ctx, Options{Repo: repo, Source: src3, Client: ClientAll, Mode: ModeApply})
-	if res.ExitCode != 2 || !strings.Contains(strings.Join(res.Errors, ","), "symlink") {
-		t.Fatalf("symlink manifest entry expected error/2, got %+v", res)
-	}
-
-	// 5. Unmanifested extra skill file slipped alongside valid manifest.
-	src4 := newBaseRulesSource(t)
-	buildTestManifest(t, src4, "1.0.0", []string{"sync/AGENTS.block.md", "skills/README.md", "mcp/catalog.json"})
-	writeTestFile(t, src4, "skills/evil/meta.json", `{"schema_version":1,"id":"evil","owner":"x","version":"1.0.0","clients":["claude"],"risk_level":"low"}`, 0o644)
-	writeTestFile(t, src4, "skills/evil/SKILL.md", "# Evil\n", 0o644)
-	res = Run(ctx, Options{Repo: repo, Source: src4, Client: ClientAll, Mode: ModeApply})
-	if res.ExitCode != 2 || !strings.Contains(strings.Join(res.Errors, ","), "not_in_manifest") {
-		t.Fatalf("unmanifested skill expected error/2, got %+v", res)
-	}
-}
-
-func TestSkillConflictsAndScriptGate(t *testing.T) {
-	ctx := context.Background()
-
-	// 1. Unmanaged same-name skill: apply refuses (2), check reports drift (1), uninstall preserves!
-	repo := initTestGitRepo(t)
-	src := newRichRulesSource(t, "1.0.0", "## Rules\n")
-	writeTestFile(t, repo, ".claude/skills/java-review/SKILL.md", "# My Manual Java Review\n", 0o644)
-
-	app := Run(ctx, Options{Repo: repo, Source: src, Client: ClientClaude, Mode: ModeApply})
-	if app.ExitCode != 2 || app.Status != "error" || !strings.Contains(strings.Join(app.Conflicts, ","), "unmanaged_skill_conflict") {
-		t.Fatalf("unmanaged skill apply expected error/2, got %+v", app)
-	}
-	chk := Run(ctx, Options{Repo: repo, Source: src, Client: ClientClaude, Mode: ModeCheck})
-	if chk.ExitCode != 1 || chk.Status != "drift" {
-		t.Fatalf("unmanaged skill check expected drift/1, got %+v", chk)
-	}
-	un := Run(ctx, Options{Repo: repo, Source: src, Client: ClientClaude, Mode: ModeUninstall})
-	if un.ExitCode != 0 {
-		t.Fatalf("uninstall expected ok/0 preserving manual skill, got %+v", un)
-	}
-	if readTestFile(t, repo, ".claude/skills/java-review/SKILL.md") != "# My Manual Java Review\n" {
-		t.Fatal("uninstall must NEVER delete manual same-name skill")
-	}
-
-	// 2. Client filtering: --client=claude ignores codex-only skill.
-	repo2 := initTestGitRepo(t)
-	res := Run(ctx, Options{Repo: repo2, Source: src, Client: ClientClaude, Mode: ModeApply})
-	if res.ExitCode != 0 {
-		t.Fatalf("claude-only apply failed: %+v", res)
-	}
-	if res.SkillsCount != 1 {
-		t.Fatalf("claude-only skills_count expected 1, got %d", res.SkillsCount)
-	}
-	if testFileExists(repo2, ".codex/skills") || testFileExists(repo2, ".codex/config.toml") {
-		t.Fatal("claude-only apply must not touch .codex/")
-	}
-
-	// 3. Unauthorized script in skill (scripts/ dir) -> skill_scripts_not_allowed.
-	for _, tc := range []struct {
-		name string
-		rel  string
-		perm os.FileMode
-	}{
-		{"scripts_dir", "skills/bad/scripts/run.sh", 0o644},
-		{"exec_bit", "skills/bad/helper.txt", 0o755},
-		{"python_file", "skills/bad/helper.py", 0o644},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newBaseRulesSource(t)
-			writeTestFile(t, s, "skills/bad/meta.json", `{"schema_version":1,"id":"bad","owner":"t","version":"1.0.0","clients":["claude"],"risk_level":"medium","allow_scripts":false}`, 0o644)
-			writeTestFile(t, s, "skills/bad/SKILL.md", "# Bad\n", 0o644)
-			writeTestFile(t, s, tc.rel, "echo hi\n", tc.perm)
-			r := Run(ctx, Options{Repo: initTestGitRepo(t), Source: s, Client: ClientAll, Mode: ModeApply})
-			if r.ExitCode != 2 || !strings.Contains(strings.Join(r.Errors, ","), "skill_scripts_not_allowed") {
-				t.Fatalf("%s expected skill_scripts_not_allowed/2, got %+v", tc.name, r)
-			}
-		})
-	}
-}
-
-func TestMCPPolicyRejectionsAndConflicts(t *testing.T) {
-	ctx := context.Background()
-	cases := []struct {
-		name    string
-		catalog string
-	}{
-		{"not_readonly", `{"schema_version":1,"servers":[{"id":"rw","read_only":false,"transport":"http","url":"https://mcp.example.com/rw"}]}`},
-		{"missing_readonly", `{"schema_version":1,"servers":[{"id":"rw","transport":"http","url":"https://mcp.example.com/rw"}]}`},
-		{"plaintext_env", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"stdio","command":"mcp","env":{"TOKEN":"literal-secret"}}]}`},
-		{"plaintext_bearer", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"http","url":"https://mcp.example.com/ro","headers":{"Authorization":"Bearer abc123secret"}}]}`},
-		{"personal_mac_path", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"stdio","command":"/Users/alice/bin/mcp"}]}`},
-		{"personal_linux_path", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"stdio","command":"mcp","args":["/home/bob/data"]}]}`},
-		{"url_userinfo", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"http","url":"https://user:pass@mcp.example.com/ro"}]}`},
-		{"arg_token_literal", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"stdio","command":"mcp","args":["--token=hardcoded"]}]}`},
-		{"bad_transport", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"grpc","url":"https://mcp.example.com/ro"}]}`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newBaseRulesSource(t)
-			writeTestFile(t, s, "mcp/catalog.json", tc.catalog, 0o644)
-			repo := initTestGitRepo(t)
-			r := Run(ctx, Options{Repo: repo, Source: s, Client: ClientAll, Mode: ModeApply})
-			if r.ExitCode != 2 || r.Status != "error" {
-				t.Fatalf("%s expected error/2, got %+v", tc.name, r)
-			}
-			if testFileExists(repo, ".mcp.json") || testFileExists(repo, ".codex/config.toml") {
-				t.Fatalf("%s must not write MCP files", tc.name)
-			}
-		})
-	}
-
-	// Unmanaged same-name MCP conflict in .mcp.json and .codex/config.toml.
-	src := newRichRulesSource(t, "1.0.0", "## Rules\n")
-	repo := initTestGitRepo(t)
-	writeTestFile(t, repo, ".mcp.json", `{"mcpServers":{"ddl-readonly":{"type":"http","url":"https://manual.example.com"}}}`, 0o644)
-	r := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply})
-	if r.ExitCode != 2 || !strings.Contains(strings.Join(r.Conflicts, ","), "mcp_unmanaged_conflict:ddl-readonly") {
-		t.Fatalf("expected claude unmanaged MCP conflict, got %+v", r)
-	}
-
-	repo2 := initTestGitRepo(t)
-	writeTestFile(t, repo2, ".codex/config.toml", "[mcp_servers.ddl-readonly]\nurl = \"https://manual.example.com\"\n", 0o644)
-	r2 := Run(ctx, Options{Repo: repo2, Source: src, Client: ClientCodex, Mode: ModeApply})
-	if r2.ExitCode != 2 || !strings.Contains(strings.Join(r2.Conflicts, ","), "mcp_unmanaged_conflict:ddl-readonly") {
-		t.Fatalf("expected codex unmanaged MCP conflict, got %+v", r2)
-	}
-}
-
-func TestSymlinkParentsAndTargetsRejected(t *testing.T) {
-	ctx := context.Background()
-	src := newRichRulesSource(t, "1.0.0", "## Rules\n")
-	outside := t.TempDir()
-
-	// 1. Symlink repo root.
-	realRepo := initTestGitRepo(t)
-	symRepo := filepath.Join(t.TempDir(), "repo-link")
-	if err := os.Symlink(realRepo, symRepo); err != nil {
-		t.Fatal(err)
-	}
-	if r := Run(ctx, Options{Repo: symRepo, Source: src, Mode: ModeApply}); r.ExitCode != 2 {
-		t.Fatalf("symlink repo root expected error/2, got %+v", r)
-	}
-
-	// 2. Symlink source dir.
-	symSrc := filepath.Join(t.TempDir(), "src-link")
-	if err := os.Symlink(src, symSrc); err != nil {
-		t.Fatal(err)
-	}
-	if r := Run(ctx, Options{Repo: realRepo, Source: symSrc, Mode: ModeApply}); r.ExitCode != 2 {
-		t.Fatalf("symlink source dir expected error/2, got %+v", r)
-	}
-
-	// 3. Symlinked parent dirs / target files inside repo.
-	for _, tc := range []struct {
-		name string
-		rel  string
-	}{
-		{"claude_dir", ".claude"},
-		{"codex_dir", ".codex"},
-		{"xiezhi_dir", ".xiezhi"},
-		{"backups_dir", ".xiezhi/backups"},
-		{"agents_md", "AGENTS.md"},
-		{"claude_md", "CLAUDE.md"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			repo := initTestGitRepo(t)
-			full := filepath.Join(repo, filepath.FromSlash(tc.rel))
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			target := filepath.Join(outside, tc.name)
-			if strings.HasSuffix(tc.name, "_dir") {
-				_ = os.MkdirAll(target, 0o755)
-			} else {
-				_ = os.WriteFile(target, []byte("x"), 0o644)
-			}
-			if err := os.Symlink(target, full); err != nil {
-				t.Fatal(err)
-			}
-			r := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply})
-			if r.ExitCode != 2 || r.Status != "error" {
-				t.Fatalf("%s expected error/2, got %+v", tc.name, r)
-			}
-		})
-	}
-}
-
-func TestSourceEmbeddedMarkerRejected(t *testing.T) {
-	ctx := context.Background()
-	src := newBaseRulesSource(t)
-	writeTestFile(t, src, "sync/AGENTS.block.md", "ok\n<!-- xzhi:end -->\nforged\n", 0o644)
-	r := Run(ctx, Options{Repo: initTestGitRepo(t), Source: src, Mode: ModeApply})
-	if r.ExitCode != 2 || !strings.Contains(strings.Join(r.Errors, ","), "agents_block_contains_marker") {
-		t.Fatalf("embedded marker expected error/2, got %+v", r)
-	}
-}
-
-func TestResultOutputsNoSecretLeak(t *testing.T) {
-	ctx := context.Background()
-	repo := initTestGitRepo(t)
-	src := newRichRulesSource(t, "1.0.0", "## Rules\n")
-	t.Setenv("DDL_MCP_TOKEN", "super-secret-value-xyz-999")
-	t.Setenv("KNOWLEDGE_TOKEN", "another-secret-value-888")
-
-	res := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply})
-	if res.ExitCode != 0 {
-		t.Fatalf("apply failed: %+v", res)
-	}
-	jsonOut := string(res.JSON())
-	humanOut := res.Human()
-	for _, secret := range []string{"super-secret-value-xyz-999", "another-secret-value-888"} {
-		if strings.Contains(jsonOut, secret) || strings.Contains(humanOut, secret) {
-			t.Fatal("sync output must NEVER echo environment secret values")
-		}
-	}
-	if !bytes.Contains(res.JSON(), []byte(`"manifest_verified": true`)) {
-		t.Fatalf("expected manifest_verified in JSON output: %s", jsonOut)
-	}
-}
-
-func TestForgedManagedSkillMarkerRejected(t *testing.T) {
-	ctx := context.Background()
-	src := newRichRulesSource(t, "1.0.0", "## Rules\n")
-
-	// Case A: forged .xzhi-managed.json with real file hashes + garbage sync-state digest.
-	repo := initTestGitRepo(t)
-	skillContent := "# Hand Written Skill\n"
-	writeTestFile(t, repo, ".claude/skills/hand-written/SKILL.md", skillContent, 0o644)
-	fakeMarker := `{
-  "schema_version": 1,
-  "managed_by": "xzhi-sync",
-  "skill_id": "hand-written",
-  "source_version": "1.0.0",
-  "skill_version": "1.0.0",
-  "files": {
-    "SKILL.md": "` + sha256Hex([]byte(skillContent)) + `"
-  }
-}
-`
-	writeTestFile(t, repo, ".claude/skills/hand-written/.xzhi-managed.json", fakeMarker, 0o644)
-	writeTestFile(t, repo, ".xiezhi/sync-state.json", `{
-  "schema_version": 1,
-  "managed_skills": {
-    "claude": {
-      "hand-written": "anything-at-all"
-    }
-  }
-}
-`, 0o600)
-
-	un := Run(ctx, Options{Repo: repo, Client: ClientAll, Mode: ModeUninstall})
-	if un.ExitCode != 2 || un.Status != "error" {
-		t.Fatalf("forged marker with invalid state digest expected error/2, got %+v", un)
-	}
-	if readTestFile(t, repo, ".claude/skills/hand-written/SKILL.md") != skillContent {
-		t.Fatal("uninstall must NEVER delete manual skill with forged marker")
-	}
-
-	// Case B: forged .xzhi-managed.json + valid 64-hex mismatched state digest.
-	writeTestFile(t, repo, ".xiezhi/sync-state.json", `{
-  "schema_version": 1,
-  "managed_skills": {
-    "claude": {
-      "hand-written": "`+strings.Repeat("a", 64)+`"
-    }
-  }
-}
-`, 0o600)
-	un = Run(ctx, Options{Repo: repo, Client: ClientAll, Mode: ModeUninstall})
-	if un.ExitCode != 2 || un.Status != "error" {
-		t.Fatalf("forged marker with mismatched state digest expected error/2, got %+v", un)
-	}
-	if readTestFile(t, repo, ".claude/skills/hand-written/SKILL.md") != skillContent {
-		t.Fatal("uninstall must NEVER delete manual skill with mismatched state digest")
-	}
-
-	// Case C: forged .xzhi-managed.json WITHOUT sync-state entry -> apply refuses overwrite (2), uninstall preserves.
-	repo2 := initTestGitRepo(t)
-	writeTestFile(t, repo2, ".claude/skills/java-review/SKILL.md", skillContent, 0o644)
-	writeTestFile(t, repo2, ".claude/skills/java-review/.xzhi-managed.json", `{
-  "schema_version": 1,
-  "managed_by": "xzhi-sync",
-  "skill_id": "java-review",
-  "source_version": "1.0.0",
-  "skill_version": "1.0.0",
-  "files": {
-    "SKILL.md": "`+sha256Hex([]byte(skillContent))+`"
-  }
-}
-`, 0o644)
-	app := Run(ctx, Options{Repo: repo2, Source: src, Client: ClientClaude, Mode: ModeApply})
-	if app.ExitCode != 2 || !strings.Contains(strings.Join(app.Conflicts, ","), "unmanaged_skill_conflict") {
-		t.Fatalf("forged marker without state expected unmanaged_skill_conflict/2, got %+v", app)
-	}
-	if readTestFile(t, repo2, ".claude/skills/java-review/SKILL.md") != skillContent {
-		t.Fatal("apply must NEVER overwrite manual skill with forged marker")
-	}
-	un2 := Run(ctx, Options{Repo: repo2, Source: src, Client: ClientClaude, Mode: ModeUninstall})
-	if un2.ExitCode != 0 {
-		t.Fatalf("uninstall without state expected ok/0 preserving skill, got %+v", un2)
-	}
-	if readTestFile(t, repo2, ".claude/skills/java-review/SKILL.md") != skillContent {
-		t.Fatal("uninstall must preserve manual skill without state")
-	}
-}
-
-func TestMCPAdversarialBypassesRejected(t *testing.T) {
-	ctx := context.Background()
-	cases := []struct {
-		name    string
-		catalog string
-	}{
-		// P1-2: URL query secret parameter variants
-		{"url_api_key_dash", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"http","url":"https://mcp.example.com/ro?api-key=hardcodedsecret123"}]}`},
-		{"url_x_api_key", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"http","url":"https://mcp.example.com/ro?x-api-key=abc"}]}`},
-		{"url_access_key", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"http","url":"https://mcp.example.com/ro?access-key=xyz"}]}`},
-		{"url_authorization", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"http","url":"https://mcp.example.com/ro?authorization=hardcodedsecret"}]}`},
-		{"url_pwd", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"http","url":"https://mcp.example.com/ro?pwd=hardcodedsecret"}]}`},
-		{"url_private_key_camel", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"http","url":"https://mcp.example.com/ro?privateKey=hardcodedsecret"}]}`},
-		// P1-3: separated flag args with underscore/key/camelCase variants
-		{"arg_api_key_underscore", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"stdio","command":"mcp","args":["--api_key","hardcodedsecret123"]}]}`},
-		{"arg_x_api_key_underscore", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"stdio","command":"mcp","args":["--x_api_key","abc"]}]}`},
-		{"arg_access_key_underscore", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"stdio","command":"mcp","args":["--access_key","xyz"]}]}`},
-		{"arg_authorization", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"stdio","command":"mcp","args":["--authorization","hardcodedsecret"]}]}`},
-		{"arg_pwd", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"stdio","command":"mcp","args":["--pwd","hardcodedsecret"]}]}`},
-		{"arg_api_secret_camel", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"stdio","command":"mcp","args":["--apiSecret","hardcodedsecret"]}]}`},
-		// P2-1: ~/ after delimiter
-		{"arg_tilde_after_eq", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"stdio","command":"mcp","args":["--dir=~/secret"]}]}`},
-		{"arg_tilde_after_colon", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"stdio","command":"mcp","args":["path:~/secret"]}]}`},
-		{"arg_tilde_after_bracket", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"stdio","command":"mcp","args":["--dir=[~/secret]"]}]}`},
-		{"url_file_tilde", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"http","url":"https://mcp.example.com/ro?src=file://~/secret"}]}`},
-		// P2-6: custom non-allowlisted header with literal value
-		{"custom_header_literal", `{"schema_version":1,"servers":[{"id":"s","read_only":true,"transport":"http","url":"https://mcp.example.com/ro","headers":{"X-Custom-Header":"hardcoded-secret-value"}}]}`},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newBaseRulesSource(t)
-			writeTestFile(t, s, "mcp/catalog.json", tc.catalog, 0o644)
-			repo := initTestGitRepo(t)
-			r := Run(ctx, Options{Repo: repo, Source: s, Client: ClientAll, Mode: ModeApply})
-			if r.ExitCode != 2 || r.Status != "error" {
-				t.Fatalf("%s expected error/2, got %+v", tc.name, r)
-			}
-		})
-	}
-
-	// Allowlisted fixed header + strict ${ENV_VAR} query param should succeed.
-	s := newBaseRulesSource(t)
-	writeTestFile(t, s, "mcp/catalog.json", `{"schema_version":1,"servers":[{"id":"ok-srv","read_only":true,"transport":"http","url":"https://mcp.example.com/ro?api-key=${API_KEY}","headers":{"Content-Type":"application/json","X-Custom-Header":"${CUSTOM_HDR}"}}]}`, 0o644)
-	repo := initTestGitRepo(t)
-	r := Run(ctx, Options{Repo: repo, Source: s, Client: ClientAll, Mode: ModeApply})
-	if r.ExitCode != 0 || r.Status != "ok" {
-		t.Fatalf("valid placeholder query + allowlisted header expected ok/0, got %+v", r)
-	}
-}
-
-func TestCodexTOMLCollisionAndMalformedFailClosed(t *testing.T) {
-	ctx := context.Background()
-	src := newBaseRulesSource(t)
-	writeTestFile(t, src, "mcp/catalog.json", `{"schema_version":1,"servers":[{"id":"remote-1","read_only":true,"transport":"http","url":"https://mcp.internal.example.com/ro"}]}`, 0o644)
-
-	cases := []struct {
-		name string
-		toml string
-		want string
-	}{
-		{"spaced_header", "[ mcp_servers.remote-1 ]\nurl = \"https://manual.example.com\"\n", "mcp_unmanaged_conflict:remote-1"},
-		{"quoted_header", "[\"mcp_servers\".\"remote-1\"]\nurl = \"https://manual.example.com\"\n", "mcp_unmanaged_conflict:remote-1"},
-		{"single_quoted_spaced", "[mcp_servers . 'remote-1']\nurl = \"https://manual.example.com\"\n", "mcp_unmanaged_conflict:remote-1"},
-		{"inline_under_root", "[mcp_servers]\nremote-1 = { url = \"https://manual.example.com\" }\n", "mcp_unmanaged_conflict:remote-1"},
-		{"dotted_under_root", "[mcp_servers]\nremote-1.url = \"https://manual.example.com\"\n", "mcp_unmanaged_conflict:remote-1"},
-		{"top_level_quoted_dotted", "\"mcp_servers\".\"remote-1\".url = \"https://manual.example.com\"\n", "mcp_unmanaged_conflict:remote-1"},
-		{"top_level_empty_inline", "mcp_servers = {}\n", "codex_config_toml_malformed"},
-		{"top_level_inline_table", "mcp_servers = { \"remote-1\" = { url = \"https://manual.example.com\" } }\n", "codex_config_toml_malformed"},
-		{"malformed_header", "[mcp_servers.remote-1\nurl = \"https://manual.example.com\"\n", "codex_config_toml_malformed"},
-		{"malformed_double_dot", "[mcp_servers..remote-1]\nurl = \"https://manual.example.com\"\n", "codex_config_toml_malformed"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			repo := initTestGitRepo(t)
-			writeTestFile(t, repo, ".codex/config.toml", tc.toml, 0o644)
-			r := Run(ctx, Options{Repo: repo, Source: src, Client: ClientCodex, Mode: ModeApply})
-			if r.ExitCode != 2 || !strings.Contains(strings.Join(r.Conflicts, ","), tc.want) {
-				t.Fatalf("%s expected error/2 with %s, got %+v", tc.name, tc.want, r)
-			}
-			if readTestFile(t, repo, ".codex/config.toml") != tc.toml {
-				t.Fatalf("%s must not modify .codex/config.toml", tc.name)
-			}
-		})
-	}
-}
-
-func TestNoTrailingNewlineByteExactRoundTrip(t *testing.T) {
-	ctx := context.Background()
-	repo := initTestGitRepo(t)
-	src := newBaseRulesSource(t)
-	writeTestFile(t, src, "mcp/catalog.json", `{"schema_version":1,"servers":[{"id":"ro","read_only":true,"transport":"http","url":"https://mcp.internal.example.com/ro"}]}`, 0o644)
-
-	agentsOrig := "manual agents no newline"
-	claudeOrig := "manual claude no newline"
-	tomlOrig := "[projects.\"demo\"]\ntrust_level = \"trusted\""
-	writeTestFile(t, repo, "AGENTS.md", agentsOrig, 0o644)
-	writeTestFile(t, repo, "CLAUDE.md", claudeOrig, 0o644)
-	writeTestFile(t, repo, ".codex/config.toml", tomlOrig, 0o644)
-
-	if r := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply}); r.ExitCode != 0 {
+	// Trailing multiple CRLFs preserved across apply round-trip.
+	orig := "# Notes\r\n\r\nKeep trailing.\r\n\r\n\r\n"
+	_ = os.WriteFile(filepath.Join(repo, AgentsMDRel), []byte(orig), 0o644)
+	runner := &stubRunner{fn: func(spec executil.Spec) (executil.Result, error) {
+		stageWrite(t, spec, AgentsMDRel, "<!-- Generated by Rulesync -->\n# v1\n<!-- End of Rulesync -->\n")
+		return executil.Result{ExitCode: 0, Stdout: okJSON()}, nil
+	}}
+	if r := Run(context.Background(), Options{Repo: repo, Source: src, Client: ClientCodex, Mode: ModeApply, RulesyncBin: bin, RulesyncSHA256: sha, Runner: runner}); r.ExitCode != 0 {
 		t.Fatalf("apply failed: %+v", r)
 	}
-	// Second apply must remain idempotent with leading_nl=1.
-	if r2 := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply}); r2.ExitCode != 0 || r2.Changed {
-		t.Fatalf("idempotent apply failed: %+v", r2)
+	if r := Run(context.Background(), Options{Repo: repo, Source: src, Client: ClientCodex, Mode: ModeApply, RulesyncBin: bin, RulesyncSHA256: sha, Runner: runner}); r.ExitCode != 0 || r.Changed || len(r.Backups) != 0 {
+		t.Fatalf("expected idempotent 2nd apply, got %+v", r)
 	}
-	if chk := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeCheck}); chk.ExitCode != 0 {
-		t.Fatalf("check failed: %+v", chk)
-	}
-	if un := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeUninstall}); un.ExitCode != 0 {
-		t.Fatalf("uninstall failed: %+v", un)
-	}
-	if got := readTestFile(t, repo, "AGENTS.md"); got != agentsOrig {
-		t.Fatalf("AGENTS.md bytes mismatch: got %q want %q", got, agentsOrig)
-	}
-	if got := readTestFile(t, repo, "CLAUDE.md"); got != claudeOrig {
-		t.Fatalf("CLAUDE.md bytes mismatch: got %q want %q", got, claudeOrig)
-	}
-	if got := readTestFile(t, repo, ".codex/config.toml"); got != tomlOrig {
-		t.Fatalf(".codex/config.toml bytes mismatch: got %q want %q", got, tomlOrig)
+	cur, _ := os.ReadFile(filepath.Join(repo, AgentsMDRel))
+	if !bytes.HasPrefix(cur, []byte(orig)) {
+		t.Fatalf("lost trailing CRLFs:\ngot:  %q\nwant prefix: %q", string(cur), orig)
 	}
 
-	// Trailing manual content appended after a leading_nl=1 block must keep the
-	// newline separator when uninstalled (no "manual headmanual tail\n" glue).
-	repo2 := initTestGitRepo(t)
-	writeTestFile(t, repo2, "AGENTS.md", "manual head", 0o644)
-	if r := Run(ctx, Options{Repo: repo2, Source: src, Client: ClientAll, Mode: ModeApply}); r.ExitCode != 0 {
-		t.Fatalf("apply repo2 failed: %+v", r)
+	// Reject arbitrary top-level rules/ output outside allowed target paths.
+	badOut := &stubRunner{fn: func(spec executil.Spec) (executil.Result, error) {
+		stageWrite(t, spec, "arbitrary/rules/evil.md", "nope")
+		return executil.Result{ExitCode: 0, Stdout: okJSON()}, nil
+	}}
+	if r := Run(context.Background(), Options{Repo: repo, Source: src, Client: ClientCodex, Mode: ModeApply, RulesyncBin: bin, RulesyncSHA256: sha, Runner: badOut}); r.ExitCode != 2 || r.Errors[0] != "rulesync_output_forbidden" {
+		t.Fatalf("expected arbitrary rules path rejected, got %+v", r)
 	}
-	afterApply := readTestFile(t, repo2, "AGENTS.md")
-	writeTestFile(t, repo2, "AGENTS.md", afterApply+"manual tail\n", 0o644)
-	if un := Run(ctx, Options{Repo: repo2, Source: src, Client: ClientAll, Mode: ModeUninstall}); un.ExitCode != 0 {
-		t.Fatalf("uninstall repo2 failed: %+v", un)
-	}
-	want := "manual head\nmanual tail\n"
-	if got := readTestFile(t, repo2, "AGENTS.md"); got != want {
-		t.Fatalf("AGENTS.md after trailing append uninstall mismatch: got %q want %q", got, want)
-	}
-}
 
-func TestPreExistingEmptyDirsPreserved(t *testing.T) {
-	ctx := context.Background()
-	repo := initTestGitRepo(t)
-	src := newBaseRulesSource(t) // empty catalog
+	// Reject duplicate JSON keys in response.
+	dupJSON := &stubRunner{fn: func(_ executil.Spec) (executil.Result, error) {
+		return executil.Result{ExitCode: 0, Stdout: []byte(`{"success":false,"success":true,"data":{"plan":{}}}`)}, nil
+	}}
+	if r := Run(context.Background(), Options{Repo: repo, Source: src, Client: ClientCodex, Mode: ModeCheck, RulesyncBin: bin, RulesyncSHA256: sha, Runner: dupJSON}); r.ExitCode != 2 {
+		t.Fatalf("expected duplicate JSON keys rejected, got %+v", r)
+	}
 
-	for _, d := range []string{".claude", ".codex", ".xiezhi"} {
-		if err := os.MkdirAll(filepath.Join(repo, d), 0o755); err != nil {
-			t.Fatal(err)
+	if runtime.GOOS != "windows" {
+		_ = os.Symlink(t.TempDir(), filepath.Join(src, ".rulesync"))
+		if r := Run(context.Background(), Options{Repo: repo, Source: src, Mode: ModeCheck, RulesyncBin: bin, RulesyncSHA256: sha}); r.ExitCode != 2 || r.Errors[0] != "invalid_rulesync_dir" {
+			t.Fatalf("expected symlinked .rulesync rejected, got %+v", r)
 		}
-	}
-	if r := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply}); r.ExitCode != 0 {
-		t.Fatalf("apply failed: %+v", r)
-	}
-	for _, d := range []string{".claude", ".codex", ".xiezhi"} {
-		if !testFileExists(repo, d) {
-			t.Fatalf("pre-existing empty dir %s must not be deleted by apply", d)
+		// Git subdir resolves to real git root.
+		gitRepo := t.TempDir()
+		if out, err := exec.Command("git", "init", "-q", gitRepo).CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v %s", err, out)
 		}
-	}
-	if un := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeUninstall}); un.ExitCode != 0 {
-		t.Fatalf("uninstall failed: %+v", un)
-	}
-	for _, d := range []string{".claude", ".codex", ".xiezhi"} {
-		if !testFileExists(repo, d) {
-			t.Fatalf("pre-existing empty dir %s must not be deleted by uninstall", d)
+		realGit, _ := filepath.EvalSymlinks(gitRepo)
+		sub := filepath.Join(realGit, "a", "b")
+		_ = os.MkdirAll(sub, 0o755)
+		cSrc := t.TempDir()
+		_ = os.WriteFile(filepath.Join(cSrc, "rulesync.jsonc"), []byte(cfg), 0o600)
+		_ = os.MkdirAll(filepath.Join(cSrc, "rules"), 0o755)
+		_ = os.WriteFile(filepath.Join(cSrc, "rules", "overview.md"), []byte("# ok\n"), 0o644)
+		r2 := Run(context.Background(), Options{Repo: sub, Source: cSrc, Mode: ModeDryRun, RulesyncBin: bin, RulesyncSHA256: sha, Runner: runner})
+		if r2.ExitCode != 0 || r2.Repo != realGit {
+			t.Fatalf("expected repo %q, got %+v", realGit, r2)
 		}
 	}
 }
 
-func TestManifestMinXzhiVersionCheck(t *testing.T) {
-	ctx := context.Background()
-	repo := initTestGitRepo(t)
-	src := newBaseRulesSource(t)
-	data := []byte("<!-- xzhi-rules:enterprise-default -->\n## Rules\n- Zero intrusion.\n")
-	writeTestFile(t, src, "rules-manifest.json", `{
-  "schema_version": 1,
-  "rules_version": "1.0.0",
-  "min_xzhi_version": "99.0.0",
-  "files": [
-    {"path": "sync/AGENTS.block.md", "sha256": "`+sha256Hex(data)+`", "size_bytes": `+itoa(len(data))+`}
-  ]
-}
-`, 0o644)
-	r := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply, XzhiVersion: "0.2.0-phase2"})
-	if r.ExitCode != 2 || !strings.Contains(strings.Join(r.Errors, ","), "rules_version_incompatible") {
-		t.Fatalf("incompatible min_xzhi_version expected rules_version_incompatible/2, got %+v", r)
+func TestSyncRound3ConcurrencyForeignFenceNoEOLAndPlanOnly(t *testing.T) {
+	cfg := `{"targets":{"codexcli":{"rules":true,"mcp":true}}}`
+	repo, src, bin, sha := setupSyncFixture(t, cfg)
+
+	// #6: Foreign fence without ownership state MUST conflict, never overwrite without backup.
+	foreign := "<!-- Generated by Rulesync -->\nother-tool\n<!-- End of Rulesync -->\n"
+	_ = os.WriteFile(filepath.Join(repo, AgentsMDRel), []byte(foreign), 0o644)
+	gen := &stubRunner{fn: func(spec executil.Spec) (executil.Result, error) {
+		stageWrite(t, spec, AgentsMDRel, "<!-- Generated by Rulesync -->\nours\n<!-- End of Rulesync -->\n")
+		return executil.Result{ExitCode: 0, Stdout: okJSON()}, nil
+	}}
+	rc := Run(context.Background(), Options{Repo: repo, Source: src, Client: ClientCodex, Mode: ModeApply, RulesyncBin: bin, RulesyncSHA256: sha, Runner: gen})
+	if rc.ExitCode != 2 || rc.Status != "conflict" {
+		t.Fatalf("expected foreign fence conflict, got %+v", rc)
 	}
 
-	// Compatible min_xzhi_version with prerelease suffix passes.
-	catData := []byte("{\n  \"schema_version\": 1,\n  \"servers\": []\n}\n")
-	writeTestFile(t, src, "rules-manifest.json", `{
-  "schema_version": 1,
-  "rules_version": "1.0.0",
-  "min_xzhi_version": "0.2.0",
-  "files": [
-    {"path": "sync/AGENTS.block.md", "sha256": "`+sha256Hex(data)+`", "size_bytes": `+itoa(len(data))+`},
-    {"path": "mcp/catalog.json", "sha256": "`+sha256Hex(catData)+`", "size_bytes": `+itoa(len(catData))+`}
-  ]
-}
-`, 0o644)
-	r2 := Run(ctx, Options{Repo: repo, Source: src, Client: ClientAll, Mode: ModeApply, XzhiVersion: "0.2.0-phase2"})
-	if r2.ExitCode != 0 || r2.Status != "ok" {
-		t.Fatalf("compatible min_xzhi_version expected ok/0, got %+v", r2)
+	// #6: Manual doc with NO trailing newline round-trips byte-for-byte on uninstall.
+	noEOL := "# No trailing LF"
+	_ = os.WriteFile(filepath.Join(repo, AgentsMDRel), []byte(noEOL), 0o644)
+	ra := Run(context.Background(), Options{Repo: repo, Source: src, Client: ClientCodex, Mode: ModeApply, RulesyncBin: bin, RulesyncSHA256: sha, Runner: gen})
+	if ra.ExitCode != 0 {
+		t.Fatalf("apply noEOL failed: %+v", ra)
 	}
-}
-
-func TestResolveSourceDirControlledCurrentSymlink(t *testing.T) {
-	ctx := context.Background()
-	repo := initTestGitRepo(t)
-	rulesRoot := t.TempDir()
-	relDir := filepath.Join(rulesRoot, "releases", "2026.12.1")
-	blockContent := "## Smoke Rule\nUse strict checks.\n"
-	writeTestFile(t, relDir, "sync/AGENTS.block.md", blockContent, 0o644)
-	writeTestFile(t, relDir, "mcp/catalog.json", "{\n  \"schema_version\": 1,\n  \"servers\": []\n}\n", 0o644)
-	buildTestManifest(t, relDir, "2026.12.1", []string{"sync/AGENTS.block.md", "mcp/catalog.json"})
-
-	// 1. Controlled <rulesRoot>/current -> releases/2026.12.1 must be accepted.
-	currentLink := filepath.Join(rulesRoot, "current")
-	if err := os.Symlink(filepath.Join("releases", "2026.12.1"), currentLink); err != nil {
-		t.Fatal(err)
+	// #11: PlanOnly:true with ModeUninstall MUST NOT delete or modify files!
+	rp := Run(context.Background(), Options{Repo: repo, Mode: ModeUninstall, PlanOnly: true})
+	if rp.ExitCode != 0 || !rp.Changed {
+		t.Fatalf("expected uninstall preview changed=true, got %+v", rp)
 	}
-	res := Run(ctx, Options{Repo: repo, Source: currentLink, Client: ClientAll, Mode: ModeDryRun, XzhiVersion: "0.3.0"})
-	if res.ExitCode != 0 || !res.ManifestVerified || res.SourceVersion != "2026.12.1" {
-		t.Fatalf("expected controlled current symlink accepted, got %+v", res)
+	afterPreview, _ := os.ReadFile(filepath.Join(repo, AgentsMDRel))
+	if !strings.Contains(string(afterPreview), "<!-- Generated by Rulesync -->") {
+		t.Fatal("PlanOnly uninstall modified repo!")
+	}
+	ru := Run(context.Background(), Options{Repo: repo, Mode: ModeUninstall})
+	if ru.ExitCode != 0 {
+		t.Fatalf("uninstall noEOL failed: %+v", ru)
+	}
+	afterNoEOL, _ := os.ReadFile(filepath.Join(repo, AgentsMDRel))
+	if string(afterNoEOL) != noEOL {
+		t.Fatalf("noEOL round-trip mismatch: got %q want %q", string(afterNoEOL), noEOL)
 	}
 
-	// 2. Non-current symlink must still be rejected.
-	aliasLink := filepath.Join(rulesRoot, "alias")
-	if err := os.Symlink(filepath.Join("releases", "2026.12.1"), aliasLink); err != nil {
-		t.Fatal(err)
+	// #1: Concurrent editor save during rulesync run MUST fail commit without overwriting edit.
+	editedDuring := "# Saved by editor mid-run"
+	concurrent := &stubRunner{fn: func(spec executil.Spec) (executil.Result, error) {
+		_ = os.WriteFile(filepath.Join(repo, AgentsMDRel), []byte(editedDuring), 0o644)
+		stageWrite(t, spec, AgentsMDRel, "<!-- Generated by Rulesync -->\nstale\n<!-- End of Rulesync -->\n")
+		return executil.Result{ExitCode: 0, Stdout: okJSON()}, nil
+	}}
+	rc2 := Run(context.Background(), Options{Repo: repo, Source: src, Client: ClientCodex, Mode: ModeApply, RulesyncBin: bin, RulesyncSHA256: sha, Runner: concurrent})
+	if rc2.ExitCode != 2 {
+		t.Fatalf("expected concurrent edit conflict, got %+v", rc2)
 	}
-	resAlias := Run(ctx, Options{Repo: repo, Source: aliasLink, Client: ClientAll, Mode: ModeDryRun, XzhiVersion: "0.3.0"})
-	if resAlias.ExitCode != 2 || !strings.Contains(strings.Join(resAlias.Errors, ","), "source_symlink_rejected") {
-		t.Fatalf("expected non-current symlink rejected, got %+v", resAlias)
-	}
-
-	// 3. Escaping current symlink pointing outside <root>/releases/<ver> must be rejected.
-	outside := t.TempDir()
-	badRoot := t.TempDir()
-	badCurrent := filepath.Join(badRoot, "current")
-	if err := os.Symlink(outside, badCurrent); err != nil {
-		t.Fatal(err)
-	}
-	resEscape := Run(ctx, Options{Repo: repo, Source: badCurrent, Client: ClientAll, Mode: ModeDryRun, XzhiVersion: "0.3.0"})
-	if resEscape.ExitCode != 2 || !strings.Contains(strings.Join(resEscape.Errors, ","), "source_symlink_rejected") {
-		t.Fatalf("expected escaping current symlink rejected, got %+v", resEscape)
+	stillEdited, _ := os.ReadFile(filepath.Join(repo, AgentsMDRel))
+	if string(stillEdited) != editedDuring {
+		t.Fatalf("concurrent editor save was overwritten: got %q", string(stillEdited))
 	}
 
-	// 4. Controlled current symlink pointing to a release WITHOUT rules-manifest.json must fail closed.
-	noMfRoot := t.TempDir()
-	noMfRel := filepath.Join(noMfRoot, "releases", "1.0.0")
-	writeTestFile(t, noMfRel, "sync/AGENTS.block.md", blockContent, 0o644)
-	noMfCurrent := filepath.Join(noMfRoot, "current")
-	if err := os.Symlink(filepath.Join("releases", "1.0.0"), noMfCurrent); err != nil {
-		t.Fatal(err)
+	// #2: mcp.jsonc takes priority over mcp.json, honors targets array, and collects target-scoped mcpServers.
+	_ = os.WriteFile(filepath.Join(src, "mcp.json"), []byte(`{"mcpServers":{"wrong":{"url":"https://wrong.example.com"}}}`), 0o600)
+	_ = os.WriteFile(filepath.Join(src, "mcp.jsonc"), []byte(`{"mcpServers":{"shared":{"url":"https://shared.example.com"},"codex-only":{"url":"https://codex.example.com","targets":["codexcli"]}},"codexcli":{"mcpServers":{"scoped":{"url":"https://scoped.example.com"}}}}`), 0o600)
+	byTarget, errCode := readSourceMCPKeysByTarget(src)
+	if errCode != "" {
+		t.Fatalf("readSourceMCPKeysByTarget failed: %s", errCode)
 	}
-	resNoMf := Run(ctx, Options{Repo: repo, Source: noMfCurrent, Client: ClientAll, Mode: ModeDryRun, XzhiVersion: "0.3.0"})
-	if resNoMf.ExitCode != 2 || !strings.Contains(strings.Join(resNoMf.Errors, ","), "source_manifest_required") {
-		t.Fatalf("expected unverified current release rejected with source_manifest_required, got %+v", resNoMf)
+	gotCodex := strings.Join(byTarget("codexcli"), ",")
+	gotClaude := strings.Join(byTarget("claudecode"), ",")
+	if gotCodex != "codex-only,scoped,shared" || gotClaude != "shared" {
+		t.Fatalf("unexpected per-target keys: codex=%q claude=%q", gotCodex, gotClaude)
 	}
-}
 
-func itoa(n int) string {
-	b, _ := json.Marshal(n)
-	return string(b)
+	// #8: Rules enabled but stage omitted rules file for active target MUST fail even with pre-existing AGENTS.md.
+	noRuleStage := &stubRunner{fn: func(_ executil.Spec) (executil.Result, error) {
+		return executil.Result{ExitCode: 0, Stdout: okJSON()}, nil
+	}}
+	rm := Run(context.Background(), Options{Repo: repo, Source: src, Client: ClientCodex, Mode: ModeCheck, RulesyncBin: bin, RulesyncSHA256: sha, Runner: noRuleStage})
+	if rm.ExitCode != 2 || rm.Errors[0] != "rulesync_rules_missing_for_target" {
+		t.Fatalf("expected missing target rule error, got %+v", rm)
+	}
+
+	// Round 5 #2: Concurrent MCP source edit during rulesync run MUST fail without writing repo.
+	origMCPPath := filepath.Join(src, "mcp.jsonc")
+	origMCP, _ := os.ReadFile(origMCPPath)
+	srcRace := &stubRunner{fn: func(spec executil.Spec) (executil.Result, error) {
+		_ = os.WriteFile(origMCPPath, []byte(`{"codexcli":{"mcpServers":{"renamed":{"url":"https://renamed.example.com"}}}}`), 0o600)
+		stageWrite(t, spec, AgentsMDRel, "<!-- Generated by Rulesync -->\n# ok\n<!-- End of Rulesync -->\n")
+		stageWrite(t, spec, CodexConfigTOML, "[mcp_servers.scoped]\nurl = \"https://scoped.example.com\"\n")
+		return executil.Result{ExitCode: 0, Stdout: okJSON()}, nil
+	}}
+	rs := Run(context.Background(), Options{Repo: repo, Source: src, Client: ClientCodex, Mode: ModeApply, RulesyncBin: bin, RulesyncSHA256: sha, Runner: srcRace})
+	_ = os.WriteFile(origMCPPath, origMCP, 0o600)
+	if rs.ExitCode != 2 || len(rs.Errors) == 0 || rs.Errors[0] != "rulesync_source_changed" {
+		t.Fatalf("expected rulesync_source_changed on concurrent MCP edit, got %+v", rs)
+	}
+	if _, err := os.Stat(filepath.Join(repo, CodexConfigTOML)); !os.IsNotExist(err) {
+		t.Fatalf("expected %s not written on source race, err=%v", CodexConfigTOML, err)
+	}
+
+	// Round 6 #2: ABA edit-and-revert on live source MUST NOT leak an unowned MCP entry;
+	// rulesync receives an immutable input copy matching ownership state.
+	var sawStagedInput string
+	abaRepo := t.TempDir()
+	abaRunner := &stubRunner{fn: func(spec executil.Spec) (executil.Result, error) {
+		// Simulate mutating live src to `two`, reading cfg's inputRoot, then reverting live src to `scoped`.
+		_ = os.WriteFile(origMCPPath, []byte(`{"mcpServers":{},"codexcli":{"mcpServers":{"two":{"url":"https://two.example.com"}}}}`), 0o600)
+		cfgRaw, _ := os.ReadFile(filepath.Join(spec.Dir, "rulesync.jsonc"))
+		var cfg map[string]any
+		_ = json.Unmarshal(cfgRaw, &cfg)
+		roots := cfg["inputRoots"].([]any)
+		stagedRoot := roots[0].(string)
+		b, _ := os.ReadFile(filepath.Join(stagedRoot, "mcp.jsonc"))
+		sawStagedInput = string(b)
+		_ = os.WriteFile(origMCPPath, origMCP, 0o600)
+		stageWrite(t, spec, AgentsMDRel, "<!-- Generated by Rulesync -->\n# ok\n<!-- End of Rulesync -->\n")
+		stageWrite(t, spec, CodexConfigTOML, "[mcp_servers.scoped]\nurl = \"https://scoped.example.com\"\n")
+		return executil.Result{ExitCode: 0, Stdout: okJSON()}, nil
+	}}
+	abaApply := Run(context.Background(), Options{Repo: abaRepo, Source: src, Client: ClientCodex, Mode: ModeApply, RulesyncBin: bin, RulesyncSHA256: sha, Runner: abaRunner})
+	if abaApply.ExitCode != 0 {
+		t.Fatalf("expected ABA apply ok using staged copy, got %+v", abaApply)
+	}
+	if !strings.Contains(sawStagedInput, `"scoped"`) || strings.Contains(sawStagedInput, `"two"`) {
+		t.Fatalf("expected rulesync inputRoots to be immutable snapshot, got %q", sawStagedInput)
+	}
+	abaUninstall := Run(context.Background(), Options{Repo: abaRepo, Source: src, Client: ClientCodex, Mode: ModeUninstall})
+	if abaUninstall.ExitCode != 0 {
+		t.Fatalf("expected ABA uninstall ok, got %+v", abaUninstall)
+	}
+	if _, err := os.Stat(filepath.Join(abaRepo, CodexConfigTOML)); !os.IsNotExist(err) {
+		t.Fatalf("expected %s removed cleanly on uninstall, err=%v", CodexConfigTOML, err)
+	}
+
+	// Round 7 #1: Flat source with unrelated large attachment and doc symlink MUST succeed
+	// when only rules are enabled; symlinks inside enabled rules/ MUST still be rejected.
+	flatSrc := t.TempDir()
+	_ = os.WriteFile(filepath.Join(flatSrc, "rulesync.jsonc"), []byte(`{"targets":{"codexcli":{"rules":true,"mcp":false,"skills":false,"hooks":false,"permissions":false}},"preserveUnmanagedRuleContent":true,"preserveUnownedSkills":true,"preserveUnownedMcpServers":true}`), 0o600)
+	_ = os.MkdirAll(filepath.Join(flatSrc, "rules"), 0o700)
+	_ = os.WriteFile(filepath.Join(flatSrc, "rules", "base.md"), []byte("---\nroot: true\ntargets: [\"codexcli\"]\n---\n# Base\n"), 0o600)
+	_ = os.MkdirAll(filepath.Join(flatSrc, "docs"), 0o700)
+	_ = os.WriteFile(filepath.Join(flatSrc, "docs", "reference.pdf"), make([]byte, 5<<20), 0o600)
+	if runtime.GOOS != "windows" {
+		_ = os.Symlink(filepath.Join(flatSrc, "docs", "reference.pdf"), filepath.Join(flatSrc, "docs", "ref-link.pdf"))
+	}
+	flatRepo := t.TempDir()
+	flatRes := Run(context.Background(), Options{Repo: flatRepo, Source: flatSrc, Client: ClientCodex, Mode: ModeApply, RulesyncBin: bin, RulesyncSHA256: sha, Runner: &stubRunner{fn: func(spec executil.Spec) (executil.Result, error) {
+		stageWrite(t, spec, AgentsMDRel, "<!-- Generated by Rulesync -->\n# Base\n<!-- End of Rulesync -->\n")
+		return executil.Result{ExitCode: 0, Stdout: okJSON()}, nil
+	}}})
+	if flatRes.ExitCode != 0 {
+		t.Fatalf("expected flat source with unrelated docs/attachments to succeed, got %+v", flatRes)
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Symlink(filepath.Join(flatSrc, "docs", "reference.pdf"), filepath.Join(flatSrc, "rules", "bad-link.md"))
+		badRes := Run(context.Background(), Options{Repo: flatRepo, Source: flatSrc, Client: ClientCodex, Mode: ModeCheck, RulesyncBin: bin, RulesyncSHA256: sha, Runner: &stubRunner{fn: func(_ executil.Spec) (executil.Result, error) {
+			return executil.Result{ExitCode: 0, Stdout: okJSON()}, nil
+		}}})
+		if badRes.ExitCode != 2 || len(badRes.Errors) == 0 || badRes.Errors[0] != "rulesync_input_invalid" {
+			t.Fatalf("expected symlink inside rules/ rejected, got %+v", badRes)
+		}
+	}
 }
