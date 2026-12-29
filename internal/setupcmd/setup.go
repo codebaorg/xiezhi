@@ -65,8 +65,18 @@ type State struct {
 }
 
 func quoteCLIArg(s string) string {
+	return quoteCLIArgForOS(s, runtime.GOOS)
+}
+
+func quoteCLIArgForOS(s, goos string) string {
 	if s == "" {
 		return "."
+	}
+	if goos == "windows" {
+		if strings.ContainsAny(s, " \t\n\r'\"`$;&|()<>*?[]!#,{}@") {
+			return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+		}
+		return s
 	}
 	if strings.ContainsAny(s, " \t\n\r'\"`$;&|()<>*?[]!\\") {
 		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
@@ -82,7 +92,8 @@ func (r Result) repoArg() string {
 }
 
 func (r Result) clientFlag() string {
-	if r.client != "" && r.client != "all" {
+	// Only echo validated client values so malformed input can never inject shell tokens.
+	if r.client == "claude" || r.client == "codex" {
 		return " --client " + r.client
 	}
 	return ""
@@ -126,13 +137,13 @@ func (r Result) Human() string {
 	repoArg := r.repoArg()
 	setupBase := "xzhi setup --repo " + repoArg + r.clientFlag()
 	if r.Error != "" {
-		summary += "Hint: " + errorHint(r.Error, repoArg, setupBase) + "\n"
+		summary += "Hint: " + errorHint(r.Error, repoArg, setupBase, r.archFlagArg()) + "\n"
 		return summary
 	}
 	switch r.Mode {
 	case "dry-run":
 		if r.Candidate != nil {
-			summary += "Next: 请先审阅上方架构候选绑定并保存为 <bindings.json>，再执行 " + setupBase + " --architecture <bindings.json> --apply（或省略 --architecture 仅先应用 Git hooks）\n"
+			summary += "Next: 请先审阅上方架构候选绑定并保存为 archunit-bindings.json，再执行 " + setupBase + " --architecture archunit-bindings.json --apply（或省略 --architecture 仅先应用 Git hooks）\n"
 		} else {
 			summary += "Next: 确认上述改动无误后执行 " + setupBase + r.archFlagArg() + " --apply\n"
 		}
@@ -140,7 +151,7 @@ func (r Result) Human() string {
 		if r.Status == "ready" || r.Status == "incomplete" || r.Status == "ok" {
 			docCmd := "xzhi doctor --repo " + repoArg + " --stage pre-commit --strict"
 			if r.Candidate != nil {
-				summary += "Next: 运行 " + docCmd + " 验证首条检查已就绪；确认架构候选绑定后可执行 " + setupBase + " --architecture <bindings.json> --apply 补全架构检查\n"
+				summary += "Next: 运行 " + docCmd + " 验证首条检查已就绪；确认架构候选绑定并保存为 archunit-bindings.json 后，可执行 " + setupBase + " --architecture archunit-bindings.json --apply 补全架构检查\n"
 			} else {
 				summary += "Next: 运行 " + docCmd + " 验证首条检查已就绪\n"
 			}
@@ -149,7 +160,7 @@ func (r Result) Human() string {
 	return summary
 }
 
-func errorHint(code, repoArg, setupBase string) string {
+func errorHint(code, repoArg, setupBase, archFlagArg string) string {
 	switch code {
 	case "custom_hooks_path_requires_manual_integration":
 		return "检测到目标仓库（" + repoArg + "）自定义 git config core.hooksPath，请先核对并选择手工集成或取消该配置后再重试"
@@ -162,9 +173,9 @@ func errorHint(code, repoArg, setupBase string) string {
 	case "architecture_binding_conflict":
 		return "仓库已有手动维护的架构绑定文件，请移除 --architecture 或手工更新该文件"
 	case "init_preflight_failed", "sync_preflight_failed":
-		return "请先处理上述 conflict/error 后重新运行 " + setupBase + " --dry-run"
+		return "请先处理上述 conflict/error 后重新运行 " + setupBase + archFlagArg + " --dry-run"
 	default:
-		return "请先修复上述错误后重新运行 " + setupBase + " --dry-run"
+		return "请先修复上述错误后重新运行 " + setupBase + archFlagArg + " --dry-run"
 	}
 }
 
@@ -182,6 +193,29 @@ func cleanEnv() []string {
 // CheckHookDir performs a read-only preflight of the repository's Git directory and hooks configuration.
 func CheckHookDir(ctx context.Context, repo string) error {
 	return hookDir(ctx, repo)
+}
+
+// CheckUnmanagedHooks checks for existing unmanaged Git hooks when no setup state is present.
+func CheckUnmanagedHooks(repo string) error {
+	root, err := os.OpenRoot(repo)
+	if err != nil {
+		return errors.New("open_repo_failed")
+	}
+	defer root.Close()
+	hookPaths := make([]string, 0, len(events))
+	for _, event := range events {
+		hookPaths = append(hookPaths, ".git/hooks/"+event)
+	}
+	snapshots, err := capture(root, hookPaths)
+	if err != nil {
+		return errors.New("setup_snapshot_failed")
+	}
+	for _, event := range events {
+		if snapshots[".git/hooks/"+event].data != nil {
+			return errors.New("existing_hook_conflict")
+		}
+	}
+	return nil
 }
 
 func hookDir(ctx context.Context, repo string) error {

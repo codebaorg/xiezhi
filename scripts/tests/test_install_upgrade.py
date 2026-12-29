@@ -8,10 +8,12 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -466,27 +468,153 @@ class InstallShUpgradeTest(unittest.TestCase):
         res = subprocess.run([str(shim), "version"], env=clean_env, capture_output=True, text=True, check=True)
         self.assertEqual(res.stdout.strip(), "xzhi 0.4.1")
 
+    def test_unix_shim_preserves_stdin_end_to_end(self):
+        base = self.work / "install-stdin"
+        self.run_install(base, extra_env={
+            "XZHI_VERSION": "0.4.1", "XZHI_RULES_VERSION": "2026.12.2", "XZHI_OFFLINE_DIR": str(self.offline),
+        })
+        clean_env = {"PATH": f"{base / 'bin'}:{os.environ['PATH']}", "HOME": os.environ.get("HOME", "/tmp")}
+
+        # 1. Real `xzhi check --stage=pre-push` via shim receives stdin ref lines (must NOT report no_refs_to_push).
+        repo = self.work / "stdin-repo"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "demo"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "demo@example.com"], check=True)
+        (repo / "a.txt").write_text("hello\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "init"], check=True)
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        ref_line = f"refs/heads/main {head} refs/heads/main {'0' * 40}\n"
+        res = subprocess.run(
+            ["xzhi", "check", "--stage=pre-push", "--repo", str(repo)],
+            input=ref_line, env=clean_env, capture_output=True, text=True,
+        )
+        payload = json.loads(res.stdout)
+        self.assertNotEqual(payload.get("reason"), "no_refs_to_push", f"shim dropped stdin: {payload}")
+        self.assertEqual(payload.get("reason"), "inspected")
+
+        # 2. Byte-exact stdin round-trip via shim -> custom launcher stub.
+        probe_rt = self.work / "stdin-probe-rt"
+        (probe_rt / "bin").mkdir(parents=True)
+        echo_launcher = probe_rt / "bin" / "xzhi-launcher"
+        echo_launcher.write_text("#!/bin/sh\ncat\n", encoding="utf-8")
+        echo_launcher.chmod(0o755)
+        expected_stdin = "line1 !special! 'quotes'\nline2 0123456789\n"
+        probe_env = dict(clean_env, XZHI_RUNTIME_CURRENT=str(probe_rt))
+        echo_res = subprocess.run(
+            ["xzhi", "dummy"], input=expected_stdin, env=probe_env, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(echo_res.stdout, expected_stdin)
+
+    def test_staging_rejects_symlink_releases_check_emits_base_and_target_validation(self):
+        # 1. Target version and compat manifest native type validation reject bad inputs before any work.
+        bad_base = self.work / "install-badver"
+        for extra in (
+            {"XZHI_VERSION": "../evil", "XZHI_RULES_VERSION": "2026.12.2"},
+            {"XZHI_VERSION": "CON", "XZHI_RULES_VERSION": "2026.12.2"},
+            {"XZHI_VERSION": "0.4.1", "XZHI_RULES_VERSION": "2026.12.2."},
+        ):
+            self.assertNotEqual(self.run_install(bad_base, "--check", extra_env=extra, check=False).returncode, 0, extra)
+        bad_cm = self.work / "bad-cm.json"
+        for payload in (
+            {"schema_version": True, "runtime_version": "0.4.1", "rules_version": "2026.12.2"},
+            {"schema_version": 1, "runtime_version": 401, "rules_version": "2026.12.2"},
+        ):
+            bad_cm.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertNotEqual(self.run_install(bad_base, "--check", extra_env={"XZHI_COMPAT_MANIFEST": str(bad_cm)}, check=False).returncode, 0, payload)
+
+        # 2. --check ALWAYS emits XZHI_BASE even when base matches default $HOME/opt/xzhi.
+        fake_home = self.work / "fake-home"
+        default_base = fake_home / "opt" / "xzhi"
+        chk = self.run_install(
+            default_base, "--check",
+            extra_env={"HOME": str(fake_home), "XZHI_VERSION": "0.4.1", "XZHI_RULES_VERSION": "2026.12.2"},
+        )
+        next_line = [ln for ln in chk.stdout.splitlines() if ln.startswith("Next:")][0]
+        self.assertIn(f"XZHI_BASE={default_base}", next_line)
+
+        # 3. Staging rejects pre-existing symlink at runtime/releases and rules/releases.
+        target_outside = self.work / "outside-target"
+        target_outside.mkdir()
+        sym_rt_base = self.work / "install-sym-rt-releases"
+        (sym_rt_base / "runtime").mkdir(parents=True)
+        (sym_rt_base / "runtime" / "releases").symlink_to(target_outside)
+        self.assertNotEqual(self.run_install(sym_rt_base, extra_env={
+            "XZHI_VERSION": "0.4.1", "XZHI_RULES_VERSION": "2026.12.2", "XZHI_OFFLINE_DIR": str(self.offline),
+        }, check=False).returncode, 0)
+        self.assertEqual(list(target_outside.iterdir()), [], "must not stage through symlinked runtime/releases")
+
+        sym_ru_base = self.work / "install-sym-ru-releases"
+        (sym_ru_base / "rules").mkdir(parents=True)
+        (sym_ru_base / "rules" / "releases").symlink_to(target_outside)
+        self.assertNotEqual(self.run_install(sym_ru_base, extra_env={
+            "XZHI_VERSION": "0.4.1", "XZHI_RULES_VERSION": "2026.12.2", "XZHI_OFFLINE_DIR": str(self.offline),
+        }, check=False).returncode, 0)
+        self.assertEqual(list(target_outside.iterdir()), [], "must not stage through symlinked rules/releases")
+
+    def test_sigterm_during_install_releases_lock_and_preserves_previous_state(self):
+        base = self.work / "install-sigterm"
+        self.run_install(base, extra_env={
+            "XZHI_VERSION": "0.4.1", "XZHI_RULES_VERSION": "2026.12.2", "XZHI_OFFLINE_DIR": str(self.offline),
+        })
+        # Start an upgrade to 0.4.2 and send SIGTERM as soon as .install.lock appears.
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("XZHI_HOME", "XZHI_BASE", "XZHI_VERSION", "XZHI_RULES_VERSION",
+                            "XZHI_COMPAT_MANIFEST", "XZHI_OFFLINE_DIR", "XZHI_RUNTIME_CURRENT",
+                            "XZHI_RULES_CURRENT", "XZHI_RULES_PACK")}
+        env.update({
+            "XZHI_BASE": str(base),
+            "TMPDIR": str(self.tmpdir),
+            "XZHI_VERSION": "0.4.2",
+            "XZHI_RULES_VERSION": "2026.12.3",
+            "XZHI_OFFLINE_DIR": str(self.offline),
+        })
+        proc = subprocess.Popen(["bash", str(INSTALL_SH)], cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        lock_dir = base / ".install.lock"
+        deadline = time.monotonic() + 15.0
+        signaled = False
+        while time.monotonic() < deadline and proc.poll() is None:
+            if lock_dir.exists():
+                proc.send_signal(signal.SIGTERM)
+                signaled = True
+                break
+            time.sleep(0.01)
+        proc.communicate(timeout=20)
+        self.assertFalse(lock_dir.exists(), ".install.lock must be cleaned up after SIGTERM")
+        if signaled and proc.returncode != 0:
+            # If interrupted before commit, active pointers must still point consistently to 0.4.1.
+            self.assertEqual(json.loads((base / "active.json").read_text(encoding="utf-8"))["runtime_version"], "0.4.1")
+            self.assertEqual(os.readlink(base / "runtime" / "current"), "releases/0.4.1")
+
 
 class InstallPs1StaticInvariantsTest(unittest.TestCase):
     def test_windows_installer_invariants(self):
         src = INSTALL_PS1.read_text(encoding="utf-8")
         # PowerShell 7.5.4 File.Replace must pass [NullString]::Value.
         self.assertIn("[System.IO.File]::Replace($TmpPath, $DstPath, [NullString]::Value)", src)
-        # P0: Windows lock must use no-follow CreateFileW + FILE_FLAG_OPEN_REPARSE_POINT + GetFileInformationByHandle.
+        # P0/P1: Windows lock must use no-follow CreateFileW + FILE_FLAG_OPEN_REPARSE_POINT + GetFileInformationByHandle + nNumberOfLinks == 1.
         self.assertIn("OpenNoFollowLock", src)
         self.assertIn("FILE_FLAG_OPEN_REPARSE_POINT", src)
         self.assertIn("GetFileInformationByHandle", src)
+        self.assertIn("info.nNumberOfLinks != 1", src)
         self.assertIn("ReadAllTextNoFollow", src)
         # P0: Default 0.3.8 install guidance must probe setup capability.
         self.assertIn("Test-SupportsSetupCmd", src)
         self.assertIn("does not include 'xzhi setup'", src)
-        # P1: Switches, pre-staged unified shim commit/rollback, safe quoting, no xzhi.ps1.
+        # P1: Exclusive CreateNew staging, non-overwriting backup copies, pre-staging reparse checks.
+        self.assertIn("[System.IO.FileMode]::CreateNew", src)
+        self.assertIn("Copy-FileNoOverwrite", src)
+        self.assertIn('Assert-NoReparseChain $ReleasesDir @() "runtime releases" $true', src)
+        self.assertIn('Assert-NoReparseChain (Join-Path $RulesRoot "releases") @() "rules releases" $true', src)
+        # P1: Switches, pre-staged unified shim commit/rollback, safe quoting, always-emitted -Base, no xzhi.ps1.
         self.assertIn("[switch]$Check", src)
         self.assertIn("[switch]$Rollback", src)
         self.assertIn("Stage-WindowsShim", src)
         self.assertIn("Commit-WindowsShim", src)
         self.assertIn("Restore-WindowsShimOnRollback", src)
         self.assertIn("Quote-PsArg", src)
+        self.assertIn('$nextCmd += " -Base " + (Quote-PsArg $Base)', src)
+        self.assertNotIn('if ($Base -cne "C:\\xzhi")', src)
         self.assertIn('Join-Path $binDir "xzhi.cmd"', src)
         self.assertIn('Join-Path $binDir "xzhi-entry.ps1"', src)
         self.assertNotIn('"xzhi.ps1"', src)
@@ -494,9 +622,11 @@ class InstallPs1StaticInvariantsTest(unittest.TestCase):
         # P1: cmd wrapper must disable delayed expansion and clear ERRORLEVEL shadowing.
         self.assertIn("setlocal DisableDelayedExpansion", src)
         self.assertIn('set `"ERRORLEVEL=`"', src)
-        # P2: Strict native JSON type & ValidVersion checks (max 64 chars, trailing dot, Windows reserved names).
-        self.assertIn("Test-ValidSchemaVersion", src)
-        self.assertIn("Test-ValidVersion", src)
+        # P2: Strict native JSON type & ValidVersion checks on compat manifest, target versions, and active.json.
+        self.assertIn("Test-ValidSchemaVersion $cm.schema_version", src)
+        self.assertIn("Get-OptionalStringField", src)
+        self.assertIn("if (-not (Test-ValidVersion $Version))", src)
+        self.assertIn("if (-not (Test-ValidVersion $RulesVersion))", src)
         self.assertIn("CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", src)
         # Ensure double-quoted C# here-strings contain no unintended PowerShell $ interpolations.
         for m in re.finditer(r'Add-Type -TypeDefinition @"\n(.*?)\n"@', src, re.DOTALL):

@@ -29,7 +29,7 @@ func ToolNextStep(t ToolCheck) string {
 	}
 	switch t.Name {
 	case "manifest":
-		return "重新运行安装脚本（bash scripts/install.sh 或 pwsh -File scripts/install.ps1），或显式传 --manifest <path>"
+		return "重新运行安装脚本（bash scripts/install.sh 或 pwsh -File scripts/install.ps1），或显式传 --manifest PATH/TO/manifest.json"
 	case "jre21", "pmd", "spotless_cli", "archunit_runner", "rulesync", "gitleaks", "lefthook":
 		return "运行 bash scripts/install.sh（Windows: pwsh -File scripts/install.ps1）或检查当前运行包完整性"
 	case "git":
@@ -46,8 +46,18 @@ func ToolNextStep(t ToolCheck) string {
 }
 
 func quoteCLIArg(s string) string {
+	return quoteCLIArgForOS(s, runtime.GOOS)
+}
+
+func quoteCLIArgForOS(s, goos string) string {
 	if s == "" {
 		return "."
+	}
+	if goos == "windows" {
+		if strings.ContainsAny(s, " \t\n\r'\"`$;&|()<>*?[]!#,{}@") {
+			return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+		}
+		return s
 	}
 	if strings.ContainsAny(s, " \t\n\r'\"`$;&|()<>*?[]!\\") {
 		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
@@ -113,7 +123,7 @@ func architectureNextStep(code, repoArg, clientFlag string) string {
 	case "architecture_binding_drift":
 		return "目标仓库（" + repoArg + "）的架构绑定文件已偏离 setup 记录，请运行 " + setupBase + " --dry-run 检查差异"
 	default:
-		return "审阅架构绑定配置后执行 " + setupBase + " --architecture <bindings.json> --dry-run"
+		return "审阅架构绑定配置并保存为 archunit-bindings.json 后，执行 " + setupBase + " --architecture archunit-bindings.json --dry-run"
 	}
 }
 
@@ -178,6 +188,20 @@ func repositoryReadiness(ctx context.Context, runner executil.Runner, opts Optio
 				Reason:   hookPreflightErr.Error(),
 				NextStep: gitHooksNextStep(hookPreflightErr.Error(), repoArg, ""),
 			}
+		} else if reason == "setup_not_applied" {
+			if unmanagedErr := setupcmd.CheckUnmanagedHooks(opts.Repo); unmanagedErr != nil {
+				rep.Readiness["git_hooks"] = Readiness{
+					Status:   "NOT_READY",
+					Reason:   unmanagedErr.Error(),
+					NextStep: gitHooksNextStep(unmanagedErr.Error(), repoArg, ""),
+				}
+			} else {
+				rep.Readiness["git_hooks"] = Readiness{
+					Status:   "NOT_READY",
+					Reason:   reason,
+					NextStep: stateNext,
+				}
+			}
 		} else {
 			rep.Readiness["git_hooks"] = Readiness{
 				Status:   "NOT_READY",
@@ -196,7 +220,7 @@ func repositoryReadiness(ctx context.Context, runner executil.Runner, opts Optio
 		return
 	}
 	clientFlag := ""
-	if state.Client != "" && state.Client != "all" {
+	if state.Client == "claude" || state.Client == "codex" {
 		clientFlag = " --client " + state.Client
 	}
 	rules := opts.RulesPack
@@ -234,7 +258,7 @@ func repositoryReadiness(ctx context.Context, runner executil.Runner, opts Optio
 			rep.Readiness["architecture"] = Readiness{
 				Status:   "UNCONFIRMED",
 				Reason:   "architecture_binding_unconfirmed",
-				NextStep: "审阅架构候选绑定后执行 xzhi setup --repo " + repoArg + clientFlag + " --architecture <bindings.json> --dry-run",
+				NextStep: "审阅架构候选绑定并保存为 archunit-bindings.json 后，执行 xzhi setup --repo " + repoArg + clientFlag + " --architecture archunit-bindings.json --dry-run",
 			}
 		}
 	}
@@ -243,7 +267,7 @@ func repositoryReadiness(ctx context.Context, runner executil.Runner, opts Optio
 			rep.Readiness[client] = Readiness{
 				Status:   "UNVERIFIED",
 				Reason:   "evidence_dir_not_configured",
-				NextStep: "在 " + client + " 客户端确认项目信任并采集验收回执后，传入 --evidence-dir <dir> 运行 doctor",
+				NextStep: "在 " + client + " 客户端确认项目信任并采集验收回执后，传入 --evidence-dir PATH/TO/evidence-dir 运行 doctor",
 			}
 		}
 		return

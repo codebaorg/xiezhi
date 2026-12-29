@@ -353,17 +353,17 @@ func TestSetupHumanGuidanceCoversDryRunApplyAndCustomHooksPath(t *testing.T) {
 	const secret = "SECRET_SETUP_ENV_12345"
 	t.Setenv("XZHI_TEST_SECRET", secret)
 
-	// 1. Dry-run with candidate preserves explicit --repo and --client claude, and never leaks env secrets.
+	// 1. Dry-run with candidate preserves explicit --repo and --client claude, uses safe filename (no <...>), and never leaks env secrets.
 	o := fixture(t)
 	o.Mode = "dry-run"
 	r := Run(context.Background(), o)
 	h := r.Human()
 	if !strings.Contains(h, "Next:") ||
-		!strings.Contains(h, "xzhi setup --repo "+o.Repo+" --client claude --architecture <bindings.json> --apply") {
+		!strings.Contains(h, "xzhi setup --repo "+o.Repo+" --client claude --architecture archunit-bindings.json --apply") {
 		t.Fatalf("dry-run human guidance missing --repo/--client/--architecture/--apply hint:\n%s", h)
 	}
-	if strings.Contains(h, secret) {
-		t.Fatalf("dry-run human output leaked secret:\n%s", h)
+	if strings.Contains(h, secret) || strings.Contains(h, "<bindings.json>") {
+		t.Fatalf("dry-run human output leaked secret or used shell-redirection placeholder:\n%s", h)
 	}
 	if strings.Contains(h, "&&") {
 		t.Fatalf("dry-run human guidance must not chain preview and apply with &&:\n%s", h)
@@ -400,5 +400,22 @@ func TestSetupHumanGuidanceCoversDryRunApplyAndCustomHooksPath(t *testing.T) {
 	}
 	if strings.Contains(h2, secret) {
 		t.Fatalf("failure human output leaked secret:\n%s", h2)
+	}
+
+	// 4. Malformed --client with shell metacharacters must NEVER be echoed into Human() retry command.
+	o3 := fixture(t)
+	o3.Client = "claude; echo injected"
+	r3 := Run(context.Background(), o3)
+	h3 := r3.Human()
+	if r3.Error == "" || strings.Contains(h3, "injected") || strings.Contains(h3, "--client") {
+		t.Fatalf("malformed --client must not be echoed in Human():\n%s", h3)
+	}
+
+	// 5. Shell quoting matches platform (PowerShell '' escaping on Windows, POSIX '\'' on Unix).
+	if got := quoteCLIArgForOS(`C:\my's repo`, "windows"); got != `'C:\my''s repo'` {
+		t.Fatalf("unexpected Windows quoting: %q", got)
+	}
+	if got := quoteCLIArgForOS(`/tmp/my's repo`, "linux"); got != `'/tmp/my'\''s repo'` {
+		t.Fatalf("unexpected Unix quoting: %q", got)
 	}
 }

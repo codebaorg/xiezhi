@@ -28,6 +28,27 @@ if (-not $PSBoundParameters.ContainsKey('Base')) {
   elseif ($env:XZHI_HOME) { $Base = $env:XZHI_HOME }
 }
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+function Test-ValidSchemaVersion($v) {
+  return ((($v -is [int]) -or ($v -is [long])) -and ($v -eq 1))
+}
+
+function Test-ValidVersion($v) {
+  if (-not ($v -is [string])) { return $false }
+  if ($v.Length -lt 1 -or $v.Length -gt 64) { return $false }
+  if ($v -cnotmatch '^[A-Za-z0-9._+-]+$') { return $false }
+  if ($v.Contains('..') -or $v.StartsWith('.') -or $v.StartsWith('-') -or $v.EndsWith('.')) { return $false }
+  if ($v -match '^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)') { return $false }
+  return $true
+}
+
+function Get-OptionalStringField($obj, [string]$Name) {
+  $prop = $obj.PSObject.Properties[$Name]
+  if ($null -eq $prop -or $null -eq $prop.Value) { return "" }
+  if (-not ($prop.Value -is [string])) { throw "compat manifest field $Name must be a string" }
+  return $prop.Value
+}
+
 $manifestRtVer = ""
 $manifestRulesVer = ""
 $manifestRtUrl = ""
@@ -36,16 +57,22 @@ $manifestRtSha = ""
 $manifestRulesSha = ""
 if ($CompatManifest) {
   $cm = [System.IO.File]::ReadAllText($CompatManifest, $utf8NoBom) | ConvertFrom-Json
-  if ($cm.schema_version -ne 1) { throw "unsupported compat manifest schema_version" }
-  if ($cm.runtime_version) { $manifestRtVer = [string]$cm.runtime_version }
-  if ($cm.rules_version) { $manifestRulesVer = [string]$cm.rules_version }
-  if ($cm.runtime_base_url) { $manifestRtUrl = [string]$cm.runtime_base_url }
-  if ($cm.rules_base_url) { $manifestRulesUrl = [string]$cm.rules_base_url }
-  if ($cm.runtime_sha256 -and $cm.runtime_sha256.'windows-amd64') { $manifestRtSha = [string]$cm.runtime_sha256.'windows-amd64' }
-  if ($cm.rules_sha256) { $manifestRulesSha = [string]$cm.rules_sha256 }
+  if (-not (Test-ValidSchemaVersion $cm.schema_version)) { throw "unsupported compat manifest schema_version" }
+  $manifestRtVer = Get-OptionalStringField $cm "runtime_version"
+  $manifestRulesVer = Get-OptionalStringField $cm "rules_version"
+  if ($manifestRtVer -and -not (Test-ValidVersion $manifestRtVer)) { throw "invalid compat manifest runtime_version: $manifestRtVer" }
+  if ($manifestRulesVer -and -not (Test-ValidVersion $manifestRulesVer)) { throw "invalid compat manifest rules_version: $manifestRulesVer" }
+  $manifestRtUrl = Get-OptionalStringField $cm "runtime_base_url"
+  $manifestRulesUrl = Get-OptionalStringField $cm "rules_base_url"
+  if ($null -ne $cm.runtime_sha256) {
+    $manifestRtSha = Get-OptionalStringField $cm.runtime_sha256 "windows-amd64"
+  }
+  $manifestRulesSha = Get-OptionalStringField $cm "rules_sha256"
 }
 if (-not $Version) { $Version = if ($manifestRtVer) { $manifestRtVer } else { "0.3.8" } }
 if (-not $RulesVersion) { $RulesVersion = if ($manifestRulesVer) { $manifestRulesVer } else { "2026.12.1" } }
+if (-not (Test-ValidVersion $Version)) { throw "invalid runtime version: $Version" }
+if (-not (Test-ValidVersion $RulesVersion)) { throw "invalid rules version: $RulesVersion" }
 $pinRtSha = ""
 $pinRulesSha = ""
 $defaultRtUrl = "https://github.com/codebaorg/xiezhi/releases/download/v$Version"
@@ -160,9 +187,10 @@ public static class XzhiWinSafeIO {
       throw new IOException("failed to inspect install lock handle (win32=" + err + ")");
     }
     if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
-        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        info.nNumberOfLinks != 1) {
       h.Dispose();
-      throw new IOException("install lock must be a regular file (reparse point or directory rejected)");
+      throw new IOException("install lock must be a single-link regular file (reparse point, directory, or hard link rejected)");
     }
     return new FileStream(h, FileAccess.ReadWrite);
   }
@@ -207,21 +235,22 @@ public static class XzhiWinSafeIO {
 "@
 }
 
-function Test-ValidSchemaVersion($v) {
-  return ((($v -is [int]) -or ($v -is [long])) -and ($v -eq 1))
-}
-
-function Test-ValidVersion($v) {
-  if (-not ($v -is [string])) { return $false }
-  if ($v.Length -lt 1 -or $v.Length -gt 64) { return $false }
-  if ($v -cnotmatch '^[A-Za-z0-9._+-]+$') { return $false }
-  if ($v.Contains('..') -or $v.StartsWith('.') -or $v.StartsWith('-') -or $v.EndsWith('.')) { return $false }
-  if ($v -match '^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)') { return $false }
-  return $true
-}
-
 function Quote-PsArg([string]$Val) {
   return "'" + $Val.Replace("'", "''") + "'"
+}
+
+function Write-FileExclusiveNew([string]$Path, [byte[]]$Bytes) {
+  $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+  try {
+    $fs.Write($Bytes, 0, $Bytes.Length)
+    $fs.Flush()
+  } finally {
+    $fs.Dispose()
+  }
+}
+
+function Copy-FileNoOverwrite([string]$SrcPath, [string]$DstPath) {
+  [System.IO.File]::Copy($SrcPath, $DstPath, $false)
 }
 
 function Open-InstallLock([string]$BaseDir, [string]$Token) {
@@ -256,11 +285,13 @@ function Replace-FileAtomic([string]$TmpPath, [string]$DstPath) {
 function Write-FileAtomic([string]$DstPath, [byte[]]$Bytes) {
   $dir = Split-Path -Parent $DstPath
   $tmp = Join-Path $dir ("." + (Split-Path -Leaf $DstPath) + ".tmp." + [System.Guid]::NewGuid().ToString('N').Substring(0,8))
+  $created = $false
   try {
-    [System.IO.File]::WriteAllBytes($tmp, $Bytes)
+    Write-FileExclusiveNew $tmp $Bytes
+    $created = $true
     Replace-FileAtomic $tmp $DstPath
   } catch {
-    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    if ($created -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     throw
   }
 }
@@ -268,11 +299,13 @@ function Write-FileAtomic([string]$DstPath, [byte[]]$Bytes) {
 function Restore-FromBackup([string]$BakPath, [string]$DstPath) {
   $dir = Split-Path -Parent $DstPath
   $tmp = Join-Path $dir ("." + (Split-Path -Leaf $DstPath) + ".restore." + [System.Guid]::NewGuid().ToString('N').Substring(0,8))
+  $created = $false
   try {
-    [System.IO.File]::Copy($BakPath, $tmp, $true)
+    Copy-FileNoOverwrite $BakPath $tmp
+    $created = $true
     Replace-FileAtomic $tmp $DstPath
   } catch {
-    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    if ($created -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     throw
   }
 }
@@ -386,14 +419,16 @@ function Stage-WindowsShim([string]$BaseDir) {
   $cmdPath = Join-Path $binDir "xzhi.cmd"
   $bakId = [System.Guid]::NewGuid().ToString('N').Substring(0,8)
   if (Test-Path -LiteralPath $entryPath -PathType Leaf) {
+    $candBak = Join-Path $binDir ".xzhi-entry.ps1.bak.$bakId"
+    Copy-FileNoOverwrite $entryPath $candBak
     $script:HadPrevEntry = $true
-    $script:PrevEntryBak = Join-Path $binDir ".xzhi-entry.ps1.bak.$bakId"
-    [System.IO.File]::Copy($entryPath, $script:PrevEntryBak, $true)
+    $script:PrevEntryBak = $candBak
   }
   if (Test-Path -LiteralPath $cmdPath -PathType Leaf) {
+    $candBak = Join-Path $binDir ".xzhi.cmd.bak.$bakId"
+    Copy-FileNoOverwrite $cmdPath $candBak
     $script:HadPrevCmd = $true
-    $script:PrevCmdBak = Join-Path $binDir ".xzhi.cmd.bak.$bakId"
-    [System.IO.File]::Copy($cmdPath, $script:PrevCmdBak, $true)
+    $script:PrevCmdBak = $candBak
   }
 
   $fullBase = [System.IO.Path]::GetFullPath($BaseDir)
@@ -624,16 +659,18 @@ try {
 '@
   $entryContent = ($entryHeader + $entryBody).Replace("`r`n", "`n")
   if (-not $entryContent.EndsWith("`n")) { $entryContent += "`n" }
-  $script:StageEntryTmp = Join-Path $binDir (".xzhi-entry.ps1.tmp." + $bakId)
-  [System.IO.File]::WriteAllBytes($script:StageEntryTmp, $utf8NoBom.GetBytes($entryContent))
+  $candEntryTmp = Join-Path $binDir (".xzhi-entry.ps1.tmp." + $bakId)
+  Write-FileExclusiveNew $candEntryTmp ($utf8NoBom.GetBytes($entryContent))
+  $script:StageEntryTmp = $candEntryTmp
 
   $cmdContent = "@echo off`r`nsetlocal DisableDelayedExpansion`r`nset `"ERRORLEVEL=`"`r`npwsh -NoProfile -ExecutionPolicy Bypass -File `"%~dp0xzhi-entry.ps1`" %*`r`nexit /b %ERRORLEVEL%`r`n"
-  $script:StageCmdTmp = Join-Path $binDir (".xzhi.cmd.tmp." + $bakId)
-  [System.IO.File]::WriteAllBytes($script:StageCmdTmp, $utf8NoBom.GetBytes($cmdContent))
+  $candCmdTmp = Join-Path $binDir (".xzhi.cmd.tmp." + $bakId)
+  Write-FileExclusiveNew $candCmdTmp ($utf8NoBom.GetBytes($cmdContent))
+  $script:StageCmdTmp = $candCmdTmp
 }
 
 function Commit-WindowsShim([string]$BaseDir) {
-  $binDir = Join-Path $BaseDir "bin"
+  $binDir = Assert-NoReparseChain $BaseDir @("bin") "shim bin"
   $script:ShimAttempted = $true
   Replace-FileAtomic $script:StageEntryTmp (Join-Path $binDir "xzhi-entry.ps1")
   $script:StageEntryTmp = ""
@@ -785,7 +822,7 @@ if ($Check) {
     if ($OfflineDir) { $nextCmd += " -OfflineDir " + (Quote-PsArg $OfflineDir) }
     if ($PSBoundParameters.ContainsKey('RuntimeUrl') -and $RuntimeUrl) { $nextCmd += " -RuntimeUrl " + (Quote-PsArg $RuntimeUrl) }
     if ($PSBoundParameters.ContainsKey('RulesUrl') -and $RulesUrl) { $nextCmd += " -RulesUrl " + (Quote-PsArg $RulesUrl) }
-    if ($Base -cne "C:\xzhi") { $nextCmd += " -Base " + (Quote-PsArg $Base) }
+    $nextCmd += " -Base " + (Quote-PsArg $Base)
     Write-Host "Next: $nextCmd"
   }
   return
@@ -836,18 +873,21 @@ if ($Rollback) {
     # Pre-stage shim and backups before mutating any pointer.
     Stage-WindowsShim $verifiedBase
     $bakId = [System.Guid]::NewGuid().ToString('N').Substring(0,8)
+    $candActiveBak = Join-Path $verifiedBase ".active.json.bak.$bakId"
+    Copy-FileNoOverwrite $ActiveJsonFile $candActiveBak
     $HadPrevActiveJson = $true
-    $PrevActiveJsonBak = Join-Path $Base ".active.json.bak.$bakId"
-    [System.IO.File]::Copy($ActiveJsonFile, $PrevActiveJsonBak, $true)
+    $PrevActiveJsonBak = $candActiveBak
     if (Test-Path -LiteralPath $activeFile) {
+      $candRtBak = Join-Path $verifiedBase "runtime\.active-version.txt.bak.$bakId"
+      Copy-FileNoOverwrite $activeFile $candRtBak
       $HadPrevActive = $true
-      $PrevActiveBak = Join-Path $Base "runtime\.active-version.txt.bak.$bakId"
-      [System.IO.File]::Copy($activeFile, $PrevActiveBak, $true)
+      $PrevActiveBak = $candRtBak
     }
     if (Test-Path -LiteralPath $RulesStateFile) {
+      $candRuBak = Join-Path $RulesRoot ".state.json.bak.$bakId"
+      Copy-FileNoOverwrite $RulesStateFile $candRuBak
       $HadPrevRulesState = $true
-      $PrevRulesStateBak = Join-Path $RulesRoot ".state.json.bak.$bakId"
-      [System.IO.File]::Copy($RulesStateFile, $PrevRulesStateBak, $true)
+      $PrevRulesStateBak = $candRuBak
     }
 
     $ActiveFileAttempted = $true
@@ -968,8 +1008,12 @@ try {
   }
 
   Write-Host "[3/5] Staging runtime for $Version..."
+  Assert-NoReparseChain $ReleasesDir @() "runtime releases" $true | Out-Null
+  Assert-NoReparseChain (Join-Path $RulesRoot "releases") @() "rules releases" $true | Out-Null
   New-Item -ItemType Directory -Path $ReleasesDir, $RulesRoot, $StageRt -Force | Out-Null
-  Assert-NoReparseChain $Base @() "base" | Out-Null
+  Assert-NoReparseChain $ReleasesDir @() "runtime releases" | Out-Null
+  Assert-NoReparseChain $RulesRoot @() "rules root" | Out-Null
+  Assert-NoReparseChain (Join-Path $RulesRoot "releases") @() "rules releases" $true | Out-Null
   Expand-Archive -LiteralPath "$Dl\$RtPkg" -DestinationPath "$Dl\unpacked" -Force
   Copy-Item "$Dl\unpacked\xzhi-runtime-$Version-windows-amd64\*" -Destination $StageRt -Recurse -Force
   $StageManifest = Join-Path $StageRt "manifest.json"
@@ -999,19 +1043,22 @@ try {
   $ai = Get-Item -LiteralPath $ActiveJsonFile -Force -ErrorAction SilentlyContinue
   if ($null -ne $ai) {
     if ($ai.PSIsContainer -or ($ai.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { throw "unsupported combo state at ${ActiveJsonFile} (expected regular file)" }
+    $candActiveBak = Join-Path $verifiedBase ".active.json.bak.$bakId"
+    Copy-FileNoOverwrite $ActiveJsonFile $candActiveBak
     $HadPrevActiveJson = $true
-    $PrevActiveJsonBak = Join-Path $Base ".active.json.bak.$bakId"
-    [System.IO.File]::Copy($ActiveJsonFile, $PrevActiveJsonBak, $true)
+    $PrevActiveJsonBak = $candActiveBak
   }
   if (Test-Path -LiteralPath $activeFile) {
+    $candRtBak = Join-Path $verifiedBase "runtime\.active-version.txt.bak.$bakId"
+    Copy-FileNoOverwrite $activeFile $candRtBak
     $HadPrevActive = $true
-    $PrevActiveBak = Join-Path $Base "runtime\.active-version.txt.bak.$bakId"
-    [System.IO.File]::Copy($activeFile, $PrevActiveBak, $true)
+    $PrevActiveBak = $candRtBak
   }
   if (Test-Path -LiteralPath $RulesStateFile) {
+    $candRuBak = Join-Path $RulesRoot ".state.json.bak.$bakId"
+    Copy-FileNoOverwrite $RulesStateFile $candRuBak
     $HadPrevRulesState = $true
-    $PrevRulesStateBak = Join-Path $RulesRoot ".state.json.bak.$bakId"
-    [System.IO.File]::Copy($RulesStateFile, $PrevRulesStateBak, $true)
+    $PrevRulesStateBak = $candRuBak
   }
 
   if (Test-Path -LiteralPath $Opt) {

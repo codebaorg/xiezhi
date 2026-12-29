@@ -56,22 +56,53 @@ esac
 M_RT_VER=""; M_RULES_VER=""; M_RT_URL=""; M_RULES_URL=""; M_RT_SHA=""; M_RULES_SHA=""
 if [[ -n "$COMPAT_MANIFEST" ]]; then
   PARSED_CM="$(python3 - "$COMPAT_MANIFEST" "$PLATFORM" <<'PY'
-import json, shlex, sys
+import json, re, shlex, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 plat = sys.argv[2]
-if not isinstance(d, dict) or d.get("schema_version") != 1:
+WIN_RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", re.IGNORECASE)
+def valid_ver(v):
+    return (
+        type(v) is str
+        and 1 <= len(v) <= 64
+        and bool(re.fullmatch(r"[A-Za-z0-9._+-]+", v))
+        and ".." not in v
+        and v[0] not in ".-"
+        and v[-1] != "."
+        and WIN_RESERVED.match(v) is None
+    )
+def req_opt_str(obj, key):
+    val = obj.get(key)
+    if val is None:
+        return ""
+    if type(val) is not str:
+        raise SystemExit(f"error: compat manifest field {key} must be a string")
+    return val
+if not isinstance(d, dict) or type(d.get("schema_version")) is not int or d.get("schema_version") != 1:
     raise SystemExit("error: unsupported compat manifest schema_version")
-rt_sha = (d.get("runtime_sha256") or {}).get(plat, "")
-rules_sha = d.get("rules_sha256") or ""
+rt_ver = req_opt_str(d, "runtime_version")
+ru_ver = req_opt_str(d, "rules_version")
+if rt_ver and not valid_ver(rt_ver):
+    raise SystemExit(f"error: invalid compat manifest runtime_version: {rt_ver}")
+if ru_ver and not valid_ver(ru_ver):
+    raise SystemExit(f"error: invalid compat manifest rules_version: {ru_ver}")
+rt_url = req_opt_str(d, "runtime_base_url")
+ru_url = req_opt_str(d, "rules_base_url")
+ru_sha = req_opt_str(d, "rules_sha256")
+rt_shas = d.get("runtime_sha256")
+rt_sha = ""
+if rt_shas is not None:
+    if not isinstance(rt_shas, dict):
+        raise SystemExit("error: compat manifest runtime_sha256 must be an object")
+    rt_sha = req_opt_str(rt_shas, plat)
 for k, v in (
-    ("M_RT_VER", d.get("runtime_version", "")),
-    ("M_RULES_VER", d.get("rules_version", "")),
-    ("M_RT_URL", d.get("runtime_base_url", "")),
-    ("M_RULES_URL", d.get("rules_base_url", "")),
+    ("M_RT_VER", rt_ver),
+    ("M_RULES_VER", ru_ver),
+    ("M_RT_URL", rt_url),
+    ("M_RULES_URL", ru_url),
     ("M_RT_SHA", rt_sha),
-    ("M_RULES_SHA", rules_sha),
+    ("M_RULES_SHA", ru_sha),
 ):
-    print(f"{k}={shlex.quote(str(v))}")
+    print(f"{k}={shlex.quote(v)}")
 PY
 )"
   eval "$PARSED_CM"
@@ -79,6 +110,23 @@ fi
 
 VER="${XZHI_VERSION:-${M_RT_VER:-0.3.8}}"
 RULES_VER="${XZHI_RULES_VERSION:-${M_RULES_VER:-2026.12.1}}"
+python3 - "$VER" "$RULES_VER" <<'PY'
+import re, sys
+WIN_RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", re.IGNORECASE)
+def valid_ver(v):
+    return (
+        type(v) is str
+        and 1 <= len(v) <= 64
+        and bool(re.fullmatch(r"[A-Za-z0-9._+-]+", v))
+        and ".." not in v
+        and v[0] not in ".-"
+        and v[-1] != "."
+        and WIN_RESERVED.match(v) is None
+    )
+for label, val in (("runtime version", sys.argv[1]), ("rules version", sys.argv[2])):
+    if not valid_ver(val):
+        raise SystemExit(f"error: invalid {label}: {val}")
+PY
 PIN_RT_SHA=""; PIN_RULES_SHA=""
 RT_DEFAULT_URL="https://github.com/codebaorg/xiezhi/releases/download/v${VER}"
 RULES_DEFAULT_URL="https://github.com/codebaorg/xzhi-rules/releases/download/v${RULES_VER}"
@@ -108,6 +156,8 @@ RT_DIR="${BASE}/runtime/releases/${VER}"
 LOCK_DIR="${BASE}/.install.lock"
 LOCK_HELD=0
 LOCK_TOKEN=""
+IN_CRITICAL=0
+INTERRUPTED_RC=0
 ACTIVE_FILE="${BASE}/active.json"
 ACTIVE_TMP=""
 HAD_PREV_ACTIVE_JSON=0
@@ -268,18 +318,56 @@ cleanup() {
     rm -f "$PREV_ACTIVE_BAK"
   fi
   if [[ "$LOCK_HELD" -eq 1 ]]; then
-    rm -f "${LOCK_DIR}/token" 2>/dev/null || true
-    if ! rmdir "$LOCK_DIR" 2>/dev/null; then
-      echo "error: failed to release lock ${LOCK_DIR}" >&2
-      [[ "$rc" -eq 0 ]] && rc=1
+    local owned=0
+    if [[ -n "$LOCK_TOKEN" && -f "${LOCK_DIR}/token" && "$(cat "${LOCK_DIR}/token" 2>/dev/null)" == "$LOCK_TOKEN" ]]; then
+      owned=1
+    elif [[ -f "${LOCK_DIR}/pid" && "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" == "$$" ]]; then
+      owned=1
+    elif [[ ! -e "${LOCK_DIR}/token" && ! -e "${LOCK_DIR}/pid" ]]; then
+      owned=1
+    fi
+    if [[ "$owned" -eq 1 ]]; then
+      rm -f "${LOCK_DIR}/token" "${LOCK_DIR}/pid" 2>/dev/null || true
+      if ! rmdir "$LOCK_DIR" 2>/dev/null; then
+        echo "error: failed to release lock ${LOCK_DIR}" >&2
+        [[ "$rc" -eq 0 ]] && rc=1
+      fi
     fi
   fi
   return "$rc"
 }
+on_signal() {
+  local sig_rc="$1"
+  if [[ "$IN_CRITICAL" -eq 1 ]]; then
+    INTERRUPTED_RC="$sig_rc"
+    return 0
+  fi
+  exit "$sig_rc"
+}
+begin_critical() { IN_CRITICAL=1; }
+end_critical() {
+  IN_CRITICAL=0
+  if [[ "$INTERRUPTED_RC" -ne 0 ]]; then
+    exit "$INTERRUPTED_RC"
+  fi
+}
+acquire_install_lock() {
+  LOCK_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+  begin_critical
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    end_critical
+    echo "error: another install/activation holds ${LOCK_DIR}" >&2
+    exit 2
+  fi
+  LOCK_HELD=1
+  printf '%s\n' "$$" > "${LOCK_DIR}/pid"
+  printf '%s\n' "$LOCK_TOKEN" > "${LOCK_DIR}/token"
+  end_critical
+}
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
 
 rewrite_manifest() {
   python3 - "$1" "$2" <<'PY'
@@ -419,7 +507,8 @@ DEFAULT_BASE=${quoted_base}
 SHIM_HEAD
   cat >> "$SHIM_TMP" <<'SHIM_BODY'
 BASE="${XZHI_HOME:-${XZHI_BASE:-$DEFAULT_BASE}}"
-exec python3 - "$BASE" "$@" <<'PY'
+# Pass code via -c so fd 0 (stdin) stays untouched for pre-push and agent hook payloads.
+exec python3 -c '
 import errno, json, os, pathlib, re, stat, sys
 
 base_raw = sys.argv[1]
@@ -428,7 +517,7 @@ env = dict(os.environ)
 
 WIN_RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", re.IGNORECASE)
 
-def valid_version(v) -> bool:
+def valid_version(v):
     return (
         type(v) is str
         and 1 <= len(v) <= 64
@@ -439,7 +528,7 @@ def valid_version(v) -> bool:
         and WIN_RESERVED.match(v) is None
     )
 
-def open_dir_from_root(path_str: str, label: str):
+def open_dir_from_root(path_str, label):
     if not path_str or "\x00" in path_str:
         raise SystemExit(f"error: invalid {label} path")
     p = pathlib.Path(path_str)
@@ -468,7 +557,7 @@ def open_dir_from_root(path_str: str, label: str):
         raise SystemExit(f"error: {label} path contains symlink in ancestor chain: {cur}")
     return fd, cur
 
-def open_subdir_chain(root_fd: int, root_path: pathlib.Path, parts, label: str):
+def open_subdir_chain(root_fd, root_path, parts, label):
     fd = os.dup(root_fd)
     cur = root_path
     try:
@@ -482,7 +571,7 @@ def open_subdir_chain(root_fd: int, root_path: pathlib.Path, parts, label: str):
         os.close(fd)
         raise SystemExit(f"error: active.json {label} path rejected at {cur}: {e}")
 
-def read_regular_file_at(dir_fd: int, name: str, max_bytes: int = 1 << 20):
+def read_regular_file_at(dir_fd, name, max_bytes=1 << 20):
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     try:
         st = os.fstat(fd)
@@ -537,7 +626,7 @@ try:
         active_bytes = read_regular_file_at(base_fd, "active.json")
     except OSError as e:
         if e.errno != errno.ENOENT:
-            raise SystemExit(f"error: invalid combo state at {base_path / 'active.json'}: {e}")
+            raise SystemExit(f"error: invalid combo state at {base_path}/active.json: {e}")
 
     if active_bytes is not None:
         try:
@@ -563,7 +652,7 @@ try:
             try:
                 lfd = os.open("xzhi-launcher", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=bin_fd)
             except OSError as e:
-                raise SystemExit(f"error: active.json runtime launcher rejected at {bin_path / 'xzhi-launcher'}: {e}")
+                raise SystemExit(f"error: active.json runtime launcher rejected at {bin_path}/xzhi-launcher: {e}")
             try:
                 lst = os.fstat(lfd)
                 launcher_path = bin_path / "xzhi-launcher"
@@ -573,8 +662,11 @@ try:
                     ru_fd, ru_path = open_subdir_chain(base_fd, base_path, ("rules", "releases", ruv), "rules")
                     os.close(ru_fd)
                     env["XZHI_RULES_PACK"] = str(ru_path)
-                chk_st = os.lstat(launcher_path)
-                if (chk_st.st_dev, chk_st.st_ino) != (lst.st_dev, lst.st_ino):
+                if os.execve in os.supports_fd:
+                    os.execve(lfd, [str(launcher_path), *argv], env)
+                # macOS lacks fexecve; re-check dir_fd lstat + realpath immediately before execve.
+                chk_st = os.lstat("xzhi-launcher", dir_fd=bin_fd)
+                if (chk_st.st_dev, chk_st.st_ino) != (lst.st_dev, lst.st_ino) or os.path.realpath(str(launcher_path)) != str(launcher_path):
                     raise SystemExit(f"error: launcher identity changed during launch at {launcher_path}")
                 os.execve(str(launcher_path), [str(launcher_path), *argv], env)
             finally:
@@ -591,7 +683,7 @@ try:
         os.execve(str(launcher_path), [str(launcher_path), *argv], env)
 finally:
     os.close(base_fd)
-PY
+' "$BASE" "$@"
 SHIM_BODY
   chmod 0755 "$SHIM_TMP"
 }
@@ -725,8 +817,7 @@ else:
         cmd_parts.append(f"XZHI_RUNTIME_URL={shlex.quote(explicit_rt_url)}")
     if explicit_ru_url:
         cmd_parts.append(f"XZHI_RULES_URL={shlex.quote(explicit_ru_url)}")
-    if str(base) != os.path.expanduser("~/opt/xzhi"):
-        cmd_parts.append(f"XZHI_BASE={shlex.quote(str(base))}")
+    cmd_parts.append(f"XZHI_BASE={shlex.quote(str(base))}")
     cmd_parts.append("bash scripts/install.sh")
     print("Next: " + " ".join(cmd_parts))
 PY
@@ -735,16 +826,10 @@ fi
 
 if [[ "$MODE" == "rollback" ]]; then
   assert_no_symlink_ancestors "$BASE" 1
-  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    echo "error: another install/activation holds ${LOCK_DIR}" >&2
-    exit 2
-  fi
-  LOCK_HELD=1
-  LOCK_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
-  printf '%s\n' "$LOCK_TOKEN" > "${LOCK_DIR}/token"
+  acquire_install_lock
 
   PARSED_RB="$(python3 - "$BASE" <<'PY'
-import errno, json, os, pathlib, re, shlex, stat, sys
+import errno, json, os, pathlib, re, shlex, stat, subprocess, sys
 base = pathlib.Path(sys.argv[1])
 if not base.is_absolute():
     base = pathlib.Path.cwd() / base
@@ -803,17 +888,16 @@ def open_subdir_chain(root_fd: int, root_path: pathlib.Path, parts, label: str):
         os.close(fd)
         raise SystemExit(f"error: rollback {label} path must not contain symlink or be missing at {cur}: {e}")
 
-def verify_regular_at(dir_fd: int, dir_path: pathlib.Path, name: str, label: str):
+def open_regular_at(dir_fd: int, dir_path: pathlib.Path, name: str, label: str):
     try:
         ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
     except OSError as e:
         raise SystemExit(f"error: rollback {label} missing or symlink at {dir_path / name}: {e}")
-    try:
-        st = os.fstat(ffd)
-        if not stat.S_ISREG(st.st_mode):
-            raise SystemExit(f"error: rollback {label} must be regular file at {dir_path / name}")
-    finally:
+    st = os.fstat(ffd)
+    if not stat.S_ISREG(st.st_mode):
         os.close(ffd)
+        raise SystemExit(f"error: rollback {label} must be regular file at {dir_path / name}")
+    return ffd, st
 
 base_fd = open_dir_from_root(base, "base")
 try:
@@ -844,22 +928,57 @@ try:
         raise SystemExit("error: active.json previous matches current; nothing to rollback")
 
     rt_fd, rt_path = open_subdir_chain(base_fd, base, ("runtime", "releases", prev_rv), "runtime")
+    ru_fd = None
+    bin_fd = None
+    mfd = lfd = xfd = rmfd = None
     try:
-        verify_regular_at(rt_fd, rt_path, "manifest.json", "runtime manifest")
+        mfd, mst = open_regular_at(rt_fd, rt_path, "manifest.json", "runtime manifest")
+        if mst.st_size > (1 << 20):
+            raise SystemExit("error: rollback runtime manifest exceeds size limit")
+        manifest_bytes = os.read(mfd, (1 << 20) + 1)
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
         bin_fd, bin_path = open_subdir_chain(rt_fd, rt_path, ("bin",), "runtime bin")
-        try:
-            verify_regular_at(bin_fd, bin_path, "xzhi-launcher", "runtime launcher")
-            verify_regular_at(bin_fd, bin_path, "xzhi", "runtime binary")
-        finally:
-            os.close(bin_fd)
-    finally:
-        os.close(rt_fd)
+        lfd, lst = open_regular_at(bin_fd, bin_path, "xzhi-launcher", "runtime launcher")
+        xfd, xst = open_regular_at(bin_fd, bin_path, "xzhi", "runtime binary")
+        ru_fd, ru_path = open_subdir_chain(base_fd, base, ("rules", "releases", prev_ruv), "rules")
+        rmfd, _ = open_regular_at(ru_fd, ru_path, "rules-manifest.json", "rules manifest")
 
-    ru_fd, ru_path = open_subdir_chain(base_fd, base, ("rules", "releases", prev_ruv), "rules")
-    try:
-        verify_regular_at(ru_fd, ru_path, "rules-manifest.json", "rules manifest")
+        # Run doctor verification while directory and file handles remain pinned.
+        clean_env = {k: v for k, v in os.environ.items() if k not in ("XZHI_RUNTIME_CURRENT", "XZHI_RULES_CURRENT", "XZHI_RULES_PACK")}
+        launcher_p = str(bin_path / "xzhi-launcher")
+        xzhi_p = str(bin_path / "xzhi")
+        manifest_p = str(rt_path / "manifest.json")
+        if (os.lstat("xzhi-launcher", dir_fd=bin_fd).st_ino != lst.st_ino or
+            os.lstat("xzhi", dir_fd=bin_fd).st_ino != xst.st_ino or
+            os.lstat("manifest.json", dir_fd=rt_fd).st_ino != mst.st_ino):
+            raise SystemExit("error: rollback runtime identity changed during verification")
+        v_res = subprocess.run([launcher_p, "version"], env=clean_env, capture_output=True, text=True)
+        if v_res.returncode != 0:
+            v2 = subprocess.run([xzhi_p, "version"], env=clean_env, capture_output=True, text=True)
+            if v2.returncode != 0:
+                raise SystemExit(f"error: rollback runtime version check failed: {v_res.stderr or v2.stderr}")
+        doc_res = subprocess.run([xzhi_p, "doctor", "--manifest", manifest_p, "--json"], env=clean_env, capture_output=True, text=True)
+        if doc_res.returncode != 0:
+            raise SystemExit(f"error: rollback doctor failed rc={doc_res.returncode}: {doc_res.stderr}")
+        doc = json.loads(doc_res.stdout)
+        ver_parts = [int(x) for x in re.split(r"[-+]", prev_rv.lstrip("v"))[0].split(".")[:3] if x.isdigit()]
+        while len(ver_parts) < 3:
+            ver_parts.append(0)
+        if doc.get("manifest", {}).get("status") != "OK":
+            raise SystemExit(f"manifest not OK: {doc.get('manifest')}")
+        by_name = {t.get("name"): t for t in doc.get("tools", [])}
+        required = ["jre21", "pmd", "spotless_cli", "archunit_runner"]
+        if "rulesync" in (manifest.get("tools") or {}) or tuple(ver_parts) >= (0, 4, 0):
+            required.append("rulesync")
+        for name in required:
+            t = by_name.get(name)
+            if not (t and t.get("status") == "OK"):
+                raise SystemExit(f"{name} not OK: {t}")
+        sys.stderr.write("doctor OK: manifest=OK, " + ", ".join(f"{n}=OK" for n in required) + "\n")
     finally:
-        os.close(ru_fd)
+        for f in (rmfd, xfd, lfd, mfd, ru_fd, bin_fd, rt_fd):
+            if f is not None:
+                os.close(f)
 
     for k, v in (
         ("RB_CUR_RT_VER", cur_rv),
@@ -875,9 +994,8 @@ PY
 )"
   eval "$PARSED_RB"
 
-  echo "[1/2] Verifying rollback target runtime (${RB_PREV_RT_VER}) and rules pack v${RB_PREV_RULES_VER}..."
+  echo "[1/2] Verified rollback target runtime (${RB_PREV_RT_VER}) and rules pack v${RB_PREV_RULES_VER}."
   RB_PREV_RT_REAL="$(cd "$RB_PREV_RT_DIR" && pwd -P)"
-  verify_runtime_doctor "$RB_PREV_RT_REAL" "$RB_PREV_RT_VER"
 
   echo "[2/2] Switching active pointers to runtime (${RB_PREV_RT_VER}) and rules pack v${RB_PREV_RULES_VER}..."
   if [[ -L "${BASE}/runtime/current" ]]; then
@@ -911,8 +1029,10 @@ PY
   # Pre-stage shim before mutating any pointer so unwritable bin/ fails cleanly with zero state change.
   stage_unix_shim "$BASE"
 
+  begin_critical
   RUNTIME_CUR_ATTEMPTED=1
   replace_symlink_atomic "releases/${RB_PREV_RT_VER}" "${BASE}/runtime/current"
+  end_critical
   RULES_ATTEMPTED=1
   XZHI_INSTALL_LOCK_TOKEN="$LOCK_TOKEN" run_clean_launcher "${RB_PREV_RT_REAL}/bin/xzhi-launcher" rules switch \
     --root "${BASE}/rules" \
@@ -940,16 +1060,22 @@ combo = {
 }
 pathlib.Path(out).write_text(json.dumps(combo, indent=2) + "\n", encoding="utf-8")
 PY
+    begin_critical
     ACTIVE_ATTEMPTED=1
     replace_file_atomic "$ACTIVE_TMP" "$ACTIVE_FILE"
     ACTIVE_TMP=""
+    end_critical
   else
+    begin_critical
     ACTIVE_ATTEMPTED=1
     rm -f "$ACTIVE_FILE"
+    end_critical
     echo "note: runtime ${RB_PREV_RT_VER} does not support combo-lock sync; using legacy pointer mode."
   fi
+  begin_critical
   commit_unix_shim "$BASE"
   COMMITTED=1
+  end_critical
   echo "Rollback complete! Active combo: runtime=${RB_PREV_RT_VER}, rules=${RB_PREV_RULES_VER}"
   exit 0
 fi
@@ -994,8 +1120,12 @@ PY
 fi
 
 echo "[3/5] Staging runtime for ${VER}..."
+assert_no_symlink_ancestors "${BASE}/runtime/releases" 0
+assert_no_symlink_ancestors "${BASE}/rules/releases" 0
 mkdir -p "${BASE}/runtime/releases" "${BASE}/rules"
-assert_no_symlink_ancestors "$BASE" 1
+assert_no_symlink_ancestors "${BASE}/runtime/releases" 1
+assert_no_symlink_ancestors "${BASE}/rules" 1
+assert_no_symlink_ancestors "${BASE}/rules/releases" 0
 STAGE_RT="$(mktemp -d "${BASE}/runtime/releases/.${VER}.staging.XXXXXX")"
 tar -xzf "${DL}/${RT_PKG}" -C "$STAGE_RT" --strip-components=1
 STAGE_REAL="$(cd "$STAGE_RT" && pwd -P)"
@@ -1013,13 +1143,7 @@ verify_runtime_doctor "$STAGE_REAL" "$VER"
 echo "[5/5] Activating runtime (${VER}) and rules pack v${RULES_VER}..."
 assert_shim_safe "$BASE"
 # Acquire root-level lock so concurrent installs and rules CLI never interleave pointers.
-if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-  echo "error: another install/activation holds ${LOCK_DIR}" >&2
-  exit 2
-fi
-LOCK_HELD=1
-LOCK_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
-printf '%s\n' "$LOCK_TOKEN" > "${LOCK_DIR}/token"
+acquire_install_lock
 # Install rules without activating first; this also drains any in-flight rules CLI on .state.lock.
 XZHI_INSTALL_LOCK_TOKEN="$LOCK_TOKEN" run_clean_launcher "${STAGE_REAL}/bin/xzhi-launcher" rules install \
   --archive "${DL}/${RULES_PKG}" \
@@ -1061,6 +1185,7 @@ elif [[ -e "$RULES_PREV_FILE" || -L "$RULES_PREV_FILE" ]]; then
 fi
 # Pre-stage shim before mutating any pointer so unwritable bin/ fails cleanly with zero state change.
 stage_unix_shim "$BASE"
+begin_critical
 if [[ -d "$RT_DIR" ]]; then
   BAK_RT_DIR="$(mktemp -d "${BASE}/runtime/releases/.${VER}.bak.XXXXXX")"
   BAK_RT="${BAK_RT_DIR}/release"
@@ -1069,10 +1194,13 @@ fi
 mv "$STAGE_RT" "$RT_DIR"
 MOVED_NEW=1
 STAGE_RT=""
+end_critical
 RT_REAL="$(cd "$RT_DIR" && pwd -P)"
 rewrite_manifest "${RT_DIR}/manifest.json" "$RT_REAL"
+begin_critical
 RUNTIME_CUR_ATTEMPTED=1
 replace_symlink_atomic "releases/${VER}" "${BASE}/runtime/current"
+end_critical
 RULES_ATTEMPTED=1
 XZHI_INSTALL_LOCK_TOKEN="$LOCK_TOKEN" run_clean_launcher "${RT_REAL}/bin/xzhi-launcher" rules switch \
   --root "${BASE}/rules" \
@@ -1132,18 +1260,24 @@ if prev and (prev["runtime_dir"] != combo["runtime_dir"] or prev["rules_dir"] !=
     combo["previous"] = prev
 pathlib.Path(out).write_text(json.dumps(combo, indent=2) + "\n", encoding="utf-8")
 PY
+  begin_critical
   ACTIVE_ATTEMPTED=1
   replace_file_atomic "$ACTIVE_TMP" "$ACTIVE_FILE"
   ACTIVE_TMP=""
+  end_critical
 else
   if [[ "$HAD_PREV_ACTIVE_JSON" -eq 1 ]]; then
+    begin_critical
     ACTIVE_ATTEMPTED=1
     rm -f "$ACTIVE_FILE"
+    end_critical
   fi
   echo "note: runtime ${VER} does not support combo-lock sync; using legacy pointer mode."
 fi
+begin_critical
 commit_unix_shim "$BASE"
 COMMITTED=1
+end_critical
 
 cat <<EOF
 

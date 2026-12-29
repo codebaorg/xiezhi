@@ -265,6 +265,32 @@ func TestReadinessExplainsMissingRepoInvalidRepoAndMissingSetup(t *testing.T) {
 		t.Fatalf("uninitialized custom hooksPath should surface directly: %+v", got)
 	}
 
+	// 3c. Uninitialized repo with an existing unmanaged Git hook reports existing_hook_conflict immediately.
+	unmanagedRepo := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", unmanagedRepo).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(unmanagedRepo, ".git", "hooks", "pre-commit"), []byte("#!/bin/sh\necho manual\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rep = RunWithOptions(context.Background(), stubVersionRunner{}, Options{Repo: unmanagedRepo, Stage: "pre-commit"})
+	if got := rep.Readiness["git_hooks"]; got.Status != "NOT_READY" || got.Reason != "existing_hook_conflict" || !strings.Contains(got.NextStep, ".git/hooks") {
+		t.Fatalf("uninitialized unmanaged hook should surface existing_hook_conflict: %+v", got)
+	}
+
+	// 3d. Shell quoting matches platform (PowerShell '' on Windows, POSIX '\'' on Unix) and avoids <...> redirection placeholders.
+	if got := quoteCLIArgForOS(`C:\my's repo`, "windows"); got != `'C:\my''s repo'` {
+		t.Fatalf("unexpected Windows quoting: %q", got)
+	}
+	if got := quoteCLIArgForOS(`/tmp/my's repo`, "linux"); got != `'/tmp/my'\''s repo'` {
+		t.Fatalf("unexpected Unix quoting: %q", got)
+	}
+	for _, name := range []string{"manifest"} {
+		if hint := ToolNextStep(ToolCheck{Name: name, Status: "MISSING"}); strings.Contains(hint, "<") || strings.Contains(hint, ">") {
+			t.Fatalf("ToolNextStep must not contain shell redirection characters: %q", hint)
+		}
+	}
+
 	// 4. Corrupt setup state file reports setup_state_invalid; oversized state reports setup_state_unreadable (not setup_not_applied).
 	stateFile := filepath.Join(rawRepo, setupcmd.StatePath)
 	if err := os.WriteFile(stateFile, []byte("{bad"), 0o600); err != nil {
@@ -296,8 +322,8 @@ func TestReadinessSeparatesGitHooksAndArchitectureReasons(t *testing.T) {
 	if got := rep.Readiness["git_hooks"]; got.Status != "READY" || got.Reason != "" || got.NextStep != "" {
 		t.Fatalf("expected clean READY git_hooks, got %+v", got)
 	}
-	if got := rep.Readiness["architecture"]; got.Status != "UNCONFIRMED" || got.Reason != "architecture_binding_unconfirmed" || !strings.Contains(got.NextStep, "--architecture") {
-		t.Fatalf("expected unconfirmed architecture with --architecture hint, got %+v", got)
+	if got := rep.Readiness["architecture"]; got.Status != "UNCONFIRMED" || got.Reason != "architecture_binding_unconfirmed" || !strings.Contains(got.NextStep, "--architecture archunit-bindings.json") || strings.Contains(got.NextStep, "<") {
+		t.Fatalf("expected unconfirmed architecture with safe --architecture hint, got %+v", got)
 	}
 	if got := rep.Readiness["claude"]; got.Reason != "evidence_dir_not_configured" || got.NextStep == "" {
 		t.Fatalf("expected evidence_dir_not_configured for claude, got %+v", got)
