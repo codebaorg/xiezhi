@@ -3,11 +3,13 @@
 package gitleaks
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -320,5 +322,211 @@ func TestScanStagedArgsNoColorAndIgnoreGitleaksAllow(t *testing.T) {
 	}
 	if !contains(argsIgnoreAllowed, "--ignore-gitleaks-allow") {
 		t.Fatalf("args missing --ignore-gitleaks-allow: %v", argsIgnoreAllowed)
+	}
+}
+
+func runGitGL(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + dir,
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_AUTHOR_NAME=t",
+		"GIT_AUTHOR_EMAIL=t@example.com",
+		"GIT_COMMITTER_NAME=t",
+		"GIT_COMMITTER_EMAIL=t@example.com",
+	}
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, errBuf.String())
+	}
+	return strings.TrimSpace(out.String())
+}
+
+func makeTwoCommitRepo(t *testing.T) (repo, baseSHA, targetSHA string) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	repo = t.TempDir()
+	runGitGL(t, repo, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitGL(t, repo, "add", "base.txt")
+	runGitGL(t, repo, "commit", "-m", "chore: base")
+	baseSHA = runGitGL(t, repo, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(repo, "feat.txt"), []byte("token = demo # gitleaks:allow\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitGL(t, repo, "add", "feat.txt")
+	runGitGL(t, repo, "commit", "-m", "feat: add change")
+	targetSHA = runGitGL(t, repo, "rev-parse", "HEAD")
+	return repo, baseSHA, targetSHA
+}
+
+func TestScanCommitRangeSuccessArgsRedactionAndIgnoreAllow(t *testing.T) {
+	repo, baseSHA, targetSHA := makeTwoCommitRepo(t)
+	cfg, ign := makeTrustedFiles(t)
+	marker := "SYNTH_CI_SECRET_MARKER_445566"
+
+	argsFile := filepath.Join(t.TempDir(), "args.txt")
+	envFile := filepath.Join(t.TempDir(), "env.txt")
+	stub := makeStub(t, `printf '%s\n' "$@" > "`+argsFile+`"; env > "`+envFile+`"; printf '[{"RuleID":"generic-api-key","StartLine":1,"File":"feat.txt","Secret":"`+marker+`","Match":"`+marker+`"}]'; exit 42`)
+
+	t.Setenv("GITLEAKS_CONFIG", "/evil/gitleaks.toml")
+	res := ScanCommitRange(context.Background(), executil.SystemRunner{}, CommitRangeOptions{
+		Options:      Options{BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign},
+		RepoRoot:     repo,
+		BaseSHA:      baseSHA,
+		TargetSHA:    targetSHA,
+		ObjectFormat: "sha1",
+	})
+	if res.Status != verdict.StatusViolation || res.ExecutedCount != 1 || res.CandidateCount != 1 {
+		t.Fatalf("expected VIOLATION with executed=1 candidate=1, got %+v", res)
+	}
+	b, _ := json.Marshal(res)
+	if strings.Contains(string(b), marker) || strings.Contains(string(b), "feat.txt") {
+		t.Fatalf("secret or raw filename leaked: %s", b)
+	}
+
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotArgs := strings.Split(strings.TrimSuffix(string(rawArgs), "\n"), "\n")
+	wantArgs := []string{
+		"git",
+		"--log-opts=" + baseSHA + ".." + targetSHA,
+		"--redact=100",
+		"--no-banner",
+		"--no-color",
+		"--exit-code=42",
+		"--report-format=json",
+		"--report-path=-",
+		"--config=" + cfg,
+		"--gitleaks-ignore-path=" + ign,
+		"--ignore-gitleaks-allow",
+		repo,
+	}
+	if strings.Join(gotArgs, "\x00") != strings.Join(wantArgs, "\x00") {
+		t.Fatalf("unexpected commit-range args:\ngot:  %v\nwant: %v", gotArgs, wantArgs)
+	}
+	rawEnv, _ := os.ReadFile(envFile)
+	if strings.Contains(string(rawEnv), "/evil/gitleaks.toml") || !strings.Contains(string(rawEnv), "GIT_CONFIG_NOSYSTEM=1") {
+		t.Fatalf("env not isolated: %s", rawEnv)
+	}
+}
+
+func TestScanCommitRangeValidationEmptyRangeIgnoreAndStderr(t *testing.T) {
+	repo, baseSHA, targetSHA := makeTwoCommitRepo(t)
+	cfg, ign := makeTrustedFiles(t)
+	calledFile := filepath.Join(t.TempDir(), "called")
+	stub := makeStub(t, `touch "`+calledFile+`"; printf '[]'; exit 0`)
+
+	// Invalid SHAs (leading '-', uppercase, short, zero OID, mismatched length) must fail closed without invoking gitleaks.
+	badSHAs := []struct {
+		name   string
+		base   string
+		target string
+		format string
+		reason string
+	}{
+		{"dash base", "-" + strings.Repeat("a", 39), targetSHA, "sha1", "gitleaks_invalid_base_sha"},
+		{"uppercase base", strings.ToUpper(baseSHA), targetSHA, "sha1", "gitleaks_invalid_base_sha"},
+		{"short target", baseSHA, "abcd1234", "sha1", "gitleaks_invalid_target_sha"},
+		{"zero base", strings.Repeat("0", 40), targetSHA, "sha1", "gitleaks_invalid_base_sha"},
+		{"mismatched len", strings.Repeat("a", 64), targetSHA, "", "gitleaks_invalid_base_sha"},
+		{"invalid format", baseSHA, targetSHA, "md5", "gitleaks_invalid_object_format"},
+		{"unreachable base", strings.Repeat("b", 40), targetSHA, "sha1", "gitleaks_base_commit_unreachable"},
+		{"unreachable target", baseSHA, strings.Repeat("c", 40), "sha1", "gitleaks_target_commit_unreachable"},
+	}
+	for _, tc := range badSHAs {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = os.Remove(calledFile)
+			res := ScanCommitRange(context.Background(), executil.SystemRunner{}, CommitRangeOptions{
+				Options:      Options{BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign},
+				RepoRoot:     repo,
+				BaseSHA:      tc.base,
+				TargetSHA:    tc.target,
+				ObjectFormat: tc.format,
+			})
+			if res.Status != verdict.StatusError || res.Reason != tc.reason {
+				t.Fatalf("got %+v, want ERROR/%s", res, tc.reason)
+			}
+			if _, err := os.Stat(calledFile); err == nil {
+				t.Fatalf("gitleaks must not be invoked on invalid input")
+			}
+		})
+	}
+
+	// Symlink repo root rejected.
+	linkRepo := filepath.Join(t.TempDir(), "repo-link")
+	if err := os.Symlink(repo, linkRepo); err != nil {
+		t.Fatal(err)
+	}
+	if res := ScanCommitRange(context.Background(), executil.SystemRunner{}, CommitRangeOptions{
+		Options:   Options{BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign},
+		RepoRoot:  linkRepo,
+		BaseSHA:   baseSHA,
+		TargetSHA: targetSHA,
+	}); res.Status != verdict.StatusError || res.Reason != "gitleaks_repo_root_symlink_forbidden" {
+		t.Fatalf("expected symlink repo rejection, got %+v", res)
+	}
+
+	// Empty range (base == target) and reversed range (0 commits in target..base) => UNCOVERED, never silent PASS.
+	for _, tc := range []struct {
+		name         string
+		base, target string
+	}{
+		{"equal base and target", targetSHA, targetSHA},
+		{"zero commits in range", targetSHA, baseSHA},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_ = os.Remove(calledFile)
+			res := ScanCommitRange(context.Background(), executil.SystemRunner{}, CommitRangeOptions{
+				Options:   Options{BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign},
+				RepoRoot:  repo,
+				BaseSHA:   tc.base,
+				TargetSHA: tc.target,
+			})
+			if res.Status != verdict.StatusUncovered || res.Reason != "gitleaks_empty_commit_range" {
+				t.Fatalf("expected UNCOVERED/gitleaks_empty_commit_range, got %+v", res)
+			}
+			if _, err := os.Stat(calledFile); err == nil {
+				t.Fatalf("gitleaks must not be invoked on empty range")
+			}
+		})
+	}
+
+	// Unapproved repo .gitleaksignore => UNCOVERED.
+	if err := os.WriteFile(filepath.Join(repo, ".gitleaksignore"), []byte("fingerprint\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res := ScanCommitRange(context.Background(), executil.SystemRunner{}, CommitRangeOptions{
+		Options:   Options{BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign},
+		RepoRoot:  repo,
+		BaseSHA:   baseSHA,
+		TargetSHA: targetSHA,
+	}); res.Status != verdict.StatusUncovered || !res.UnapprovedIgnoreFileDetected {
+		t.Fatalf("expected unapproved repo .gitleaksignore UNCOVERED, got %+v", res)
+	}
+	_ = os.Remove(filepath.Join(repo, ".gitleaksignore"))
+
+	// Stderr git subprocess error with exit 0 => ERROR (never false PASS).
+	errStub := makeStub(t, `printf 'ERR [git] git: error: failed\n' >&2; printf '[]'; exit 0`)
+	if res := ScanCommitRange(context.Background(), executil.SystemRunner{}, CommitRangeOptions{
+		Options:   Options{BinaryPath: errStub, ConfigPath: cfg, IgnorePath: ign},
+		RepoRoot:  repo,
+		BaseSHA:   baseSHA,
+		TargetSHA: targetSHA,
+	}); res.Status != verdict.StatusError || res.Reason != "gitleaks_git_subprocess_error" {
+		t.Fatalf("expected ERROR/gitleaks_git_subprocess_error, got %+v", res)
 	}
 }

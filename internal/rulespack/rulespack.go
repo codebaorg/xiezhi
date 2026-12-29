@@ -62,6 +62,8 @@ const (
 	RelPMDRuleset     = "pmd/ruleset.xml"
 	RelFormatterXML   = "spotless/eclipse-formatter.xml"
 	RelArchUnitConfig = "archunit/default-rules.json"
+	RelGitleaksConfig = "gitleaks/default.toml"
+	RelGitleaksIgnore = "gitleaks/approved.ignore"
 )
 
 var (

@@ -641,3 +641,118 @@ func TestSetupFalseFlagsDefaultToPreview(t *testing.T) {
 		t.Fatalf("false flags: exit %d, %s", code, out.String())
 	}
 }
+
+func TestCLICIGateFlagsAndPlanSubcommand(t *testing.T) {
+	// New CI flags rejected on non-ci stages.
+	for _, flagArg := range []string{"--policy-config=/tmp/p.yaml", "--verify-head", "--expected-target-sha=" + strings.Repeat("a", 40)} {
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"check", "--stage=pre-push", flagArg}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "disallowed_flag_for_stage") {
+			t.Fatalf("flag %s on pre-push expected disallowed_flag_for_stage/2, got %d: %s", flagArg, code, out.String())
+		}
+	}
+	// Empty values rejected on CI stage.
+	for _, flagName := range []string{"policy-config", "expected-target-sha", "gitleaks-bin", "gitleaks-sha256", "gitleaks-config", "gitleaks-ignore"} {
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"check", "--stage=ci", "--plan=/tmp/none.json", "--" + flagName + "="}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "empty_path_flag") {
+			t.Fatalf("empty --%s on ci expected empty_path_flag/2, got %d: %s", flagName, code, out.String())
+		}
+	}
+
+	// Build minimal valid manifest + rules pack + repo for `xzhi plan`.
+	toolDir := t.TempDir()
+	glPath := filepath.Join(toolDir, "gitleaks")
+	if runtime.GOOS == "windows" {
+		glPath += ".exe"
+	}
+	glBytes := []byte("#!/bin/sh\nexit 0\n")
+	if err := os.WriteFile(glPath, glBytes, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	glSum := sha256.Sum256(glBytes)
+	manifestBytes, _ := json.Marshal(map[string]any{
+		"schema_version": 1,
+		"tools": map[string]any{
+			"gitleaks": map[string]any{"version": "8.30.1", "path": glPath, "sha256": hex.EncodeToString(glSum[:])},
+		},
+	})
+	manifestPath := filepath.Join(toolDir, "manifest.json")
+	if err := os.WriteFile(manifestPath, manifestBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifestSum := sha256.Sum256(manifestBytes)
+
+	packDir := t.TempDir()
+	glCfgBytes := []byte("[extend]\nuseDefault = true\n")
+	glCfgSum := sha256.Sum256(glCfgBytes)
+	if err := os.MkdirAll(filepath.Join(packDir, "gitleaks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(packDir, "gitleaks", "default.toml"), glCfgBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rmBytes, _ := json.Marshal(map[string]any{
+		"schema_version":   1,
+		"rules_version":    "2026.12.3",
+		"min_xzhi_version": "0.2.0",
+		"files": []map[string]any{
+			{"path": "gitleaks/default.toml", "sha256": hex.EncodeToString(glCfgSum[:]), "size_bytes": len(glCfgBytes)},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(packDir, "rules-manifest.json"), rmBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rmSum := sha256.Sum256(rmBytes)
+
+	repo := t.TempDir()
+	baseSHA := strings.Repeat("1", 40)
+	targetSHA := strings.Repeat("2", 40)
+	planOut := filepath.Join(t.TempDir(), "plan.json")
+
+	args := []string{
+		"plan",
+		"--repo", repo,
+		"--base-sha", baseSHA,
+		"--target-sha", targetSHA,
+		"--manifest", manifestPath,
+		"--rules-pack", packDir,
+		"--checks", "gitleaks,java",
+		"--out", planOut,
+	}
+	var out1, err1 bytes.Buffer
+	if code := run(args, strings.NewReader(""), &out1, &err1); code != 0 {
+		t.Fatalf("xzhi plan expected 0, got %d (out=%s err=%s)", code, out1.String(), err1.String())
+	}
+	written, err := os.ReadFile(planOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(written) != out1.String() {
+		t.Fatalf("plan --out content differs from stdout")
+	}
+	var planMap map[string]any
+	if err := json.Unmarshal(written, &planMap); err != nil {
+		t.Fatalf("plan JSON invalid: %v (%s)", err, written)
+	}
+	if planMap["tool_digest"] != hex.EncodeToString(manifestSum[:]) || planMap["policy_digest"] != hex.EncodeToString(rmSum[:]) {
+		t.Fatalf("unexpected plan digests: %+v", planMap)
+	}
+
+	// Deterministic second run.
+	var out2, err2 bytes.Buffer
+	if code := run(args, strings.NewReader(""), &out2, &err2); code != 0 || out2.String() != out1.String() {
+		t.Fatalf("xzhi plan must be deterministic: rc=%d diff=%v", code, out2.String() != out1.String())
+	}
+
+	// Invalid plan flags / duplicate flags / missing target-sha fail closed with exit 2.
+	for _, bad := range [][]string{
+		{"plan", "--repo", repo, "--manifest", manifestPath, "--rules-pack", packDir},
+		{"plan", "--repo", repo, "--target-sha", targetSHA, "--target-sha", targetSHA},
+		{"plan", "--repo", repo, "--target-sha", targetSHA, "--json=false"},
+		{"plan", "--repo", repo, "--target-sha", targetSHA, "--checks", "unknown"},
+	} {
+		var bo, be bytes.Buffer
+		if code := run(bad, strings.NewReader(""), &bo, &be); code != 2 {
+			t.Fatalf("bad plan args %v expected exit 2, got %d: %s", bad, code, bo.String())
+		}
+	}
+}

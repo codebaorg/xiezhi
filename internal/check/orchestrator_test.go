@@ -1137,11 +1137,16 @@ func TestCIManifestResolvesToolPaths(t *testing.T) {
 	if err := os.WriteFile(manifestPath, mb, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	planPath, _ := writeCIPlanFile(t, []verdict.CheckExpectation{
+	planPath, plan := writeCIPlanFile(t, []verdict.CheckExpectation{
 		ciExpectation("pmd", "", true),
 		ciExpectation("spotless", "", true),
 		ciExpectation("archunit", "", true),
 	})
+	plan.ToolDigest = sha(manifestPath)
+	pb, _ := json.Marshal(plan)
+	if err := os.WriteFile(planPath, pb, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	runner := &ciStubRunner{fn: func(ctx context.Context, spec executil.Spec) (executil.Result, error) {
 		joined := strings.Join(spec.Args, " ")
 		switch {

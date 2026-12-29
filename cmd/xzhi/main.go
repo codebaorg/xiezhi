@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -34,7 +35,9 @@ var stageAllowedFlags = map[string]map[string]bool{
 	"commit-msg": {"stage": true, "repo": true, "config": true, "msg-file": true, "json": true},
 	"pre-push":   {"stage": true, "repo": true, "config": true, "json": true},
 	"ci": {
-		"stage": true, "plan": true, "results-out": true, "repo": true, "config": true, "json": true,
+		"stage": true, "plan": true, "results-out": true, "repo": true, "config": true, "policy-config": true, "json": true,
+		"verify-head": true, "expected-target-sha": true,
+		"gitleaks-bin": true, "gitleaks-sha256": true, "gitleaks-config": true, "gitleaks-ignore": true,
 		"manifest": true, "rules-pack": true, "rules-version": true, "rules-sha256": true,
 		"jre21-home": true, "pmd-bin": true, "pmd-ruleset": true,
 		"spotless-jar": true, "formatter-xml": true, "archunit-jar": true,
@@ -50,7 +53,7 @@ func main() {
 
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|setup|acceptance|check|adjudicate|init|fix|sync|rules> [flags]")
+		fmt.Fprintln(stderr, "usage: xzhi <version|doctor|setup|acceptance|plan|check|adjudicate|init|fix|sync|rules> [flags]")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -61,6 +64,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return cmdVersion(args[1:], stdout, stderr)
 	case "doctor":
 		return cmdDoctor(args[1:], ctx, stdout, stderr)
+	case "plan":
+		return cmdPlan(args[1:], stdout, stderr)
 	case "check":
 		return cmdCheck(args[1:], ctx, stdin, stdout, stderr)
 	case "adjudicate":
@@ -228,8 +233,11 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 	client := fs.String("client", "", "agent client: claude|codex")
 	repo := fs.String("repo", "", "target repository path")
 	cfgPath := fs.String("config", "", "explicit config json path")
+	policyCfgPath := fs.String("policy-config", "", "trusted central policy config path (ci stage)")
 	planPath := fs.String("plan", "", "check plan json path")
 	resultsOut := fs.String("results-out", "", "optional path to write ResultBundle JSON")
+	verifyHead := fs.Bool("verify-head", false, "verify git HEAD matches plan subject SHA (ci stage)")
+	expectedTargetSHA := fs.String("expected-target-sha", "", "expected target/merge SHA bound to plan subject (ci stage)")
 	msgFile := fs.String("msg-file", "", "commit message file path")
 	indexFile := fs.String("index-file", "", "override GIT_INDEX_FILE")
 	glBin := fs.String("gitleaks-bin", "", "trusted absolute gitleaks binary path")
@@ -305,7 +313,8 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 			emptyPathFlag = true
 		}
 		switch f.Name {
-		case "repo", "manifest", "rules-pack", "rules-version", "rules-sha256", "jre21-home", "pmd-bin", "pmd-ruleset", "spotless-jar",
+		case "repo", "policy-config", "expected-target-sha", "gitleaks-bin", "gitleaks-sha256", "gitleaks-config", "gitleaks-ignore",
+			"manifest", "rules-pack", "rules-version", "rules-sha256", "jre21-home", "pmd-bin", "pmd-ruleset", "spotless-jar",
 			"formatter-xml", "archunit-jar", "archunit-config", "archunit-baseline", "archunit-bindings", "archunit-bindings-sha256",
 			"build-bin", "build-jdk", "maven-repo-local":
 			if f.Value.String() == "" {
@@ -350,8 +359,11 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		Client:                 *client,
 		RepoPath:               *repo,
 		ConfigPath:             *cfgPath,
+		PolicyConfigPath:       *policyCfgPath,
 		PlanPath:               *planPath,
 		ResultsOutPath:         *resultsOut,
+		VerifyHead:             *verifyHead,
+		ExpectedTargetSHA:      *expectedTargetSHA,
 		MsgFile:                *msgFile,
 		IndexFile:              *indexFile,
 		GitleaksBin:            *glBin,
@@ -800,6 +812,165 @@ func checkSyncModeFlags(args []string) string {
 		return "mutually_exclusive_modes"
 	}
 	return ""
+}
+
+func cmdPlan(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("plan", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+
+	var repoFlag, baseSHAFlag, targetSHAFlag, mergeSHAFlag, objFmtFlag multiOnceFlag
+	var manifestFlag, rulesPackFlag, rulesVersionFlag, rulesSHA256Flag multiOnceFlag
+	var archBindingsFlag, archBindingsSHAFlag, policyCfgFlag, checksFlag, runIDFlag, outFlag multiOnceFlag
+	fs.Var(&repoFlag, "repo", "target repository path (default current directory)")
+	fs.Var(&baseSHAFlag, "base-sha", "base commit lowercase hex SHA (required for gitleaks)")
+	fs.Var(&targetSHAFlag, "target-sha", "target commit lowercase hex SHA (required)")
+	fs.Var(&mergeSHAFlag, "merge-result-sha", "optional merge result lowercase hex SHA")
+	fs.Var(&objFmtFlag, "object-format", "optional git object format: sha1|sha256")
+	fs.Var(&manifestFlag, "manifest", "trusted runtime manifest.json path")
+	fs.Var(&rulesPackFlag, "rules-pack", "verified rules pack directory")
+	fs.Var(&rulesVersionFlag, "rules-version", "optional expected locked rules_version")
+	fs.Var(&rulesSHA256Flag, "rules-sha256", "optional expected rules-manifest.json SHA-256")
+	fs.Var(&archBindingsFlag, "archunit-bindings", "optional explicit architecture bindings path")
+	fs.Var(&archBindingsSHAFlag, "archunit-bindings-sha256", "expected SHA-256 of archunit-bindings.json from protected CI inputs")
+	fs.Var(&policyCfgFlag, "policy-config", "optional trusted central policy config path")
+	fs.Var(&checksFlag, "checks", "comma-separated checks: gitleaks,java,pmd,spotless,archunit,enforcer (default gitleaks,java)")
+	fs.Var(&runIDFlag, "run-id", "optional explicit run_id")
+	fs.Var(&outFlag, "out", "optional path to write CheckPlan JSON")
+	_ = fs.Bool("json", true, "machine JSON output")
+
+	if detectDuplicateFlags(fs, args) {
+		return writeMachineErr(stdout, "duplicate_flag")
+	}
+	if err := fs.Parse(args); err != nil {
+		return writeMachineErr(stdout, "invalid_plan_flags")
+	}
+	if fs.NArg() != 0 {
+		return writeMachineErr(stdout, "unexpected_positional_args")
+	}
+	jsonFalse := false
+	emptyFlag := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "json" && f.Value.String() != "true" {
+			jsonFalse = true
+		}
+		if f.Name != "json" && f.Value.String() == "" {
+			emptyFlag = true
+		}
+	})
+	if jsonFalse {
+		return writeMachineErr(stdout, "json_output_cannot_be_disabled")
+	}
+	if emptyFlag {
+		return writeMachineErr(stdout, "empty_flag_value")
+	}
+
+	effectiveManifest := manifestFlag.val
+	if !manifestFlag.set {
+		var err error
+		effectiveManifest, err = xzruntime.ResolveManifestPath("")
+		if err != nil {
+			return writeMachineErr(stdout, err.Error())
+		}
+	}
+	effectiveRulesPack := rulesPackFlag.val
+	if !rulesPackFlag.set {
+		if envPack, ok := os.LookupEnv(rulespack.EnvRulesPack); ok {
+			if envPack == "" {
+				return writeMachineErr(stdout, "empty_rules_pack_env")
+			}
+			effectiveRulesPack = envPack
+		}
+	}
+
+	var checks []string
+	if checksFlag.set {
+		checks = []string{checksFlag.val}
+	}
+	plan, err := check.GeneratePlan(check.PlanOptions{
+		RepoPath:               repoFlag.val,
+		BaseSHA:                baseSHAFlag.val,
+		TargetSHA:              targetSHAFlag.val,
+		MergeResultSHA:         mergeSHAFlag.val,
+		ObjectFormat:           objFmtFlag.val,
+		ManifestPath:           effectiveManifest,
+		RulesPackDir:           effectiveRulesPack,
+		RulesVersion:           rulesVersionFlag.val,
+		RulesSHA256:            rulesSHA256Flag.val,
+		XzhiVersion:            Version,
+		ArchUnitBindings:       archBindingsFlag.val,
+		ArchUnitBindingsSHA256: archBindingsSHAFlag.val,
+		PolicyConfigPath:       policyCfgFlag.val,
+		Checks:                 checks,
+		RunID:                  runIDFlag.val,
+	})
+	if err != nil {
+		return writeMachineErr(stdout, err.Error())
+	}
+	data, err := json.MarshalIndent(plan, "", "  ")
+	if err != nil {
+		return writeMachineErr(stdout, "plan_marshal_failed")
+	}
+	data = append(data, '\n')
+	if outFlag.set {
+		if err := writePlanFileAtomic(outFlag.val, data); err != nil {
+			return writeMachineErr(stdout, err.Error())
+		}
+	}
+	_, _ = stdout.Write(data)
+	return 0
+}
+
+func writePlanFileAtomic(outPath string, data []byte) error {
+	absOut, err := filepath.Abs(outPath)
+	if err != nil {
+		return errors.New("plan_out_path_invalid")
+	}
+	realDir, err := filepath.EvalSymlinks(filepath.Dir(absOut))
+	if err != nil {
+		return errors.New("plan_out_dir_invalid")
+	}
+	realOut := filepath.Join(realDir, filepath.Base(absOut))
+	if lfi, lErr := os.Lstat(realOut); lErr == nil {
+		if lfi.Mode()&os.ModeSymlink != 0 {
+			return errors.New("plan_out_symlink_forbidden")
+		}
+		if !lfi.Mode().IsRegular() {
+			return errors.New("plan_out_not_regular_file")
+		}
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		return errors.New("plan_out_stat_failed")
+	}
+	tmp, err := os.CreateTemp(realDir, ".xzhi-plan-*")
+	if err != nil {
+		return errors.New("plan_out_create_temp_failed")
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return errors.New("plan_out_chmod_failed")
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return errors.New("plan_out_write_failed")
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return errors.New("plan_out_sync_failed")
+	}
+	if err := tmp.Close(); err != nil {
+		return errors.New("plan_out_close_failed")
+	}
+	if err := os.Rename(tmpName, realOut); err != nil {
+		return errors.New("plan_out_rename_failed")
+	}
+	cleanup = false
+	return nil
 }
 
 func cmdAdjudicate(args []string, stdout, stderr io.Writer) int {

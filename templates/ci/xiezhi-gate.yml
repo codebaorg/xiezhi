@@ -1,0 +1,17 @@
+name: xzhi-gate
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    # Pin to a full 40-char commit SHA from codebaorg/xiezhi (never use floating @main).
+    uses: codebaorg/xiezhi/.github/workflows/ci-gate.yml@<40-char-commit-sha>
+    with:
+      # Optional: required when the repository commits .xiezhi/archunit-bindings.json.
+      # archunit_bindings_sha256: "<64-char-lowercase-sha256>"
+      checks: "gitleaks,java"

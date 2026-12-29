@@ -61,20 +61,29 @@ func TestApplyCIManifestCrossPlatform(t *testing.T) {
 	}
 
 	var tools ciTools
-	if err := applyCIManifest(writeM("ok.json", javaBin, checkTestSHA(javaBytes)), &tools); err != nil {
+	okPath := writeM("ok.json", javaBin, checkTestSHA(javaBytes))
+	rawOK, err := os.ReadFile(okPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotSHA, err := applyCIManifest(okPath, &tools)
+	if err != nil {
 		t.Fatalf("applyCIManifest(ok): %v", err)
+	}
+	if gotSHA != checkTestSHA(rawOK) {
+		t.Fatalf("manifest digest got %q want %q", gotSHA, checkTestSHA(rawOK))
 	}
 	if tools.jre21 != jreHome || tools.spotlessJar != jarPath {
 		t.Fatalf("unexpected tools: %+v", tools)
 	}
 
 	var badTools ciTools
-	if err := applyCIManifest(writeM("bad-base.json", badBin, checkTestSHA(javaBytes)), &badTools); err == nil {
+	if _, err := applyCIManifest(writeM("bad-base.json", badBin, checkTestSHA(javaBytes)), &badTools); err == nil {
 		t.Fatalf("expected non-java executable name rejection")
 	}
 
 	var tamperTools ciTools
-	if err := applyCIManifest(writeM("tamper.json", javaBin, strings.Repeat("0", 64)), &tamperTools); err == nil {
+	if _, err := applyCIManifest(writeM("tamper.json", javaBin, strings.Repeat("0", 64)), &tamperTools); err == nil {
 		t.Fatalf("expected tampered digest rejection")
 	}
 }

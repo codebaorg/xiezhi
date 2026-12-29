@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -77,32 +78,50 @@ type toolEntryWire struct {
 
 // LoadManifest reads and strictly validates a manifest.json file.
 func LoadManifest(path string) (Manifest, error) {
+	m, _, err := LoadManifestWithDigest(path)
+	return m, err
+}
+
+// LoadManifestWithDigest reads, hashes, and strictly validates a manifest.json file in one pass.
+func LoadManifestWithDigest(path string) (Manifest, string, error) {
 	if path == "" {
-		return Manifest{}, fmt.Errorf("manifest_open_failed")
+		return Manifest{}, "", fmt.Errorf("manifest_open_failed")
 	}
 	fi, err := os.Lstat(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
-			return Manifest{}, fmt.Errorf("manifest_stat_failed")
+			return Manifest{}, "", fmt.Errorf("manifest_stat_failed")
 		}
-		return Manifest{}, fmt.Errorf("manifest_open_failed")
+		return Manifest{}, "", fmt.Errorf("manifest_open_failed")
 	}
 	if safeio.IsReparsePoint(fi) || !fi.Mode().IsRegular() {
-		return Manifest{}, fmt.Errorf("manifest_not_regular_file")
+		return Manifest{}, "", fmt.Errorf("manifest_not_regular_file")
 	}
 	f, err := safeio.OpenNoFollowReadNonBlock(path)
 	if err != nil {
-		return Manifest{}, fmt.Errorf("manifest_open_failed")
+		return Manifest{}, "", fmt.Errorf("manifest_open_failed")
 	}
 	defer f.Close()
 	ffi, err := f.Stat()
 	if err != nil || !ffi.Mode().IsRegular() {
-		return Manifest{}, fmt.Errorf("manifest_not_regular_file")
+		return Manifest{}, "", fmt.Errorf("manifest_not_regular_file")
 	}
 	if ffi.Size() > MaxManifestBytes {
-		return Manifest{}, fmt.Errorf("manifest_too_large")
+		return Manifest{}, "", fmt.Errorf("manifest_too_large")
 	}
-	return ParseManifest(f)
+	raw, err := io.ReadAll(io.LimitReader(f, MaxManifestBytes+1))
+	if err != nil {
+		return Manifest{}, "", fmt.Errorf("manifest_open_failed")
+	}
+	if int64(len(raw)) > MaxManifestBytes {
+		return Manifest{}, "", fmt.Errorf("manifest_too_large")
+	}
+	m, err := ParseManifest(bytes.NewReader(raw))
+	if err != nil {
+		return Manifest{}, "", err
+	}
+	sum := sha256.Sum256(raw)
+	return m, hex.EncodeToString(sum[:]), nil
 }
 
 // ParseManifest strictly parses manifest.json without echoing input tokens or file content.
