@@ -27,6 +27,7 @@ if (-not $PSBoundParameters.ContainsKey('Base')) {
   if ($env:XZHI_BASE) { $Base = $env:XZHI_BASE }
   elseif ($env:XZHI_HOME) { $Base = $env:XZHI_HOME }
 }
+$Base = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Base)
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 function Test-JsonObject($v) {
@@ -67,7 +68,7 @@ $manifestRulesUrl = ""
 $manifestRtSha = ""
 $manifestRulesSha = ""
 if ($CompatManifest) {
-  $cm = [System.IO.File]::ReadAllText($CompatManifest, $utf8NoBom) | ConvertFrom-Json
+  $cm = [System.IO.File]::ReadAllText($CompatManifest, $utf8NoBom) | ConvertFrom-Json -NoEnumerate
   if (-not (Test-JsonObject $cm)) { throw "compat manifest must be a JSON object" }
   if (-not (Test-ValidSchemaVersion $cm.schema_version)) { throw "unsupported compat manifest schema_version" }
   $manifestRtVer = Get-OptionalStringField $cm "runtime_version"
@@ -285,7 +286,9 @@ public static class XzhiWinSafeIO {
 }
 
 function Quote-PsArg([string]$Val) {
-  return "'" + $Val.Replace("'", "''") + "'"
+  # PowerShell treats ASCII ' and curly single quotes (U+2018..U+201B) as single-quote delimiters.
+  $escaped = [regex]::Replace($Val, "['\u2018\u2019\u201A\u201B]", '$0$0')
+  return "'" + $escaped + "'"
 }
 
 function New-ExclusiveTempDir([string]$ParentDir, [string]$Prefix) {
@@ -303,15 +306,17 @@ function New-ExclusiveTempDir([string]$ParentDir, [string]$Prefix) {
 
 function Write-FileExclusiveNew([string]$Path, [byte[]]$Bytes) {
   $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-  $created = $true
   $succeeded = $false
   try {
-    $fs.Write($Bytes, 0, $Bytes.Length)
-    $fs.Flush()
+    try {
+      $fs.Write($Bytes, 0, $Bytes.Length)
+      $fs.Flush()
+    } finally {
+      $fs.Dispose()
+    }
     $succeeded = $true
   } finally {
-    $fs.Dispose()
-    if ($created -and -not $succeeded -and (Test-Path -LiteralPath $Path)) {
+    if (-not $succeeded -and (Test-Path -LiteralPath $Path)) {
       Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     }
   }
@@ -705,7 +710,7 @@ if ($env:XZHI_RUNTIME_CURRENT) {
     if ($activeItem.PSIsContainer -or ($activeItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
       throw "invalid combo state at ${activeJson} (expected regular file)"
     }
-    $combo = [XzhiEntrySafeIO]::ReadAllTextNoFollow($activeJson, 1048576) | ConvertFrom-Json
+    $combo = [XzhiEntrySafeIO]::ReadAllTextNoFollow($activeJson, 1048576) | ConvertFrom-Json -NoEnumerate
     if (-not (Test-JsonObject $combo)) {
       throw "invalid active.json (expected JSON object)"
     }
@@ -742,7 +747,8 @@ if ($env:XZHI_RUNTIME_CURRENT) {
       $rulesState = Join-Path $verifiedBase "rules\state.json"
       if ($null -ne (Get-Item -LiteralPath $rulesState -Force -ErrorAction SilentlyContinue)) {
         $rs = Assert-NoReparseChain $verifiedBase @("rules", "state.json") "legacy rules state"
-        $ruv = ([XzhiEntrySafeIO]::ReadAllTextNoFollow($rs, 1048576) | ConvertFrom-Json).current
+        $rsObj = [XzhiEntrySafeIO]::ReadAllTextNoFollow($rs, 1048576) | ConvertFrom-Json -NoEnumerate
+        $ruv = if (Test-JsonObject $rsObj) { $rsObj.current } else { $null }
         if (Test-ValidVersion $ruv) {
           $candRules = Assert-NoReparseChain $verifiedBase @("rules", "releases", $ruv) "legacy rules dir"
           if (Test-Path -LiteralPath $candRules -PathType Container) { $comboRulesDir = $candRules }
@@ -868,7 +874,6 @@ function Test-SupportsComboLock([string]$LauncherPath, [string]$ProbeBase) {
 
 if ($Check) {
   Assert-NoReparseChain $Base @() "base" $true | Out-Null
-  $resolvedBase = [System.IO.Path]::GetFullPath($Base)
   $curRt = ""
   $curRules = ""
   $curMode = "none"
@@ -879,7 +884,7 @@ if ($Check) {
     if ($ai.PSIsContainer -or ($ai.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
       throw "unsupported combo state at ${ActiveJsonFile} (expected regular file)"
     }
-    $d = [XzhiWinSafeIO]::ReadAllTextNoFollow($ActiveJsonFile, 1048576) | ConvertFrom-Json
+    $d = [XzhiWinSafeIO]::ReadAllTextNoFollow($ActiveJsonFile, 1048576) | ConvertFrom-Json -NoEnumerate
     $curEntry = if (Test-JsonObject $d) { Valid-ComboEntry $d } else { $null }
     if (-not (Test-JsonObject $d) -or -not (Test-ValidSchemaVersion $d.schema_version) -or $null -eq $curEntry) {
       throw "invalid active.json at $ActiveJsonFile"
@@ -899,14 +904,14 @@ if ($Check) {
     }
     if ($null -ne (Get-Item -LiteralPath $RulesStateFile -Force -ErrorAction SilentlyContinue)) {
       Assert-NoReparseChain $Base @("rules", "state.json") "legacy rules state" | Out-Null
-      $rs = [XzhiWinSafeIO]::ReadAllTextNoFollow($RulesStateFile, 1048576) | ConvertFrom-Json
+      $rs = [XzhiWinSafeIO]::ReadAllTextNoFollow($RulesStateFile, 1048576) | ConvertFrom-Json -NoEnumerate
       if ((Test-JsonObject $rs) -and (Test-ValidVersion $rs.current)) { $curRules = $rs.current }
     }
     if ($curRt -or $curRules) { $curMode = "legacy" }
   }
 
   Write-Host "mode: check (read-only)"
-  Write-Host "base: $resolvedBase"
+  Write-Host "base: $Base"
   if ($curMode -eq "none") {
     Write-Host "current: not installed"
   } else {
@@ -937,7 +942,7 @@ if ($Check) {
     if ($OfflineDir) { $nextCmd += " -OfflineDir " + (Quote-PsArg $OfflineDir) }
     if ($PSBoundParameters.ContainsKey('RuntimeUrl') -and $RuntimeUrl) { $nextCmd += " -RuntimeUrl " + (Quote-PsArg $RuntimeUrl) }
     if ($PSBoundParameters.ContainsKey('RulesUrl') -and $RulesUrl) { $nextCmd += " -RulesUrl " + (Quote-PsArg $RulesUrl) }
-    $nextCmd += " -Base " + (Quote-PsArg $resolvedBase)
+    $nextCmd += " -Base " + (Quote-PsArg $Base)
     Write-Host "Next: $nextCmd"
   }
   return
@@ -958,7 +963,7 @@ if ($Rollback) {
     if ($ai.PSIsContainer -or ($ai.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
       throw "unsupported combo state at ${ActiveJsonFile} (expected regular file)"
     }
-    $curDoc = [XzhiWinSafeIO]::ReadAllTextNoFollow($ActiveJsonFile, 1048576) | ConvertFrom-Json
+    $curDoc = [XzhiWinSafeIO]::ReadAllTextNoFollow($ActiveJsonFile, 1048576) | ConvertFrom-Json -NoEnumerate
     $curEntry = if (Test-JsonObject $curDoc) { Valid-ComboEntry $curDoc } else { $null }
     if (-not (Test-JsonObject $curDoc) -or -not (Test-ValidSchemaVersion $curDoc.schema_version) -or $null -eq $curEntry) { throw "invalid active.json current coordinates" }
     $prevEntry = Valid-ComboEntry $curDoc.previous
@@ -1214,8 +1219,8 @@ try {
     }
     $prevEntry = $null
     if ($HadPrevActiveJson) {
-      $oldCombo = [XzhiWinSafeIO]::ReadAllTextNoFollow($PrevActiveJsonBak, 1048576) | ConvertFrom-Json
-      $oldEntry = if (Test-ValidSchemaVersion $oldCombo.schema_version) { Valid-ComboEntry $oldCombo } else { $null }
+      $oldCombo = [XzhiWinSafeIO]::ReadAllTextNoFollow($PrevActiveJsonBak, 1048576) | ConvertFrom-Json -NoEnumerate
+      $oldEntry = if ((Test-JsonObject $oldCombo) -and (Test-ValidSchemaVersion $oldCombo.schema_version)) { Valid-ComboEntry $oldCombo } else { $null }
       if ($oldEntry) {
         if ($oldEntry.runtime_dir -cne $combo.runtime_dir -or $oldEntry.rules_dir -cne $combo.rules_dir) {
           $prevEntry = $oldEntry
@@ -1225,8 +1230,8 @@ try {
       }
     } elseif ($HadPrevActive -and $HadPrevRulesState) {
       $oldRtVer = [XzhiWinSafeIO]::ReadAllTextNoFollow($PrevActiveBak, 256).Trim()
-      $oldRulesState = [XzhiWinSafeIO]::ReadAllTextNoFollow($PrevRulesStateBak, 1048576) | ConvertFrom-Json
-      $oldRulesVer = $oldRulesState.current
+      $oldRulesState = [XzhiWinSafeIO]::ReadAllTextNoFollow($PrevRulesStateBak, 1048576) | ConvertFrom-Json -NoEnumerate
+      $oldRulesVer = if (Test-JsonObject $oldRulesState) { $oldRulesState.current } else { $null }
       if ((Test-ValidVersion $oldRtVer) -and (Test-ValidVersion $oldRulesVer)) {
         $prevEntry = Valid-ComboEntry ([pscustomobject]@{
           runtime_version = $oldRtVer

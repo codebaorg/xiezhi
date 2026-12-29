@@ -425,6 +425,7 @@ func TestSetupHumanGuidanceCoversDryRunApplyAndCustomHooksPath(t *testing.T) {
 		{`/tmp/my's repo`, `'/tmp/my'\''s repo'`, `'/tmp/my''s repo'`},
 		{`C:\my's repo`, `'C:\my'\''s repo'`, `'C:\my''s repo'`},
 		{`C:\work\repo`, `'C:\work\repo'`, `C:\work\repo`},
+		{"C:\\a\u2018b\u2019c\u201ad\u201be", "'C:\\a\u2018b\u2019c\u201ad\u201be'", "'C:\\a\u2018\u2018b\u2019\u2019c\u201a\u201ad\u201b\u201be'"},
 	} {
 		if got := QuoteCLIArgForOS(tc.raw, "linux"); got != tc.wantUnix {
 			t.Fatalf("QuoteCLIArgForOS(%q, linux) = %q, want %q", tc.raw, got, tc.wantUnix)

@@ -609,7 +609,8 @@ class InstallShUpgradeTest(unittest.TestCase):
         self.assertEqual(os.readlink(base / "rules" / "current"), "releases/2026.12.2")
 
     def test_live_path_identity_rejects_directory_swap_after_open(self):
-        # Verify that swapping a regular parent directory after opening bin_fd/lfd is caught by live-path re-open.
+        # OS boundary note: Linux executes pinned fds via fexecve / /proc/self/fd; macOS lacks fexecve,
+        # so install.sh re-opens the live path with O_NOFOLLOW and verifies (dev, ino) before launch.
         base = self.work / "dir-swap-test"
         bin_dir = base / "runtime" / "releases" / "0.4.1" / "bin"
         bin_dir.mkdir(parents=True)
@@ -660,6 +661,13 @@ class InstallShUpgradeTest(unittest.TestCase):
                 self.assertNotEqual(res.returncode, 0)
                 self.assertIn("identity changed", res.stderr)
                 self.assertFalse(sentinel.exists(), "decoy launcher must never be executed")
+
+                # Verify install.sh's replace_symlink_atomic masks signals, cleanup requires provable lock ownership,
+                # and rollback rules switch uses run_pinned_launcher_with_identity (/proc/self/fd on Linux).
+                self.assertIn("signal.pthread_sigmask(signal.SIG_BLOCK", sh_src[sh_src.index("replace_symlink_atomic()"):sh_src.index("replace_file_atomic()")])
+                self.assertNotIn('! -e "${LOCK_DIR}/token" && ! -e "${LOCK_DIR}/pid"', sh_src)
+                self.assertIn("run_pinned_launcher_with_identity", sh_src)
+                self.assertIn("/proc/self/fd/{ffd}", sh_src)
             finally:
                 os.close(lfd)
         finally:
@@ -679,12 +687,12 @@ class InstallPs1StaticInvariantsTest(unittest.TestCase):
         self.assertIn("ReadAllTextNoFollow", src)
         # P1 #2: Windows launch/rollback pins FILE_SHARE_READ-only handles across execution.
         self.assertIn("OpenPinnedReadOnly", src)
-        # P1 #3: Exclusive directory creation (no New-Item -Force reuse) + ownership flags + partial-file cleanup.
+        # P1 #3: Exclusive directory creation (no New-Item -Force reuse) + ownership flags + nested Dispose/partial-file cleanup.
         self.assertIn("CreateDirectoryExclusive", src)
         self.assertIn("New-ExclusiveTempDir", src)
         self.assertIn("$DlOwned = $true", src)
         self.assertIn("$StageRtOwned = $true", src)
-        self.assertIn("if ($created -and -not $succeeded", src)
+        self.assertIn("if (-not $succeeded -and (Test-Path -LiteralPath $Path))", src)
         # P0: Default 0.3.8 install guidance must probe setup capability.
         self.assertIn("Test-SupportsSetupCmd", src)
         self.assertIn("does not include 'xzhi setup'", src)
@@ -693,15 +701,16 @@ class InstallPs1StaticInvariantsTest(unittest.TestCase):
         self.assertIn("Copy-FileNoOverwrite", src)
         self.assertIn('Assert-NoReparseChain $ReleasesDir @() "runtime releases" $true', src)
         self.assertIn('Assert-NoReparseChain (Join-Path $RulesRoot "releases") @() "rules releases" $true', src)
-        # P1/P2 #5: Switches, pre-staged unified shim commit/rollback, safe quoting, resolved absolute -Base, no xzhi.ps1.
+        # P1/P2 #4/#5: Single upfront provider-path resolution of $Base, curly single-quote escaping, no xzhi.ps1.
         self.assertIn("[switch]$Check", src)
         self.assertIn("[switch]$Rollback", src)
         self.assertIn("Stage-WindowsShim", src)
         self.assertIn("Commit-WindowsShim", src)
         self.assertIn("Restore-WindowsShimOnRollback", src)
         self.assertIn("Quote-PsArg", src)
-        self.assertIn("$resolvedBase = [System.IO.Path]::GetFullPath($Base)", src)
-        self.assertIn('$nextCmd += " -Base " + (Quote-PsArg $resolvedBase)', src)
+        self.assertIn(r"['\u2018\u2019\u201A\u201B]", src)
+        self.assertIn("$Base = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Base)", src)
+        self.assertIn('$nextCmd += " -Base " + (Quote-PsArg $Base)', src)
         self.assertNotIn('if ($Base -cne "C:\\xzhi")', src)
         self.assertIn('Join-Path $binDir "xzhi.cmd"', src)
         self.assertIn('Join-Path $binDir "xzhi-entry.ps1"', src)
@@ -710,7 +719,8 @@ class InstallPs1StaticInvariantsTest(unittest.TestCase):
         # P1: cmd wrapper must disable delayed expansion and clear ERRORLEVEL shadowing.
         self.assertIn("setlocal DisableDelayedExpansion", src)
         self.assertIn('set `"ERRORLEVEL=`"', src)
-        # P2 #8: Strict native JSON object checks & \A...\z version regex anchors (rejecting trailing newline).
+        # P2 #3/#8: ConvertFrom-Json -NoEnumerate + native JSON object checks + \A...\z version regex anchors.
+        self.assertIn("ConvertFrom-Json -NoEnumerate", src)
         self.assertIn("function Test-JsonObject", src)
         self.assertIn("if (-not (Test-JsonObject $cm))", src)
         self.assertIn("if (-not (Test-JsonObject $cm.runtime_sha256))", src)

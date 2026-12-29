@@ -181,9 +181,10 @@ COMMITTED=0
 
 replace_symlink_atomic() {
   python3 - "$1" "$2" <<'PY'
-import os, pathlib, secrets, sys
+import os, pathlib, secrets, signal, sys
 target, dst = sys.argv[1], pathlib.Path(sys.argv[2])
 parent = dst.parent
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
 for _ in range(16):
     tmp = parent / f".{dst.name}.lnk.{secrets.token_hex(6)}"
     try:
@@ -341,8 +342,6 @@ PY
       owned=1
     elif [[ "$LOCK_HELD" -eq 1 && -f "${LOCK_DIR}/pid" && "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" == "$$" ]]; then
       owned=1
-    elif [[ "$LOCK_HELD" -eq 1 && ! -e "${LOCK_DIR}/token" && ! -e "${LOCK_DIR}/pid" ]]; then
-      owned=1
     fi
     if [[ "$owned" -eq 1 ]]; then
       rm -f "${LOCK_DIR}/token" "${LOCK_DIR}/pid" 2>/dev/null || true
@@ -434,6 +433,41 @@ try:
         st = os.fstat(ffd)
         if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (want_dev, want_ino) or os.path.realpath(str(p)) != str(p):
             raise SystemExit(f"error: live executable identity changed at {p}")
+    finally:
+        os.close(ffd)
+finally:
+    os.close(dfd)
+PY
+}
+
+run_pinned_launcher_with_identity() {
+  python3 - "$@" <<'PY'
+import os, pathlib, stat, subprocess, sys
+p = pathlib.Path(sys.argv[1])
+want_dev, want_ino, lock_token = int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+cmd_args = sys.argv[5:]
+cur = pathlib.Path("/")
+for seg in [s for s in p.parent.parts[1:] if s]:
+    cur = cur / seg
+    st = os.lstat(cur)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(f"error: live path rejected (symlink/non-dir) at {cur}")
+dfd = os.open(str(p.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    ffd = os.open(p.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    try:
+        st = os.fstat(ffd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (want_dev, want_ino) or os.path.realpath(str(p)) != str(p):
+            raise SystemExit(f"error: live executable identity changed at {p}")
+        env = {k: v for k, v in os.environ.items() if k not in ("XZHI_RUNTIME_CURRENT", "XZHI_RULES_CURRENT", "XZHI_RULES_PACK")}
+        if lock_token:
+            env["XZHI_INSTALL_LOCK_TOKEN"] = lock_token
+        if sys.platform.startswith("linux") and os.path.isdir("/proc/self/fd"):
+            res = subprocess.run([f"/proc/self/fd/{ffd}", *cmd_args], env=env, pass_fds=(ffd,))
+        else:
+            # macOS lacks /proc/self/fd and fexecve; launch verified live path immediately after live-chain check.
+            res = subprocess.run([str(p), *cmd_args], env=env)
+        sys.exit(res.returncode)
     finally:
         os.close(ffd)
 finally:
@@ -1156,12 +1190,9 @@ PY
   RUNTIME_CUR_ATTEMPTED=1
   replace_symlink_atomic "releases/${RB_PREV_RT_VER}" "${BASE}/runtime/current"
   end_critical
-  assert_live_file_identity "${RB_PREV_RT_REAL}/bin/xzhi-launcher" "$RB_PREV_LAUNCHER_DEV" "$RB_PREV_LAUNCHER_INO"
   RULES_ATTEMPTED=1
-  XZHI_INSTALL_LOCK_TOKEN="$LOCK_TOKEN" run_clean_launcher "${RB_PREV_RT_REAL}/bin/xzhi-launcher" rules switch \
-    --root "${BASE}/rules" \
-    --version "$RB_PREV_RULES_VER" \
-    --json >/dev/null
+  run_pinned_launcher_with_identity "${RB_PREV_RT_REAL}/bin/xzhi-launcher" "$RB_PREV_LAUNCHER_DEV" "$RB_PREV_LAUNCHER_INO" "$LOCK_TOKEN" \
+    rules switch --root "${BASE}/rules" --version "$RB_PREV_RULES_VER" --json >/dev/null
 
   DL="$(mktemp -d "${TMPDIR:-/tmp}/xzhi-rb.XXXXXX")"
   assert_live_file_identity "${RB_PREV_RT_REAL}/bin/xzhi-launcher" "$RB_PREV_LAUNCHER_DEV" "$RB_PREV_LAUNCHER_INO"

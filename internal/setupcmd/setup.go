@@ -69,6 +69,23 @@ func QuoteCLIArg(s string) string {
 	return QuoteCLIArgForOS(s, runtime.GOOS)
 }
 
+func escapePowerShellSingleQuoted(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('\'')
+	for _, r := range s {
+		switch r {
+		case '\'', '\u2018', '\u2019', '\u201a', '\u201b':
+			b.WriteRune(r)
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
 // QuoteCLIArgForOS quotes a CLI argument for the target OS shell (PowerShell on Windows, POSIX sh elsewhere).
 // Only arguments with no leading #/~ (or @ on PowerShell) composed solely of strict safe characters remain unquoted.
 func QuoteCLIArgForOS(s, goos string) string {
@@ -79,7 +96,7 @@ func QuoteCLIArgForOS(s, goos string) string {
 		if isSafeUnquotedArg(s, true) {
 			return s
 		}
-		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+		return escapePowerShellSingleQuoted(s)
 	}
 	if isSafeUnquotedArg(s, false) {
 		return s
