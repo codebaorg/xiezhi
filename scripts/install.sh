@@ -145,6 +145,8 @@ RULES_URL="${XZHI_RULES_URL:-$RULES_DEFAULT_URL}"
 
 DL=""
 STAGE_RT=""
+STAGE_DEV=""
+STAGE_INO=""
 BAK_RT=""
 BAK_RT_DIR=""
 SHIM_TMP=""
@@ -155,6 +157,7 @@ SHIM_ATTEMPTED=0
 RT_DIR="${BASE}/runtime/releases/${VER}"
 LOCK_DIR="${BASE}/.install.lock"
 LOCK_HELD=0
+LOCK_ARMED=0
 LOCK_TOKEN=""
 IN_CRITICAL=0
 INTERRUPTED_RC=0
@@ -275,7 +278,20 @@ cleanup() {
         fi
       fi
     fi
+    local rt_is_new=0
     if [[ "$MOVED_NEW" -eq 1 ]]; then
+      rt_is_new=1
+    elif [[ -n "$STAGE_DEV" && -n "$STAGE_INO" && -d "$RT_DIR" && ! -L "$RT_DIR" ]]; then
+      if python3 - "$RT_DIR" "$STAGE_DEV" "$STAGE_INO" <<'PY' 2>/dev/null
+import os, sys
+st = os.lstat(sys.argv[1])
+sys.exit(0 if (str(st.st_dev) == sys.argv[2] and str(st.st_ino) == sys.argv[3]) else 1)
+PY
+      then
+        rt_is_new=1
+      fi
+    fi
+    if [[ "$rt_is_new" -eq 1 ]]; then
       if ! rm -rf "$RT_DIR"; then
         echo "error: rollback failed to remove ${RT_DIR}" >&2
         [[ "$rc" -eq 0 ]] && rc=1
@@ -291,13 +307,15 @@ cleanup() {
       else
         if [[ -n "$BAK_RT_DIR" && -d "$BAK_RT_DIR" ]]; then rmdir "$BAK_RT_DIR" 2>/dev/null || true; fi
       fi
+    elif [[ -n "$BAK_RT_DIR" && -d "$BAK_RT_DIR" ]]; then
+      rmdir "$BAK_RT_DIR" 2>/dev/null || true
     fi
     if [[ "$HAD_PREV_CURRENT" -eq 1 && -n "$PREV_CURRENT" ]]; then
       if ! replace_symlink_atomic "$PREV_CURRENT" "${BASE}/runtime/current"; then
         echo "error: rollback failed to restore ${BASE}/runtime/current" >&2
         [[ "$rc" -eq 0 ]] && rc=1
       fi
-    elif [[ "$HAD_PREV_CURRENT" -eq 0 && ( "$MOVED_NEW" -eq 1 || "$RUNTIME_CUR_ATTEMPTED" -eq 1 ) && -L "${BASE}/runtime/current" ]]; then
+    elif [[ "$HAD_PREV_CURRENT" -eq 0 && ( "$rt_is_new" -eq 1 || "$RUNTIME_CUR_ATTEMPTED" -eq 1 ) && -L "${BASE}/runtime/current" ]]; then
       if ! rm -f "${BASE}/runtime/current"; then
         echo "error: rollback failed to remove ${BASE}/runtime/current" >&2
         [[ "$rc" -eq 0 ]] && rc=1
@@ -317,13 +335,13 @@ cleanup() {
   if [[ "$KEEP_ACTIVE_BAK" -eq 0 && -n "$PREV_ACTIVE_BAK" && -f "$PREV_ACTIVE_BAK" ]]; then
     rm -f "$PREV_ACTIVE_BAK"
   fi
-  if [[ "$LOCK_HELD" -eq 1 ]]; then
+  if [[ "$LOCK_HELD" -eq 1 || "$LOCK_ARMED" -eq 1 ]]; then
     local owned=0
     if [[ -n "$LOCK_TOKEN" && -f "${LOCK_DIR}/token" && "$(cat "${LOCK_DIR}/token" 2>/dev/null)" == "$LOCK_TOKEN" ]]; then
       owned=1
-    elif [[ -f "${LOCK_DIR}/pid" && "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" == "$$" ]]; then
+    elif [[ "$LOCK_HELD" -eq 1 && -f "${LOCK_DIR}/pid" && "$(cat "${LOCK_DIR}/pid" 2>/dev/null)" == "$$" ]]; then
       owned=1
-    elif [[ ! -e "${LOCK_DIR}/token" && ! -e "${LOCK_DIR}/pid" ]]; then
+    elif [[ "$LOCK_HELD" -eq 1 && ! -e "${LOCK_DIR}/token" && ! -e "${LOCK_DIR}/pid" ]]; then
       owned=1
     fi
     if [[ "$owned" -eq 1 ]]; then
@@ -354,15 +372,73 @@ end_critical() {
 acquire_install_lock() {
   LOCK_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
   begin_critical
-  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+  LOCK_ARMED=1
+  if ! python3 - "$LOCK_DIR" "$$" "$LOCK_TOKEN" <<'PY'
+import errno, os, signal, sys
+lock_dir, pid_str, token = sys.argv[1], sys.argv[2], sys.argv[3]
+sigs = {signal.SIGTERM, signal.SIGINT, signal.SIGHUP}
+signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+created = False
+try:
+    try:
+        os.mkdir(lock_dir)
+        created = True
+    except FileExistsError:
+        sys.stderr.write(f"error: another install/activation holds {lock_dir}\n")
+        sys.exit(2)
+    for name, val in (("pid", pid_str), ("token", token)):
+        fd = os.open(os.path.join(lock_dir, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, (val + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+except SystemExit:
+    raise
+except BaseException as e:
+    if created:
+        for name in ("token", "pid"):
+            try:
+                os.unlink(os.path.join(lock_dir, name))
+            except OSError:
+                pass
+        try:
+            os.rmdir(lock_dir)
+        except OSError:
+            pass
+    sys.stderr.write(f"error: failed to initialize lock {lock_dir}: {e}\n")
+    sys.exit(2)
+PY
+  then
     end_critical
-    echo "error: another install/activation holds ${LOCK_DIR}" >&2
     exit 2
   fi
   LOCK_HELD=1
-  printf '%s\n' "$$" > "${LOCK_DIR}/pid"
-  printf '%s\n' "$LOCK_TOKEN" > "${LOCK_DIR}/token"
   end_critical
+}
+
+assert_live_file_identity() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import os, pathlib, stat, sys
+p = pathlib.Path(sys.argv[1])
+want_dev, want_ino = int(sys.argv[2]), int(sys.argv[3])
+cur = pathlib.Path("/")
+for seg in [s for s in p.parent.parts[1:] if s]:
+    cur = cur / seg
+    st = os.lstat(cur)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(f"error: live path rejected (symlink/non-dir) at {cur}")
+dfd = os.open(str(p.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    ffd = os.open(p.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    try:
+        st = os.fstat(ffd)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (want_dev, want_ino) or os.path.realpath(str(p)) != str(p):
+            raise SystemExit(f"error: live executable identity changed at {p}")
+    finally:
+        os.close(ffd)
+finally:
+    os.close(dfd)
+PY
 }
 trap cleanup EXIT
 trap 'on_signal 130' INT
@@ -664,9 +740,19 @@ try:
                     env["XZHI_RULES_PACK"] = str(ru_path)
                 if os.execve in os.supports_fd:
                     os.execve(lfd, [str(launcher_path), *argv], env)
-                # macOS lacks fexecve; re-check dir_fd lstat + realpath immediately before execve.
-                chk_st = os.lstat("xzhi-launcher", dir_fd=bin_fd)
-                if (chk_st.st_dev, chk_st.st_ino) != (lst.st_dev, lst.st_ino) or os.path.realpath(str(launcher_path)) != str(launcher_path):
+                # macOS lacks fexecve; re-open the live path from root with O_NOFOLLOW to catch directory swaps before execve.
+                bin_st = os.fstat(bin_fd)
+                live_bin_fd, _ = open_dir_from_root(str(bin_path), "live runtime bin")
+                try:
+                    live_bin_st = os.fstat(live_bin_fd)
+                    live_lfd = os.open("xzhi-launcher", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=live_bin_fd)
+                    try:
+                        live_lst = os.fstat(live_lfd)
+                    finally:
+                        os.close(live_lfd)
+                finally:
+                    os.close(live_bin_fd)
+                if (live_bin_st.st_dev, live_bin_st.st_ino) != (bin_st.st_dev, bin_st.st_ino) or (live_lst.st_dev, live_lst.st_ino) != (lst.st_dev, lst.st_ino) or os.path.realpath(str(launcher_path)) != str(launcher_path):
                     raise SystemExit(f"error: launcher identity changed during launch at {launcher_path}")
                 os.execve(str(launcher_path), [str(launcher_path), *argv], env)
             finally:
@@ -948,16 +1034,51 @@ try:
         launcher_p = str(bin_path / "xzhi-launcher")
         xzhi_p = str(bin_path / "xzhi")
         manifest_p = str(rt_path / "manifest.json")
-        if (os.lstat("xzhi-launcher", dir_fd=bin_fd).st_ino != lst.st_ino or
-            os.lstat("xzhi", dir_fd=bin_fd).st_ino != xst.st_ino or
-            os.lstat("manifest.json", dir_fd=rt_fd).st_ino != mst.st_ino):
-            raise SystemExit("error: rollback runtime identity changed during verification")
-        v_res = subprocess.run([launcher_p, "version"], env=clean_env, capture_output=True, text=True)
+        rt_st = os.fstat(rt_fd)
+        bin_st = os.fstat(bin_fd)
+        def assert_live_chain():
+            lrt_fd = open_dir_from_root(rt_path, "live runtime")
+            try:
+                lrt_st = os.fstat(lrt_fd)
+                lbin_fd = os.open("bin", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=lrt_fd)
+                try:
+                    lbin_st = os.fstat(lbin_fd)
+                    lm = os.open("manifest.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=lrt_fd)
+                    ll = os.open("xzhi-launcher", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=lbin_fd)
+                    lx = os.open("xzhi", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=lbin_fd)
+                    try:
+                        lm_st, ll_st, lx_st = os.fstat(lm), os.fstat(ll), os.fstat(lx)
+                    finally:
+                        os.close(lx); os.close(ll); os.close(lm)
+                finally:
+                    os.close(lbin_fd)
+            finally:
+                os.close(lrt_fd)
+            if ((lrt_st.st_dev, lrt_st.st_ino) != (rt_st.st_dev, rt_st.st_ino) or
+                (lbin_st.st_dev, lbin_st.st_ino) != (bin_st.st_dev, bin_st.st_ino) or
+                (lm_st.st_dev, lm_st.st_ino) != (mst.st_dev, mst.st_ino) or
+                (ll_st.st_dev, ll_st.st_ino) != (lst.st_dev, lst.st_ino) or
+                (lx_st.st_dev, lx_st.st_ino) != (xst.st_dev, xst.st_ino)):
+                raise SystemExit("error: rollback runtime identity changed during verification")
+        assert_live_chain()
+        use_proc_fd = sys.platform.startswith("linux") and os.path.isdir("/proc/self/fd")
+        if use_proc_fd:
+            v_res = subprocess.run([f"/proc/self/fd/{lfd}", "version"], env=clean_env, pass_fds=(lfd,), capture_output=True, text=True)
+        else:
+            v_res = subprocess.run([launcher_p, "version"], env=clean_env, capture_output=True, text=True)
         if v_res.returncode != 0:
-            v2 = subprocess.run([xzhi_p, "version"], env=clean_env, capture_output=True, text=True)
+            assert_live_chain()
+            if use_proc_fd:
+                v2 = subprocess.run([f"/proc/self/fd/{xfd}", "version"], env=clean_env, pass_fds=(xfd,), capture_output=True, text=True)
+            else:
+                v2 = subprocess.run([xzhi_p, "version"], env=clean_env, capture_output=True, text=True)
             if v2.returncode != 0:
                 raise SystemExit(f"error: rollback runtime version check failed: {v_res.stderr or v2.stderr}")
-        doc_res = subprocess.run([xzhi_p, "doctor", "--manifest", manifest_p, "--json"], env=clean_env, capture_output=True, text=True)
+        assert_live_chain()
+        if use_proc_fd:
+            doc_res = subprocess.run([f"/proc/self/fd/{xfd}", "doctor", "--manifest", manifest_p, "--json"], env=clean_env, pass_fds=(xfd,), capture_output=True, text=True)
+        else:
+            doc_res = subprocess.run([xzhi_p, "doctor", "--manifest", manifest_p, "--json"], env=clean_env, capture_output=True, text=True)
         if doc_res.returncode != 0:
             raise SystemExit(f"error: rollback doctor failed rc={doc_res.returncode}: {doc_res.stderr}")
         doc = json.loads(doc_res.stdout)
@@ -986,6 +1107,8 @@ try:
         ("RB_PREV_RT_VER", prev_rv),
         ("RB_PREV_RULES_VER", prev_ruv),
         ("RB_PREV_RT_DIR", str(base / prev_rd)),
+        ("RB_PREV_LAUNCHER_DEV", str(lst.st_dev)),
+        ("RB_PREV_LAUNCHER_INO", str(lst.st_ino)),
     ):
         print(f"{k}={shlex.quote(v)}")
 finally:
@@ -1033,6 +1156,7 @@ PY
   RUNTIME_CUR_ATTEMPTED=1
   replace_symlink_atomic "releases/${RB_PREV_RT_VER}" "${BASE}/runtime/current"
   end_critical
+  assert_live_file_identity "${RB_PREV_RT_REAL}/bin/xzhi-launcher" "$RB_PREV_LAUNCHER_DEV" "$RB_PREV_LAUNCHER_INO"
   RULES_ATTEMPTED=1
   XZHI_INSTALL_LOCK_TOKEN="$LOCK_TOKEN" run_clean_launcher "${RB_PREV_RT_REAL}/bin/xzhi-launcher" rules switch \
     --root "${BASE}/rules" \
@@ -1040,6 +1164,7 @@ PY
     --json >/dev/null
 
   DL="$(mktemp -d "${TMPDIR:-/tmp}/xzhi-rb.XXXXXX")"
+  assert_live_file_identity "${RB_PREV_RT_REAL}/bin/xzhi-launcher" "$RB_PREV_LAUNCHER_DEV" "$RB_PREV_LAUNCHER_INO"
   if supports_combo_lock "$RB_PREV_RT_REAL" "${DL}/combo-probe"; then
     ACTIVE_TMP="$(mktemp "${BASE}/.active.json.tmp.XXXXXX")"
     python3 - "$ACTIVE_TMP" "$RB_PREV_RT_VER" "$RB_PREV_RULES_VER" "$RB_CUR_RT_VER" "$RB_CUR_RULES_VER" <<'PY'
@@ -1185,13 +1310,36 @@ elif [[ -e "$RULES_PREV_FILE" || -L "$RULES_PREV_FILE" ]]; then
 fi
 # Pre-stage shim before mutating any pointer so unwritable bin/ fails cleanly with zero state change.
 stage_unix_shim "$BASE"
-begin_critical
+PARSED_STAGE_ID="$(python3 - "$STAGE_RT" <<'PY'
+import os, sys
+st = os.lstat(sys.argv[1])
+print(f"STAGE_DEV={st.st_dev}; STAGE_INO={st.st_ino}")
+PY
+)"
+eval "$PARSED_STAGE_ID"
 if [[ -d "$RT_DIR" ]]; then
   BAK_RT_DIR="$(mktemp -d "${BASE}/runtime/releases/.${VER}.bak.XXXXXX")"
   BAK_RT="${BAK_RT_DIR}/release"
-  mv "$RT_DIR" "$BAK_RT"
 fi
-mv "$STAGE_RT" "$RT_DIR"
+begin_critical
+python3 - "$STAGE_RT" "$RT_DIR" "$BAK_RT" <<'PY'
+import os, signal, sys
+stage_rt, rt_dir, bak_rt = sys.argv[1], sys.argv[2], sys.argv[3]
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
+moved_bak = False
+try:
+    if bak_rt and os.path.isdir(rt_dir):
+        os.rename(rt_dir, bak_rt)
+        moved_bak = True
+    os.rename(stage_rt, rt_dir)
+except BaseException:
+    if moved_bak and not os.path.exists(rt_dir) and os.path.isdir(bak_rt):
+        try:
+            os.rename(bak_rt, rt_dir)
+        except OSError:
+            pass
+    raise
+PY
 MOVED_NEW=1
 STAGE_RT=""
 end_critical

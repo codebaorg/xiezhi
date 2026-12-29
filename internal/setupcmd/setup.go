@@ -64,29 +64,53 @@ type State struct {
 	BindingOwned   bool              `json:"binding_owned,omitempty"`
 }
 
-func quoteCLIArg(s string) string {
-	return quoteCLIArgForOS(s, runtime.GOOS)
+// QuoteCLIArg quotes a CLI argument for the current OS shell using a strict safe allowlist.
+func QuoteCLIArg(s string) string {
+	return QuoteCLIArgForOS(s, runtime.GOOS)
 }
 
-func quoteCLIArgForOS(s, goos string) string {
+// QuoteCLIArgForOS quotes a CLI argument for the target OS shell (PowerShell on Windows, POSIX sh elsewhere).
+// Only arguments with no leading #/~ (or @ on PowerShell) composed solely of strict safe characters remain unquoted.
+func QuoteCLIArgForOS(s, goos string) string {
 	if s == "" {
 		return "."
 	}
 	if goos == "windows" {
-		if strings.ContainsAny(s, " \t\n\r'\"`$;&|()<>*?[]!#,{}@") {
-			return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+		if isSafeUnquotedArg(s, true) {
+			return s
 		}
+		return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+	}
+	if isSafeUnquotedArg(s, false) {
 		return s
 	}
-	if strings.ContainsAny(s, " \t\n\r'\"`$;&|()<>*?[]!\\") {
-		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func isSafeUnquotedArg(s string, windows bool) bool {
+	if s == "" {
+		return false
 	}
-	return s
+	if s[0] == '#' || s[0] == '~' || (windows && s[0] == '@') {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '_' || c == '.' || c == '/' || c == ':' || c == '-' ||
+			(windows && c == '\\')
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func (r Result) repoArg() string {
 	if r.rawRepo != "" {
-		return quoteCLIArg(r.rawRepo)
+		return QuoteCLIArg(r.rawRepo)
 	}
 	return "."
 }
@@ -101,7 +125,7 @@ func (r Result) clientFlag() string {
 
 func (r Result) archFlagArg() string {
 	if r.archFlag != "" {
-		return " --architecture " + quoteCLIArg(r.archFlag)
+		return " --architecture " + QuoteCLIArg(r.archFlag)
 	}
 	return ""
 }

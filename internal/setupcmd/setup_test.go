@@ -411,11 +411,32 @@ func TestSetupHumanGuidanceCoversDryRunApplyAndCustomHooksPath(t *testing.T) {
 		t.Fatalf("malformed --client must not be echoed in Human():\n%s", h3)
 	}
 
-	// 5. Shell quoting matches platform (PowerShell '' escaping on Windows, POSIX '\'' on Unix).
-	if got := quoteCLIArgForOS(`C:\my's repo`, "windows"); got != `'C:\my''s repo'` {
-		t.Fatalf("unexpected Windows quoting: %q", got)
-	}
-	if got := quoteCLIArgForOS(`/tmp/my's repo`, "linux"); got != `'/tmp/my'\''s repo'` {
-		t.Fatalf("unexpected Unix quoting: %q", got)
+	// 5. Shared strict shell quoting matches platform and safely quotes #demo, ~dir, {a,b}, spaces, and single quotes.
+	for _, tc := range []struct {
+		raw       string
+		wantUnix  string
+		wantWin   string
+	}{
+		{"../safe-repo_1", "../safe-repo_1", "../safe-repo_1"},
+		{"#demo", "'#demo'", "'#demo'"},
+		{"~dir", "'~dir'", "'~dir'"},
+		{"{a,b}", "'{a,b}'", "'{a,b}'"},
+		{"dir with space", "'dir with space'", "'dir with space'"},
+		{`/tmp/my's repo`, `'/tmp/my'\''s repo'`, `'/tmp/my''s repo'`},
+		{`C:\my's repo`, `'C:\my'\''s repo'`, `'C:\my''s repo'`},
+		{`C:\work\repo`, `'C:\work\repo'`, `C:\work\repo`},
+	} {
+		if got := QuoteCLIArgForOS(tc.raw, "linux"); got != tc.wantUnix {
+			t.Fatalf("QuoteCLIArgForOS(%q, linux) = %q, want %q", tc.raw, got, tc.wantUnix)
+		}
+		if got := QuoteCLIArgForOS(tc.raw, "windows"); got != tc.wantWin {
+			t.Fatalf("QuoteCLIArgForOS(%q, windows) = %q, want %q", tc.raw, got, tc.wantWin)
+		}
+		if runtime.GOOS != "windows" {
+			out, err := exec.Command("bash", "-c", "printf '%s' "+QuoteCLIArgForOS(tc.raw, "linux")).Output()
+			if err != nil || string(out) != tc.raw {
+				t.Fatalf("bash round-trip for %q failed: got %q err=%v", tc.raw, string(out), err)
+			}
+		}
 	}
 }

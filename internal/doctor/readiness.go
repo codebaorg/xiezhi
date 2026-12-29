@@ -45,26 +45,6 @@ func ToolNextStep(t ToolCheck) string {
 	}
 }
 
-func quoteCLIArg(s string) string {
-	return quoteCLIArgForOS(s, runtime.GOOS)
-}
-
-func quoteCLIArgForOS(s, goos string) string {
-	if s == "" {
-		return "."
-	}
-	if goos == "windows" {
-		if strings.ContainsAny(s, " \t\n\r'\"`$;&|()<>*?[]!#,{}@") {
-			return "'" + strings.ReplaceAll(s, "'", "''") + "'"
-		}
-		return s
-	}
-	if strings.ContainsAny(s, " \t\n\r'\"`$;&|()<>*?[]!\\") {
-		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-	}
-	return s
-}
-
 func isArchitectureError(code string) bool {
 	return strings.HasPrefix(code, "architecture_")
 }
@@ -154,7 +134,7 @@ func repositoryReadiness(ctx context.Context, runner executil.Runner, opts Optio
 		}
 		return
 	}
-	repoArg := quoteCLIArg(opts.Repo)
+	repoArg := setupcmd.QuoteCLIArg(opts.Repo)
 	resolved, code := initcmd.ResolveRepoRoot(opts.Repo)
 	if code != "" {
 		const next = "在 Git 仓库根目录执行或检查 --repo 路径"

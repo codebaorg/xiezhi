@@ -29,6 +29,10 @@ if (-not $PSBoundParameters.ContainsKey('Base')) {
 }
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
+function Test-JsonObject($v) {
+  return ($null -ne $v -and (($v -is [System.Management.Automation.PSCustomObject]) -or ($v -is [System.Collections.IDictionary])))
+}
+
 function Test-ValidSchemaVersion($v) {
   return ((($v -is [int]) -or ($v -is [long])) -and ($v -eq 1))
 }
@@ -36,17 +40,24 @@ function Test-ValidSchemaVersion($v) {
 function Test-ValidVersion($v) {
   if (-not ($v -is [string])) { return $false }
   if ($v.Length -lt 1 -or $v.Length -gt 64) { return $false }
-  if ($v -cnotmatch '^[A-Za-z0-9._+-]+$') { return $false }
+  if ($v -cnotmatch '\A[A-Za-z0-9._+-]+\z') { return $false }
   if ($v.Contains('..') -or $v.StartsWith('.') -or $v.StartsWith('-') -or $v.EndsWith('.')) { return $false }
-  if ($v -match '^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)') { return $false }
+  if ($v -match '\A(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|\z)') { return $false }
   return $true
 }
 
 function Get-OptionalStringField($obj, [string]$Name) {
-  $prop = $obj.PSObject.Properties[$Name]
-  if ($null -eq $prop -or $null -eq $prop.Value) { return "" }
-  if (-not ($prop.Value -is [string])) { throw "compat manifest field $Name must be a string" }
-  return $prop.Value
+  if (-not (Test-JsonObject $obj)) { throw "expected JSON object while reading $Name" }
+  if ($obj -is [System.Collections.IDictionary]) {
+    if (-not $obj.Contains($Name) -or $null -eq $obj[$Name]) { return "" }
+    $val = $obj[$Name]
+  } else {
+    $prop = $obj.PSObject.Properties[$Name]
+    if ($null -eq $prop -or $null -eq $prop.Value) { return "" }
+    $val = $prop.Value
+  }
+  if (-not ($val -is [string])) { throw "compat manifest field $Name must be a string" }
+  return $val
 }
 
 $manifestRtVer = ""
@@ -57,6 +68,7 @@ $manifestRtSha = ""
 $manifestRulesSha = ""
 if ($CompatManifest) {
   $cm = [System.IO.File]::ReadAllText($CompatManifest, $utf8NoBom) | ConvertFrom-Json
+  if (-not (Test-JsonObject $cm)) { throw "compat manifest must be a JSON object" }
   if (-not (Test-ValidSchemaVersion $cm.schema_version)) { throw "unsupported compat manifest schema_version" }
   $manifestRtVer = Get-OptionalStringField $cm "runtime_version"
   $manifestRulesVer = Get-OptionalStringField $cm "rules_version"
@@ -65,6 +77,7 @@ if ($CompatManifest) {
   $manifestRtUrl = Get-OptionalStringField $cm "runtime_base_url"
   $manifestRulesUrl = Get-OptionalStringField $cm "rules_base_url"
   if ($null -ne $cm.runtime_sha256) {
+    if (-not (Test-JsonObject $cm.runtime_sha256)) { throw "compat manifest runtime_sha256 must be a JSON object" }
     $manifestRtSha = Get-OptionalStringField $cm.runtime_sha256 "windows-amd64"
   }
   $manifestRulesSha = Get-OptionalStringField $cm "rules_sha256"
@@ -89,10 +102,12 @@ $RtPkg = "xzhi-runtime-$Version-windows-amd64.zip"
 $RulesPkg = "xzhi-rules-$RulesVersion.tar.gz"
 if (-not $RuntimeUrl) { $RuntimeUrl = $defaultRtUrl }
 if (-not $RulesUrl) { $RulesUrl = $defaultRulesUrl }
-$Dl = Join-Path $env:TEMP "xzhi-dl-$Version-$([System.Guid]::NewGuid().ToString('N').Substring(0,8))"
+$Dl = ""
+$DlOwned = $false
 $ReleasesDir = Join-Path $Base "runtime\releases"
 $Opt = Join-Path $ReleasesDir $Version
-$StageRt = Join-Path $ReleasesDir (".$Version.staging." + [System.Guid]::NewGuid().ToString('N').Substring(0,8))
+$StageRt = ""
+$StageRtOwned = $false
 $BakRt = ""
 $LockStream = $null
 $lockToken = ""
@@ -171,6 +186,40 @@ public static class XzhiWinSafeIO {
   private static extern bool GetFileInformationByHandle(
     SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
 
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
+
+  public static void CreateDirectoryExclusive(string path) {
+    if (!CreateDirectoryW(path, IntPtr.Zero)) {
+      int err = Marshal.GetLastWin32Error();
+      throw new IOException("failed to create exclusive directory (win32=" + err + ")");
+    }
+  }
+
+  public static FileStream OpenPinnedReadOnly(string path) {
+    // Windows CreateProcess has no fd-exec; hold a FILE_SHARE_READ-only handle across launch to block tamper/rename.
+    SafeFileHandle h = CreateFileW(
+      path, GENERIC_READ, FILE_SHARE_READ,
+      IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+    if (h.IsInvalid) {
+      int err = Marshal.GetLastWin32Error();
+      h.Dispose();
+      throw new IOException("failed to pin read-only file handle (win32=" + err + ")");
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h, out info)) {
+      int err = Marshal.GetLastWin32Error();
+      h.Dispose();
+      throw new IOException("failed to inspect pinned file handle (win32=" + err + ")");
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      h.Dispose();
+      throw new IOException("pinned executable must be a regular non-reparse file");
+    }
+    return new FileStream(h, FileAccess.Read);
+  }
+
   public static FileStream OpenNoFollowLock(string path) {
     SafeFileHandle h = CreateFileW(
       path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ,
@@ -239,13 +288,32 @@ function Quote-PsArg([string]$Val) {
   return "'" + $Val.Replace("'", "''") + "'"
 }
 
+function New-ExclusiveTempDir([string]$ParentDir, [string]$Prefix) {
+  $verifiedParent = Assert-NoReparseChain $ParentDir @() "temp parent"
+  for ($i = 0; $i -lt 16; $i++) {
+    $cand = Join-Path $verifiedParent ($Prefix + [System.Guid]::NewGuid().ToString('N'))
+    try {
+      [XzhiWinSafeIO]::CreateDirectoryExclusive($cand)
+      return $cand
+    } catch {
+      if ($i -eq 15) { throw }
+    }
+  }
+}
+
 function Write-FileExclusiveNew([string]$Path, [byte[]]$Bytes) {
   $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+  $created = $true
+  $succeeded = $false
   try {
     $fs.Write($Bytes, 0, $Bytes.Length)
     $fs.Flush()
+    $succeeded = $true
   } finally {
     $fs.Dispose()
+    if ($created -and -not $succeeded -and (Test-Path -LiteralPath $Path)) {
+      Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    }
   }
 }
 
@@ -369,7 +437,7 @@ function Assert-NoReparseChain([string]$RootDir, [string[]]$Parts, [string]$Labe
   }
   $fullRoot = [System.IO.Path]::GetFullPath($RootDir)
   $driveRoot = [System.IO.Path]::GetPathRoot($fullRoot)
-  if (-not $driveRoot -or $driveRoot -notmatch '^[A-Za-z]:\\$') {
+  if (-not $driveRoot -or $driveRoot -notmatch '\A[A-Za-z]:\\\z') {
     throw "$Label path must use a canonical drive root: $fullRoot"
   }
   $relRoot = $fullRoot.Substring($driveRoot.Length).TrimEnd('\')
@@ -482,6 +550,40 @@ public static class XzhiEntrySafeIO {
   private static extern bool GetFileInformationByHandle(
     SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
 
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern bool CreateDirectoryW(string lpPathName, IntPtr lpSecurityAttributes);
+
+  public static void CreateDirectoryExclusive(string path) {
+    if (!CreateDirectoryW(path, IntPtr.Zero)) {
+      int err = Marshal.GetLastWin32Error();
+      throw new IOException("failed to create exclusive directory (win32=" + err + ")");
+    }
+  }
+
+  public static FileStream OpenPinnedReadOnly(string path) {
+    // Windows CreateProcess has no fd-exec; hold a FILE_SHARE_READ-only handle across launch to block tamper/rename.
+    SafeFileHandle h = CreateFileW(
+      path, GENERIC_READ, FILE_SHARE_READ,
+      IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+    if (h.IsInvalid) {
+      int err = Marshal.GetLastWin32Error();
+      h.Dispose();
+      throw new IOException("failed to pin read-only file handle (win32=" + err + ")");
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(h, out info)) {
+      int err = Marshal.GetLastWin32Error();
+      h.Dispose();
+      throw new IOException("failed to inspect pinned file handle (win32=" + err + ")");
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      h.Dispose();
+      throw new IOException("pinned executable must be a regular non-reparse file");
+    }
+    return new FileStream(h, FileAccess.Read);
+  }
+
   public static string ReadAllTextNoFollow(string path, int maxBytes) {
     SafeFileHandle h = CreateFileW(
       path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -531,7 +633,7 @@ function Assert-NoReparseChain([string]$RootDir, [string[]]$Parts, [string]$Labe
   }
   $fullRoot = [System.IO.Path]::GetFullPath($RootDir)
   $driveRoot = [System.IO.Path]::GetPathRoot($fullRoot)
-  if (-not $driveRoot -or $driveRoot -notmatch '^[A-Za-z]:\\$') {
+  if (-not $driveRoot -or $driveRoot -notmatch '\A[A-Za-z]:\\\z') {
     throw "$Label path must use a canonical drive root: $fullRoot"
   }
   $relRoot = $fullRoot.Substring($driveRoot.Length).TrimEnd('\')
@@ -554,10 +656,14 @@ function Assert-NoReparseChain([string]$RootDir, [string[]]$Parts, [string]$Labe
 function Test-ValidVersion($v) {
   if (-not ($v -is [string])) { return $false }
   if ($v.Length -lt 1 -or $v.Length -gt 64) { return $false }
-  if ($v -cnotmatch '^[A-Za-z0-9._+-]+$') { return $false }
+  if ($v -cnotmatch '\A[A-Za-z0-9._+-]+\z') { return $false }
   if ($v.Contains('..') -or $v.StartsWith('.') -or $v.StartsWith('-') -or $v.EndsWith('.')) { return $false }
-  if ($v -match '^(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)') { return $false }
+  if ($v -match '\A(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|\z)') { return $false }
   return $true
+}
+
+function Test-JsonObject($v) {
+  return ($null -ne $v -and (($v -is [System.Management.Automation.PSCustomObject]) -or ($v -is [System.Collections.IDictionary])))
 }
 
 # Decide whether default rules injection is needed BEFORE validating rules dir on disk.
@@ -600,6 +706,9 @@ if ($env:XZHI_RUNTIME_CURRENT) {
       throw "invalid combo state at ${activeJson} (expected regular file)"
     }
     $combo = [XzhiEntrySafeIO]::ReadAllTextNoFollow($activeJson, 1048576) | ConvertFrom-Json
+    if (-not (Test-JsonObject $combo)) {
+      throw "invalid active.json (expected JSON object)"
+    }
     $sv = $combo.schema_version
     $rv = $combo.runtime_version
     $ruv = $combo.rules_version
@@ -650,10 +759,15 @@ if ($useDefaultRules -and $comboRulesDir -and -not (Test-Path Env:XZHI_RULES_CUR
   $env:XZHI_RULES_PACK = $comboRulesDir
   $setRulesEnv = $true
 }
+$pinnedLauncher = $null
 try {
+  if (-not $env:XZHI_RUNTIME_CURRENT) {
+    $pinnedLauncher = [XzhiEntrySafeIO]::OpenPinnedReadOnly($launcher)
+  }
   & $launcher @args
   exit $LASTEXITCODE
 } finally {
+  if ($pinnedLauncher) { $pinnedLauncher.Dispose() }
   if ($setRulesEnv) { Remove-Item Env:XZHI_RULES_PACK -ErrorAction SilentlyContinue }
 }
 '@
@@ -754,6 +868,7 @@ function Test-SupportsComboLock([string]$LauncherPath, [string]$ProbeBase) {
 
 if ($Check) {
   Assert-NoReparseChain $Base @() "base" $true | Out-Null
+  $resolvedBase = [System.IO.Path]::GetFullPath($Base)
   $curRt = ""
   $curRules = ""
   $curMode = "none"
@@ -765,8 +880,8 @@ if ($Check) {
       throw "unsupported combo state at ${ActiveJsonFile} (expected regular file)"
     }
     $d = [XzhiWinSafeIO]::ReadAllTextNoFollow($ActiveJsonFile, 1048576) | ConvertFrom-Json
-    $curEntry = Valid-ComboEntry $d
-    if (-not (Test-ValidSchemaVersion $d.schema_version) -or $null -eq $curEntry) {
+    $curEntry = if (Test-JsonObject $d) { Valid-ComboEntry $d } else { $null }
+    if (-not (Test-JsonObject $d) -or -not (Test-ValidSchemaVersion $d.schema_version) -or $null -eq $curEntry) {
       throw "invalid active.json at $ActiveJsonFile"
     }
     $curRt = $curEntry.runtime_version
@@ -785,13 +900,13 @@ if ($Check) {
     if ($null -ne (Get-Item -LiteralPath $RulesStateFile -Force -ErrorAction SilentlyContinue)) {
       Assert-NoReparseChain $Base @("rules", "state.json") "legacy rules state" | Out-Null
       $rs = [XzhiWinSafeIO]::ReadAllTextNoFollow($RulesStateFile, 1048576) | ConvertFrom-Json
-      if (Test-ValidVersion $rs.current) { $curRules = $rs.current }
+      if ((Test-JsonObject $rs) -and (Test-ValidVersion $rs.current)) { $curRules = $rs.current }
     }
     if ($curRt -or $curRules) { $curMode = "legacy" }
   }
 
   Write-Host "mode: check (read-only)"
-  Write-Host "base: $Base"
+  Write-Host "base: $resolvedBase"
   if ($curMode -eq "none") {
     Write-Host "current: not installed"
   } else {
@@ -822,14 +937,15 @@ if ($Check) {
     if ($OfflineDir) { $nextCmd += " -OfflineDir " + (Quote-PsArg $OfflineDir) }
     if ($PSBoundParameters.ContainsKey('RuntimeUrl') -and $RuntimeUrl) { $nextCmd += " -RuntimeUrl " + (Quote-PsArg $RuntimeUrl) }
     if ($PSBoundParameters.ContainsKey('RulesUrl') -and $RulesUrl) { $nextCmd += " -RulesUrl " + (Quote-PsArg $RulesUrl) }
-    $nextCmd += " -Base " + (Quote-PsArg $Base)
+    $nextCmd += " -Base " + (Quote-PsArg $resolvedBase)
     Write-Host "Next: $nextCmd"
   }
   return
 }
 
 if ($Rollback) {
-  $StageRt = ""
+  $pinnedLauncher = $null
+  $pinnedXzhi = $null
   try {
     $verifiedBase = Assert-NoReparseChain $Base @() "install base"
     if (-not (Test-Path -LiteralPath $verifiedBase -PathType Container)) { throw "install base not found: $Base" }
@@ -843,8 +959,8 @@ if ($Rollback) {
       throw "unsupported combo state at ${ActiveJsonFile} (expected regular file)"
     }
     $curDoc = [XzhiWinSafeIO]::ReadAllTextNoFollow($ActiveJsonFile, 1048576) | ConvertFrom-Json
-    $curEntry = Valid-ComboEntry $curDoc
-    if (-not (Test-ValidSchemaVersion $curDoc.schema_version) -or $null -eq $curEntry) { throw "invalid active.json current coordinates" }
+    $curEntry = if (Test-JsonObject $curDoc) { Valid-ComboEntry $curDoc } else { $null }
+    if (-not (Test-JsonObject $curDoc) -or -not (Test-ValidSchemaVersion $curDoc.schema_version) -or $null -eq $curEntry) { throw "invalid active.json current coordinates" }
     $prevEntry = Valid-ComboEntry $curDoc.previous
     if ($null -eq $prevEntry) { throw "no valid previous combo recorded in active.json; nothing to rollback" }
     if ($prevEntry.runtime_dir -ceq $curEntry.runtime_dir -and $prevEntry.rules_dir -ceq $curEntry.rules_dir) {
@@ -864,6 +980,9 @@ if ($Rollback) {
     if (-not (Test-Path -LiteralPath $prevRulesDir -PathType Container) -or -not (Test-Path -LiteralPath $prevRulesManifest -PathType Leaf)) {
       throw "previous rules pack incomplete at $prevRulesDir"
     }
+    # Pin read-only (no write/delete share) handles across rollback verification and rules switch.
+    $pinnedLauncher = [XzhiWinSafeIO]::OpenPinnedReadOnly($prevLauncher)
+    $pinnedXzhi = [XzhiWinSafeIO]::OpenPinnedReadOnly($prevXzhi)
 
     $prevRtDir = Join-Path $ReleasesDir $prevRtVer
     Write-Host "[1/2] Verifying rollback target runtime ($prevRtVer) and rules pack v$prevRulesVer..."
@@ -896,7 +1015,8 @@ if ($Rollback) {
     if ((Invoke-CleanLauncher $prevLauncher @("rules", "switch", "--root", $RulesRoot, "--version", $prevRulesVer, "--json") $lockToken) -ne 0) {
       throw "rules switch failed during rollback"
     }
-    New-Item -ItemType Directory -Path $Dl -Force | Out-Null
+    $Dl = New-ExclusiveTempDir $env:TEMP "xzhi-rb-"
+    $DlOwned = $true
     if (Test-SupportsComboLock $prevLauncher (Join-Path $Dl "combo-probe")) {
       $combo = [ordered]@{
         schema_version  = 1
@@ -969,13 +1089,16 @@ if ($Rollback) {
     if (-not $KeepActiveJsonBak -and $PrevActiveJsonBak -and (Test-Path -LiteralPath $PrevActiveJsonBak)) { Remove-Item -LiteralPath $PrevActiveJsonBak -Force -ErrorAction SilentlyContinue }
     if (-not $KeepActiveBak -and $PrevActiveBak -and (Test-Path -LiteralPath $PrevActiveBak)) { Remove-Item -LiteralPath $PrevActiveBak -Force -ErrorAction SilentlyContinue }
     if (-not $KeepRulesStateBak -and $PrevRulesStateBak -and (Test-Path -LiteralPath $PrevRulesStateBak)) { Remove-Item -LiteralPath $PrevRulesStateBak -Force -ErrorAction SilentlyContinue }
+    if ($pinnedXzhi) { $pinnedXzhi.Dispose() }
+    if ($pinnedLauncher) { $pinnedLauncher.Dispose() }
     if ($LockStream) { $LockStream.Dispose() }
-    if (Test-Path -LiteralPath $Dl) { Remove-Item -LiteralPath $Dl -Recurse -Force }
+    if ($DlOwned -and $Dl -and (Test-Path -LiteralPath $Dl)) { Remove-Item -LiteralPath $Dl -Recurse -Force }
   }
 }
 
 Assert-NoReparseChain $Base @() "base" $true | Out-Null
-New-Item -ItemType Directory -Path $Dl -Force | Out-Null
+$Dl = New-ExclusiveTempDir $env:TEMP "xzhi-dl-$Version-"
+$DlOwned = $true
 try {
   if ($OfflineDir) {
     Write-Host "[1/5] Copying offline runtime ($RtPkg) and rules ($RulesPkg) from $OfflineDir..."
@@ -1010,10 +1133,12 @@ try {
   Write-Host "[3/5] Staging runtime for $Version..."
   Assert-NoReparseChain $ReleasesDir @() "runtime releases" $true | Out-Null
   Assert-NoReparseChain (Join-Path $RulesRoot "releases") @() "rules releases" $true | Out-Null
-  New-Item -ItemType Directory -Path $ReleasesDir, $RulesRoot, $StageRt -Force | Out-Null
+  New-Item -ItemType Directory -Path $ReleasesDir, $RulesRoot -Force | Out-Null
   Assert-NoReparseChain $ReleasesDir @() "runtime releases" | Out-Null
   Assert-NoReparseChain $RulesRoot @() "rules root" | Out-Null
   Assert-NoReparseChain (Join-Path $RulesRoot "releases") @() "rules releases" $true | Out-Null
+  $StageRt = New-ExclusiveTempDir $ReleasesDir ".$Version.staging."
+  $StageRtOwned = $true
   Expand-Archive -LiteralPath "$Dl\$RtPkg" -DestinationPath "$Dl\unpacked" -Force
   Copy-Item "$Dl\unpacked\xzhi-runtime-$Version-windows-amd64\*" -Destination $StageRt -Recurse -Force
   $StageManifest = Join-Path $StageRt "manifest.json"
@@ -1068,6 +1193,7 @@ try {
   Move-Item -LiteralPath $StageRt -Destination $Opt
   $MovedNew = $true
   $StageRt = ""
+  $StageRtOwned = $false
   $Manifest = Join-Path $Opt "manifest.json"
   Rewrite-Manifest $Manifest $Opt | Out-Null
   $Launcher = Join-Path $Opt "bin\xzhi-launcher.exe"
@@ -1146,7 +1272,7 @@ try {
   Write-Host "  pwsh -File scripts/install.ps1 -Check"
   Write-Host "  pwsh -File scripts/install.ps1 -Rollback"
 } catch {
-  if ($StageRt -and (Test-Path -LiteralPath $StageRt)) { Remove-Item -LiteralPath $StageRt -Recurse -Force -ErrorAction SilentlyContinue }
+  if ($StageRtOwned -and $StageRt -and (Test-Path -LiteralPath $StageRt)) { Remove-Item -LiteralPath $StageRt -Recurse -Force -ErrorAction SilentlyContinue }
   if (-not $Committed) {
     $origErr = $_
     $rollbackErrs = @()
@@ -1211,5 +1337,5 @@ try {
   if (-not $KeepActiveBak -and $PrevActiveBak -and (Test-Path -LiteralPath $PrevActiveBak)) { Remove-Item -LiteralPath $PrevActiveBak -Force -ErrorAction SilentlyContinue }
   if (-not $KeepRulesStateBak -and $PrevRulesStateBak -and (Test-Path -LiteralPath $PrevRulesStateBak)) { Remove-Item -LiteralPath $PrevRulesStateBak -Force -ErrorAction SilentlyContinue }
   if ($LockStream) { $LockStream.Dispose() }
-  if (Test-Path -LiteralPath $Dl) { Remove-Item -LiteralPath $Dl -Recurse -Force }
+  if ($DlOwned -and $Dl -and (Test-Path -LiteralPath $Dl)) { Remove-Item -LiteralPath $Dl -Recurse -Force }
 }

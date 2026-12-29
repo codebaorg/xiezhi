@@ -278,11 +278,11 @@ func TestReadinessExplainsMissingRepoInvalidRepoAndMissingSetup(t *testing.T) {
 		t.Fatalf("uninitialized unmanaged hook should surface existing_hook_conflict: %+v", got)
 	}
 
-	// 3d. Shell quoting matches platform (PowerShell '' on Windows, POSIX '\'' on Unix) and avoids <...> redirection placeholders.
-	if got := quoteCLIArgForOS(`C:\my's repo`, "windows"); got != `'C:\my''s repo'` {
+	// 3d. Shared shell quoting matches platform (PowerShell '' on Windows, POSIX '\'' on Unix) and avoids <...> redirection placeholders.
+	if got := setupcmd.QuoteCLIArgForOS(`C:\my's repo`, "windows"); got != `'C:\my''s repo'` {
 		t.Fatalf("unexpected Windows quoting: %q", got)
 	}
-	if got := quoteCLIArgForOS(`/tmp/my's repo`, "linux"); got != `'/tmp/my'\''s repo'` {
+	if got := setupcmd.QuoteCLIArgForOS(`/tmp/my's repo`, "linux"); got != `'/tmp/my'\''s repo'` {
 		t.Fatalf("unexpected Unix quoting: %q", got)
 	}
 	for _, name := range []string{"manifest"} {

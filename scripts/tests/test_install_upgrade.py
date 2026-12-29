@@ -557,7 +557,25 @@ class InstallShUpgradeTest(unittest.TestCase):
         self.run_install(base, extra_env={
             "XZHI_VERSION": "0.4.1", "XZHI_RULES_VERSION": "2026.12.2", "XZHI_OFFLINE_DIR": str(self.offline),
         })
-        # Start an upgrade to 0.4.2 and send SIGTERM as soon as .install.lock appears.
+        # Build a deterministic 0.4.9 stall runtime whose launcher signals readiness right after .install.lock is acquired
+        # (only when XZHI_INSTALL_LOCK_TOKEN is set during [5/5]), guaranteeing SIGTERM hits the process group pre-commit.
+        ready_file = self.work / "sigterm-ready"
+        stall_offline = self.work / "offline-sigterm"
+        stall_offline.mkdir()
+        shutil.copy2(self.offline / "xzhi-rules-2026.12.3.tar.gz", stall_offline / "xzhi-rules-2026.12.3.tar.gz")
+        shutil.copy2(self.offline / "xzhi-rules-2026.12.3.tar.gz.sha256", stall_offline / "xzhi-rules-2026.12.3.tar.gz.sha256")
+        stall_launcher = (
+            "#!/bin/sh\n"
+            'if [ -n "${XZHI_INSTALL_LOCK_TOKEN:-}" ]; then\n'
+            f'  printf "ready\\n" > "{ready_file}"\n'
+            "  sleep 10\n"
+            "  exit 1\n"
+            "fi\n"
+            'exec "$(dirname "$0")/xzhi" "$@"\n'
+        ).encode("utf-8")
+        xzhi_042_bytes = (self.work / "xzhi-0.4.2").read_bytes()
+        build_offline_runtime(stall_offline, "0.4.9", self.plat, xzhi_042_bytes, stall_launcher)
+
         env = {k: v for k, v in os.environ.items()
                if k not in ("XZHI_HOME", "XZHI_BASE", "XZHI_VERSION", "XZHI_RULES_VERSION",
                             "XZHI_COMPAT_MANIFEST", "XZHI_OFFLINE_DIR", "XZHI_RUNTIME_CURRENT",
@@ -565,26 +583,87 @@ class InstallShUpgradeTest(unittest.TestCase):
         env.update({
             "XZHI_BASE": str(base),
             "TMPDIR": str(self.tmpdir),
-            "XZHI_VERSION": "0.4.2",
+            "XZHI_VERSION": "0.4.9",
             "XZHI_RULES_VERSION": "2026.12.3",
-            "XZHI_OFFLINE_DIR": str(self.offline),
+            "XZHI_OFFLINE_DIR": str(stall_offline),
         })
-        proc = subprocess.Popen(["bash", str(INSTALL_SH)], cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(
+            ["bash", str(INSTALL_SH)],
+            cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            start_new_session=True,
+        )
         lock_dir = base / ".install.lock"
         deadline = time.monotonic() + 15.0
-        signaled = False
         while time.monotonic() < deadline and proc.poll() is None:
-            if lock_dir.exists():
-                proc.send_signal(signal.SIGTERM)
-                signaled = True
+            if ready_file.exists():
                 break
-            time.sleep(0.01)
-        proc.communicate(timeout=20)
-        self.assertFalse(lock_dir.exists(), ".install.lock must be cleaned up after SIGTERM")
-        if signaled and proc.returncode != 0:
-            # If interrupted before commit, active pointers must still point consistently to 0.4.1.
-            self.assertEqual(json.loads((base / "active.json").read_text(encoding="utf-8"))["runtime_version"], "0.4.1")
-            self.assertEqual(os.readlink(base / "runtime" / "current"), "releases/0.4.1")
+            time.sleep(0.02)
+        self.assertTrue(ready_file.exists(), "install did not reach locked [5/5] window before timeout")
+        self.assertTrue((lock_dir / "token").is_file(), ".install.lock/token must exist while locked")
+        os.killpg(proc.pid, signal.SIGTERM)
+        out, err = proc.communicate(timeout=20)
+        self.assertNotEqual(proc.returncode, 0, f"expected non-zero exit after SIGTERM, got 0 (out={out}, err={err})")
+        self.assertFalse(lock_dir.exists(), ".install.lock must be cleaned up after process-group SIGTERM")
+        self.assertEqual(json.loads((base / "active.json").read_text(encoding="utf-8"))["runtime_version"], "0.4.1")
+        self.assertEqual(os.readlink(base / "runtime" / "current"), "releases/0.4.1")
+        self.assertEqual(os.readlink(base / "rules" / "current"), "releases/2026.12.2")
+
+    def test_live_path_identity_rejects_directory_swap_after_open(self):
+        # Verify that swapping a regular parent directory after opening bin_fd/lfd is caught by live-path re-open.
+        base = self.work / "dir-swap-test"
+        bin_dir = base / "runtime" / "releases" / "0.4.1" / "bin"
+        bin_dir.mkdir(parents=True)
+        orig_launcher = bin_dir / "xzhi-launcher"
+        orig_launcher.write_text("#!/bin/sh\necho orig\n", encoding="utf-8")
+        orig_launcher.chmod(0o755)
+
+        sentinel = self.work / "decoy-ran"
+        decoy_bin = base / "runtime" / "releases" / "0.4.1" / "bin-decoy"
+        decoy_bin.mkdir(parents=True)
+        decoy_launcher = decoy_bin / "xzhi-launcher"
+        decoy_launcher.write_text(f"#!/bin/sh\ntouch '{sentinel}'\n", encoding="utf-8")
+        decoy_launcher.chmod(0o755)
+
+        # Open original bin_fd & lfd (simulating post-validation state before execve), then swap the directory.
+        bin_fd = os.open(str(bin_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            lfd = os.open("xzhi-launcher", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=bin_fd)
+            try:
+                bin_st = os.fstat(bin_fd)
+                lst = os.fstat(lfd)
+                # Attacker renames real bin aside and moves decoy dir into its place.
+                aside = base / "runtime" / "releases" / "0.4.1" / "bin-aside"
+                os.rename(bin_dir, aside)
+                os.rename(decoy_bin, bin_dir)
+
+                # Confirm the live-path check from install.sh (assert_live_file_identity) rejects the swapped directory.
+                live_bin_fd = os.open(str(bin_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    live_bin_st = os.fstat(live_bin_fd)
+                    live_lfd = os.open("xzhi-launcher", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=live_bin_fd)
+                    try:
+                        live_lst = os.fstat(live_lfd)
+                    finally:
+                        os.close(live_lfd)
+                finally:
+                    os.close(live_bin_fd)
+                self.assertNotEqual((live_bin_st.st_dev, live_bin_st.st_ino), (bin_st.st_dev, bin_st.st_ino))
+                self.assertNotEqual((live_lst.st_dev, live_lst.st_ino), (lst.st_dev, lst.st_ino))
+                # Also exercise install.sh's assert_live_file_identity helper directly via bash.
+                sh_src = INSTALL_SH.read_text(encoding="utf-8")
+                m = re.search(r"assert_live_file_identity\(\) \{.*?\n\}", sh_src, re.DOTALL)
+                self.assertIsNotNone(m)
+                res = subprocess.run(
+                    ["bash", "-c", m.group(0) + f'\nassert_live_file_identity "{orig_launcher}" "{lst.st_dev}" "{lst.st_ino}"'],
+                    capture_output=True, text=True,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertIn("identity changed", res.stderr)
+                self.assertFalse(sentinel.exists(), "decoy launcher must never be executed")
+            finally:
+                os.close(lfd)
+        finally:
+            os.close(bin_fd)
 
 
 class InstallPs1StaticInvariantsTest(unittest.TestCase):
@@ -598,6 +677,14 @@ class InstallPs1StaticInvariantsTest(unittest.TestCase):
         self.assertIn("GetFileInformationByHandle", src)
         self.assertIn("info.nNumberOfLinks != 1", src)
         self.assertIn("ReadAllTextNoFollow", src)
+        # P1 #2: Windows launch/rollback pins FILE_SHARE_READ-only handles across execution.
+        self.assertIn("OpenPinnedReadOnly", src)
+        # P1 #3: Exclusive directory creation (no New-Item -Force reuse) + ownership flags + partial-file cleanup.
+        self.assertIn("CreateDirectoryExclusive", src)
+        self.assertIn("New-ExclusiveTempDir", src)
+        self.assertIn("$DlOwned = $true", src)
+        self.assertIn("$StageRtOwned = $true", src)
+        self.assertIn("if ($created -and -not $succeeded", src)
         # P0: Default 0.3.8 install guidance must probe setup capability.
         self.assertIn("Test-SupportsSetupCmd", src)
         self.assertIn("does not include 'xzhi setup'", src)
@@ -606,14 +693,15 @@ class InstallPs1StaticInvariantsTest(unittest.TestCase):
         self.assertIn("Copy-FileNoOverwrite", src)
         self.assertIn('Assert-NoReparseChain $ReleasesDir @() "runtime releases" $true', src)
         self.assertIn('Assert-NoReparseChain (Join-Path $RulesRoot "releases") @() "rules releases" $true', src)
-        # P1: Switches, pre-staged unified shim commit/rollback, safe quoting, always-emitted -Base, no xzhi.ps1.
+        # P1/P2 #5: Switches, pre-staged unified shim commit/rollback, safe quoting, resolved absolute -Base, no xzhi.ps1.
         self.assertIn("[switch]$Check", src)
         self.assertIn("[switch]$Rollback", src)
         self.assertIn("Stage-WindowsShim", src)
         self.assertIn("Commit-WindowsShim", src)
         self.assertIn("Restore-WindowsShimOnRollback", src)
         self.assertIn("Quote-PsArg", src)
-        self.assertIn('$nextCmd += " -Base " + (Quote-PsArg $Base)', src)
+        self.assertIn("$resolvedBase = [System.IO.Path]::GetFullPath($Base)", src)
+        self.assertIn('$nextCmd += " -Base " + (Quote-PsArg $resolvedBase)', src)
         self.assertNotIn('if ($Base -cne "C:\\xzhi")', src)
         self.assertIn('Join-Path $binDir "xzhi.cmd"', src)
         self.assertIn('Join-Path $binDir "xzhi-entry.ps1"', src)
@@ -622,12 +710,17 @@ class InstallPs1StaticInvariantsTest(unittest.TestCase):
         # P1: cmd wrapper must disable delayed expansion and clear ERRORLEVEL shadowing.
         self.assertIn("setlocal DisableDelayedExpansion", src)
         self.assertIn('set `"ERRORLEVEL=`"', src)
-        # P2: Strict native JSON type & ValidVersion checks on compat manifest, target versions, and active.json.
+        # P2 #8: Strict native JSON object checks & \A...\z version regex anchors (rejecting trailing newline).
+        self.assertIn("function Test-JsonObject", src)
+        self.assertIn("if (-not (Test-JsonObject $cm))", src)
+        self.assertIn("if (-not (Test-JsonObject $cm.runtime_sha256))", src)
+        self.assertIn(r"\A[A-Za-z0-9._+-]+\z", src)
+        self.assertIn(r"\A(?i)(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|\z)", src)
+        self.assertNotIn("^[A-Za-z0-9._+-]+$", src)
         self.assertIn("Test-ValidSchemaVersion $cm.schema_version", src)
         self.assertIn("Get-OptionalStringField", src)
         self.assertIn("if (-not (Test-ValidVersion $Version))", src)
         self.assertIn("if (-not (Test-ValidVersion $RulesVersion))", src)
-        self.assertIn("CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", src)
         # Ensure double-quoted C# here-strings contain no unintended PowerShell $ interpolations.
         for m in re.finditer(r'Add-Type -TypeDefinition @"\n(.*?)\n"@', src, re.DOTALL):
             self.assertNotIn("$", m.group(1), "C# Add-Type @" + '" block must not contain PowerShell $ interpolation')
