@@ -98,7 +98,12 @@ RULES_URL="${XZHI_RULES_URL:-$RULES_DEFAULT_URL}"
 DL=""
 STAGE_RT=""
 BAK_RT=""
+BAK_RT_DIR=""
 SHIM_TMP=""
+HAD_PREV_SHIM=0
+PREV_SHIM_BAK=""
+KEEP_SHIM_BAK=0
+SHIM_ATTEMPTED=0
 RT_DIR="${BASE}/runtime/releases/${VER}"
 LOCK_DIR="${BASE}/.install.lock"
 LOCK_HELD=0
@@ -121,6 +126,38 @@ KEEP_PREV_BAK=0
 RULES_ATTEMPTED=0
 COMMITTED=0
 
+replace_symlink_atomic() {
+  python3 - "$1" "$2" <<'PY'
+import os, pathlib, secrets, sys
+target, dst = sys.argv[1], pathlib.Path(sys.argv[2])
+parent = dst.parent
+for _ in range(16):
+    tmp = parent / f".{dst.name}.lnk.{secrets.token_hex(6)}"
+    try:
+        os.symlink(target, tmp)
+        break
+    except FileExistsError:
+        continue
+else:
+    raise SystemExit(f"error: failed to allocate temp symlink in {parent}")
+try:
+    os.replace(tmp, dst)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY
+}
+
+replace_file_atomic() {
+  python3 - "$1" "$2" <<'PY'
+import os, sys
+os.replace(sys.argv[1], sys.argv[2])
+PY
+}
+
 cleanup() {
   local rc=$?
   set +e
@@ -129,9 +166,25 @@ cleanup() {
   if [[ -n "$ACTIVE_TMP" && -f "$ACTIVE_TMP" ]]; then rm -f "$ACTIVE_TMP"; fi
   if [[ -n "$SHIM_TMP" && -f "$SHIM_TMP" ]]; then rm -f "$SHIM_TMP"; fi
   if [[ "$COMMITTED" -eq 0 ]]; then
+    if [[ "$SHIM_ATTEMPTED" -eq 1 ]]; then
+      if [[ "$HAD_PREV_SHIM" -eq 1 && -n "$PREV_SHIM_BAK" && -f "$PREV_SHIM_BAK" ]]; then
+        if ! replace_file_atomic "$PREV_SHIM_BAK" "${BASE}/bin/xzhi"; then
+          KEEP_SHIM_BAK=1
+          echo "error: rollback failed to restore ${BASE}/bin/xzhi; backup preserved at ${PREV_SHIM_BAK}" >&2
+          [[ "$rc" -eq 0 ]] && rc=1
+        else
+          PREV_SHIM_BAK=""
+        fi
+      elif [[ "$HAD_PREV_SHIM" -eq 0 ]] && [[ -e "${BASE}/bin/xzhi" || -L "${BASE}/bin/xzhi" ]]; then
+        if ! rm -f "${BASE}/bin/xzhi"; then
+          echo "error: rollback failed to remove ${BASE}/bin/xzhi" >&2
+          [[ "$rc" -eq 0 ]] && rc=1
+        fi
+      fi
+    fi
     if [[ "$ACTIVE_ATTEMPTED" -eq 1 ]]; then
       if [[ "$HAD_PREV_ACTIVE_JSON" -eq 1 && -n "$PREV_ACTIVE_BAK" && -f "$PREV_ACTIVE_BAK" ]]; then
-        if ! mv -f "$PREV_ACTIVE_BAK" "$ACTIVE_FILE"; then
+        if ! replace_file_atomic "$PREV_ACTIVE_BAK" "$ACTIVE_FILE"; then
           KEEP_ACTIVE_BAK=1
           echo "error: rollback failed to restore ${ACTIVE_FILE}; backup preserved at ${PREV_ACTIVE_BAK}" >&2
           [[ "$rc" -eq 0 ]] && rc=1
@@ -147,18 +200,18 @@ cleanup() {
     fi
     if [[ "$RULES_ATTEMPTED" -eq 1 ]]; then
       if [[ "$HAD_PREV_RULES_CUR" -eq 1 ]]; then
-        if ! ln -sfn "$PREV_RULES_CUR" "${BASE}/rules/current"; then
+        if ! replace_symlink_atomic "$PREV_RULES_CUR" "${BASE}/rules/current"; then
           echo "error: rollback failed to restore ${BASE}/rules/current" >&2
           [[ "$rc" -eq 0 ]] && rc=1
         fi
-      elif [[ -L "${BASE}/rules/current" || -e "${BASE}/rules/current" ]]; then
+      elif [[ -L "${BASE}/rules/current" ]]; then
         if ! rm -f "${BASE}/rules/current"; then
           echo "error: rollback failed to remove ${BASE}/rules/current" >&2
           [[ "$rc" -eq 0 ]] && rc=1
         fi
       fi
       if [[ "$HAD_PREV_RULES_PREV" -eq 1 && -n "$PREV_RULES_PREV_BAK" && -f "$PREV_RULES_PREV_BAK" ]]; then
-        if ! mv -f "$PREV_RULES_PREV_BAK" "${BASE}/rules/.previous"; then
+        if ! replace_file_atomic "$PREV_RULES_PREV_BAK" "${BASE}/rules/.previous"; then
           KEEP_PREV_BAK=1
           echo "error: rollback failed to restore ${BASE}/rules/.previous; backup preserved at ${PREV_RULES_PREV_BAK}" >&2
           [[ "$rc" -eq 0 ]] && rc=1
@@ -185,10 +238,12 @@ cleanup() {
       elif ! mv "$BAK_RT" "$RT_DIR"; then
         echo "error: rollback failed to restore ${RT_DIR}; backup preserved at ${BAK_RT}" >&2
         [[ "$rc" -eq 0 ]] && rc=1
+      else
+        if [[ -n "$BAK_RT_DIR" && -d "$BAK_RT_DIR" ]]; then rmdir "$BAK_RT_DIR" 2>/dev/null || true; fi
       fi
     fi
     if [[ "$HAD_PREV_CURRENT" -eq 1 && -n "$PREV_CURRENT" ]]; then
-      if ! ln -sfn "$PREV_CURRENT" "${BASE}/runtime/current"; then
+      if ! replace_symlink_atomic "$PREV_CURRENT" "${BASE}/runtime/current"; then
         echo "error: rollback failed to restore ${BASE}/runtime/current" >&2
         [[ "$rc" -eq 0 ]] && rc=1
       fi
@@ -198,8 +253,13 @@ cleanup() {
         [[ "$rc" -eq 0 ]] && rc=1
       fi
     fi
+  elif [[ -n "$BAK_RT_DIR" && -d "$BAK_RT_DIR" ]]; then
+    rm -rf "$BAK_RT_DIR"
   elif [[ -n "$BAK_RT" && -d "$BAK_RT" ]]; then
     rm -rf "$BAK_RT"
+  fi
+  if [[ "$KEEP_SHIM_BAK" -eq 0 && -n "$PREV_SHIM_BAK" && -f "$PREV_SHIM_BAK" ]]; then
+    rm -f "$PREV_SHIM_BAK"
   fi
   if [[ "$KEEP_PREV_BAK" -eq 0 && -n "$PREV_RULES_PREV_BAK" && -f "$PREV_RULES_PREV_BAK" ]]; then
     rm -f "$PREV_RULES_PREV_BAK"
@@ -217,6 +277,9 @@ cleanup() {
   return "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 rewrite_manifest() {
   python3 - "$1" "$2" <<'PY'
@@ -271,12 +334,51 @@ supports_combo_lock() {
   [[ "$probe_out" == *"install_lock_held"* ]]
 }
 
+supports_setup_cmd() {
+  local rt_root="$1"
+  run_clean_launcher "${rt_root}/bin/xzhi-launcher" setup --help >/dev/null 2>&1
+}
+
+assert_no_symlink_ancestors() {
+  local target_path="$1"
+  local require_exists="${2:-1}"
+  python3 - "$target_path" "$require_exists" <<'PY'
+import errno, os, pathlib, stat, sys
+raw, req = sys.argv[1], sys.argv[2] == "1"
+if not raw or "\x00" in raw:
+    raise SystemExit(f"error: invalid base path: {raw!r}")
+p = pathlib.Path(raw)
+if not p.is_absolute():
+    p = pathlib.Path.cwd() / p
+parts = [seg for seg in p.parts[1:] if seg]
+if any(seg in (".", "..") for seg in parts):
+    raise SystemExit(f"error: base path must not contain traversal segments: {raw}")
+cur = pathlib.Path("/")
+for seg in parts:
+    cur = cur / seg
+    try:
+        st = os.lstat(cur)
+    except OSError as e:
+        if e.errno == errno.ENOENT and not req:
+            break
+        raise SystemExit(f"error: base path rejected (missing or inaccessible) at {cur}: {e}")
+    if stat.S_ISLNK(st.st_mode):
+        raise SystemExit(f"error: base path must not contain symlink: {cur}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise SystemExit(f"error: base path component is not a directory: {cur}")
+if req:
+    fd = os.open(str(cur), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.path.realpath(str(cur)) != str(cur):
+            raise SystemExit(f"error: base path contains symlink in ancestor chain: {cur}")
+    finally:
+        os.close(fd)
+PY
+}
+
 assert_shim_safe() {
   local base_dir="$1"
-  if [[ -L "$base_dir" ]]; then
-    echo "error: base directory must not be a symlink: ${base_dir}" >&2
-    return 2
-  fi
+  assert_no_symlink_ancestors "$base_dir" 1
   local bin_dir="${base_dir}/bin"
   if [[ -L "$bin_dir" ]]; then
     echo "error: shim directory must not be a symlink: ${bin_dir}" >&2
@@ -293,12 +395,17 @@ assert_shim_safe() {
   fi
 }
 
-write_unix_shim() {
+stage_unix_shim() {
   local base_dir="$1"
   assert_shim_safe "$base_dir"
   local bin_dir="${base_dir}/bin"
   mkdir -p "$bin_dir"
   local shim_path="${bin_dir}/xzhi"
+  if [[ -f "$shim_path" && ! -L "$shim_path" ]]; then
+    HAD_PREV_SHIM=1
+    PREV_SHIM_BAK="$(mktemp "${bin_dir}/.xzhi.bak.XXXXXX")"
+    cp -p "$shim_path" "$PREV_SHIM_BAK"
+  fi
   local base_real
   base_real="$(cd "$base_dir" && pwd -P)"
   local quoted_base
@@ -312,94 +419,211 @@ DEFAULT_BASE=${quoted_base}
 SHIM_HEAD
   cat >> "$SHIM_TMP" <<'SHIM_BODY'
 BASE="${XZHI_HOME:-${XZHI_BASE:-$DEFAULT_BASE}}"
-ACTIVE_JSON="${BASE}/active.json"
-COMBO_RT=""
-COMBO_RULES=""
-if [[ -z "${XZHI_RUNTIME_CURRENT:-}" ]] && [[ -e "$ACTIVE_JSON" || -L "$ACTIVE_JSON" ]]; then
-  if [[ -L "$ACTIVE_JSON" || ! -f "$ACTIVE_JSON" ]]; then
-    echo "error: invalid combo state at ${ACTIVE_JSON} (expected regular file)" >&2
-    exit 2
-  fi
-  PARSED_COMBO="$(python3 - "$ACTIVE_JSON" "$BASE" <<'PY'
-import json, pathlib, re, shlex, sys
-d = json.load(open(sys.argv[1], encoding="utf-8"))
-base = pathlib.Path(sys.argv[2])
-if not isinstance(d, dict) or d.get("schema_version") != 1:
-    raise SystemExit("error: invalid active.json schema_version")
-rv, ruv = str(d.get("runtime_version", "")), str(d.get("rules_version", ""))
-rt, ru = str(d.get("runtime_dir", "")), str(d.get("rules_dir", ""))
-ok = lambda v: bool(re.fullmatch(r"[A-Za-z0-9._+-]+", v)) and ".." not in v and v[0] not in ".-"
-if not (ok(rv) and ok(ruv) and rt == f"runtime/releases/{rv}" and ru == f"rules/releases/{ruv}"):
-    raise SystemExit("error: invalid active.json runtime/rules coordinates")
-def reject_symlink_chain(root, rel_parts, label):
-    cur = root
-    if cur.is_symlink():
-        raise SystemExit(f"error: active.json {label} base must not be symlink: {cur}")
-    for part in rel_parts:
-        cur = cur / part
-        if cur.is_symlink():
-            raise SystemExit(f"error: active.json {label} path must not contain symlink: {cur}")
-    return cur
-rt_path = reject_symlink_chain(base, ("runtime", "releases", rv, "bin", "xzhi-launcher"), "runtime")
-ru_path = reject_symlink_chain(base, ("rules", "releases", ruv), "rules")
-if not rt_path.is_file():
-    raise SystemExit(f"error: active.json runtime launcher missing at {rt_path}")
-if not ru_path.is_dir():
-    raise SystemExit(f"error: active.json rules dir missing at {ru_path}")
-print(f"COMBO_RT={shlex.quote(str(base / rt))}")
-print(f"COMBO_RULES={shlex.quote(str(ru_path))}")
+exec python3 - "$BASE" "$@" <<'PY'
+import errno, json, os, pathlib, re, stat, sys
+
+base_raw = sys.argv[1]
+argv = sys.argv[2:]
+env = dict(os.environ)
+
+WIN_RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", re.IGNORECASE)
+
+def valid_version(v) -> bool:
+    return (
+        type(v) is str
+        and 1 <= len(v) <= 64
+        and bool(re.fullmatch(r"[A-Za-z0-9._+-]+", v))
+        and ".." not in v
+        and v[0] not in ".-"
+        and v[-1] != "."
+        and WIN_RESERVED.match(v) is None
+    )
+
+def open_dir_from_root(path_str: str, label: str):
+    if not path_str or "\x00" in path_str:
+        raise SystemExit(f"error: invalid {label} path")
+    p = pathlib.Path(path_str)
+    if not p.is_absolute():
+        raise SystemExit(f"error: {label} path must be absolute: {path_str}")
+    parts = [seg for seg in p.parts[1:] if seg]
+    if any(seg in (".", "..") for seg in parts):
+        raise SystemExit(f"error: {label} path contains traversal segment: {path_str}")
+    cur = pathlib.Path("/")
+    for seg in parts:
+        cur = cur / seg
+        try:
+            st = os.lstat(cur)
+        except OSError as e:
+            raise SystemExit(f"error: {label} path missing or inaccessible at {cur}: {e}")
+        if stat.S_ISLNK(st.st_mode):
+            raise SystemExit(f"error: {label} path must not contain symlink at {cur}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"error: {label} path component is not a directory at {cur}")
+    try:
+        fd = os.open(str(cur), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise SystemExit(f"error: {label} path rejected at {cur}: {e}")
+    if os.path.realpath(str(cur)) != str(cur):
+        os.close(fd)
+        raise SystemExit(f"error: {label} path contains symlink in ancestor chain: {cur}")
+    return fd, cur
+
+def open_subdir_chain(root_fd: int, root_path: pathlib.Path, parts, label: str):
+    fd = os.dup(root_fd)
+    cur = root_path
+    try:
+        for seg in parts:
+            cur = cur / seg
+            nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd, cur
+    except OSError as e:
+        os.close(fd)
+        raise SystemExit(f"error: active.json {label} path rejected at {cur}: {e}")
+
+def read_regular_file_at(dir_fd: int, name: str, max_bytes: int = 1 << 20):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            raise SystemExit(f"error: invalid combo state at {name} (expected bounded regular file)")
+        chunks = []
+        total = 0
+        while True:
+            b = os.read(fd, 65536)
+            if not b:
+                break
+            total += len(b)
+            if total > max_bytes:
+                raise SystemExit(f"error: combo state {name} exceeds max size")
+            chunks.append(b)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+# Decide whether default rules injection is needed BEFORE touching rules dir on disk.
+need_default_rules = True
+if "XZHI_RULES_CURRENT" in env or "XZHI_RULES_PACK" in env:
+    need_default_rules = False
+elif argv and argv[0] == "rules":
+    need_default_rules = False
+elif argv and argv[0] in ("setup", "sync"):
+    for a in argv[1:]:
+        if a == "--":
+            break
+        if a in ("--uninstall", "-uninstall", "--uninstall=true", "-uninstall=true"):
+            need_default_rules = False
+            break
+if need_default_rules:
+    for a in argv:
+        if a == "--":
+            break
+        if a in ("--rules-pack", "-rules-pack") or a.startswith("--rules-pack=") or a.startswith("-rules-pack="):
+            need_default_rules = False
+            break
+
+rt_override = env.get("XZHI_RUNTIME_CURRENT", "")
+if rt_override:
+    launcher = pathlib.Path(rt_override) / "bin" / "xzhi-launcher"
+    if not (launcher.is_file() and os.access(launcher, os.X_OK)):
+        raise SystemExit(f"error: xzhi-launcher not found at {launcher}; run bash scripts/install.sh or check XZHI_RUNTIME_CURRENT")
+    os.execve(str(launcher), [str(launcher), *argv], env)
+
+base_fd, base_path = open_dir_from_root(base_raw, "base")
+try:
+    active_bytes = None
+    try:
+        active_bytes = read_regular_file_at(base_fd, "active.json")
+    except OSError as e:
+        if e.errno != errno.ENOENT:
+            raise SystemExit(f"error: invalid combo state at {base_path / 'active.json'}: {e}")
+
+    if active_bytes is not None:
+        try:
+            d = json.loads(active_bytes.decode("utf-8"))
+        except Exception as e:
+            raise SystemExit(f"error: invalid active.json JSON: {e}")
+        if not isinstance(d, dict) or type(d.get("schema_version")) is not int or d.get("schema_version") != 1:
+            raise SystemExit("error: invalid active.json schema_version")
+        rv, ruv = d.get("runtime_version"), d.get("rules_version")
+        rt, ru = d.get("runtime_dir"), d.get("rules_dir")
+        if not (
+            valid_version(rv)
+            and valid_version(ruv)
+            and type(rt) is str
+            and type(ru) is str
+            and rt == f"runtime/releases/{rv}"
+            and ru == f"rules/releases/{ruv}"
+        ):
+            raise SystemExit("error: invalid active.json runtime/rules coordinates")
+
+        bin_fd, bin_path = open_subdir_chain(base_fd, base_path, ("runtime", "releases", rv, "bin"), "runtime")
+        try:
+            try:
+                lfd = os.open("xzhi-launcher", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=bin_fd)
+            except OSError as e:
+                raise SystemExit(f"error: active.json runtime launcher rejected at {bin_path / 'xzhi-launcher'}: {e}")
+            try:
+                lst = os.fstat(lfd)
+                launcher_path = bin_path / "xzhi-launcher"
+                if not stat.S_ISREG(lst.st_mode) or not os.access(launcher_path, os.X_OK):
+                    raise SystemExit(f"error: active.json runtime launcher not executable regular file at {launcher_path}")
+                if need_default_rules:
+                    ru_fd, ru_path = open_subdir_chain(base_fd, base_path, ("rules", "releases", ruv), "rules")
+                    os.close(ru_fd)
+                    env["XZHI_RULES_PACK"] = str(ru_path)
+                chk_st = os.lstat(launcher_path)
+                if (chk_st.st_dev, chk_st.st_ino) != (lst.st_dev, lst.st_ino):
+                    raise SystemExit(f"error: launcher identity changed during launch at {launcher_path}")
+                os.execve(str(launcher_path), [str(launcher_path), *argv], env)
+            finally:
+                os.close(lfd)
+        finally:
+            os.close(bin_fd)
+    else:
+        # Legacy pointer fallback (e.g. 0.3.8 without active.json).
+        launcher_path = base_path / "runtime" / "current" / "bin" / "xzhi-launcher"
+        if not (launcher_path.is_file() and os.access(launcher_path, os.X_OK)):
+            raise SystemExit(f"error: xzhi-launcher not found at {launcher_path}; run bash scripts/install.sh or set XZHI_RUNTIME_CURRENT")
+        if need_default_rules and (base_path / "rules" / "current").exists():
+            env["XZHI_RULES_CURRENT"] = str(base_path / "rules" / "current")
+        os.execve(str(launcher_path), [str(launcher_path), *argv], env)
+finally:
+    os.close(base_fd)
 PY
-)"
-  eval "$PARSED_COMBO"
-fi
-RT_CURRENT="${XZHI_RUNTIME_CURRENT:-${COMBO_RT:-${BASE}/runtime/current}}"
-LAUNCHER="${RT_CURRENT}/bin/xzhi-launcher"
-if [[ ! -x "$LAUNCHER" ]]; then
-  echo "error: xzhi-launcher not found at ${LAUNCHER}; run bash scripts/install.sh or set XZHI_RUNTIME_CURRENT" >&2
-  exit 1
-fi
-USE_DEFAULT_RULES=1
-if [[ $# -gt 0 && "$1" == "rules" ]]; then
-  USE_DEFAULT_RULES=0
-elif [[ $# -gt 0 && ( "$1" == "setup" || "$1" == "sync" ) ]]; then
-  for arg in "${@:2}"; do
-    [[ "$arg" == "--" ]] && break
-    case "$arg" in
-      --uninstall|-uninstall|--uninstall=true|-uninstall=true) USE_DEFAULT_RULES=0 ;;
-    esac
-  done
-fi
-if [[ "$USE_DEFAULT_RULES" -eq 1 ]]; then
-  for arg in "$@"; do
-    [[ "$arg" == "--" ]] && break
-    case "$arg" in
-      --rules-pack|-rules-pack|--rules-pack=*|-rules-pack=*) USE_DEFAULT_RULES=0 ;;
-    esac
-  done
-fi
-if [[ "$USE_DEFAULT_RULES" -eq 1 && -z "${XZHI_RULES_CURRENT+x}" && -z "${XZHI_RULES_PACK+x}" ]]; then
-  if [[ -n "$COMBO_RULES" ]]; then
-    export XZHI_RULES_PACK="$COMBO_RULES"
-  elif [[ -e "${BASE}/rules/current" ]]; then
-    export XZHI_RULES_CURRENT="${BASE}/rules/current"
-  fi
-fi
-exec "$LAUNCHER" "$@"
 SHIM_BODY
   chmod 0755 "$SHIM_TMP"
-  mv -f "$SHIM_TMP" "$shim_path"
+}
+
+commit_unix_shim() {
+  local base_dir="$1"
+  SHIM_ATTEMPTED=1
+  replace_file_atomic "$SHIM_TMP" "${base_dir}/bin/xzhi"
   SHIM_TMP=""
 }
 
 if [[ "$MODE" == "check" ]]; then
-  python3 - "$BASE" "$VER" "$RULES_VER" "$PIN_RT_SHA" "$PIN_RULES_SHA" "$COMPAT_MANIFEST" <<'PY'
-import json, os, pathlib, re, shlex, sys
-base = pathlib.Path(sys.argv[1])
-target_rt, target_ru, pin_rt, pin_ru, cm_path = sys.argv[2:]
-active = base / "active.json"
+  assert_no_symlink_ancestors "$BASE" 0
+  python3 - "$BASE" "$VER" "$RULES_VER" "$PIN_RT_SHA" "$PIN_RULES_SHA" "$COMPAT_MANIFEST" "$OFFLINE_DIR" "${XZHI_RUNTIME_URL:-}" "${XZHI_RULES_URL:-}" <<'PY'
+import errno, json, os, pathlib, re, shlex, stat, sys
+base_raw = sys.argv[1]
+target_rt, target_ru, pin_rt, pin_ru, cm_path, offline_dir, explicit_rt_url, explicit_ru_url = sys.argv[2:]
+base = pathlib.Path(base_raw)
+if not base.is_absolute():
+    base = pathlib.Path.cwd() / base
 
+WIN_RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", re.IGNORECASE)
 def valid_ver(v):
-    return bool(v) and bool(re.fullmatch(r"[A-Za-z0-9._+-]+", v)) and ".." not in v and v[0] not in ".-"
+    return (
+        type(v) is str
+        and 1 <= len(v) <= 64
+        and bool(re.fullmatch(r"[A-Za-z0-9._+-]+", v))
+        and ".." not in v
+        and v[0] not in ".-"
+        and v[-1] != "."
+        and WIN_RESERVED.match(v) is None
+    )
 
 def parse_ver_tuple(v):
     core = re.split(r"[-+]", v.lstrip("v"))[0]
@@ -414,35 +638,63 @@ cur_mode = "none"
 prev_rt = ""
 prev_ru = ""
 
-if active.exists() or active.is_symlink():
-    if active.is_symlink() or not active.is_file():
-        raise SystemExit(f"error: invalid combo state at {active} (expected regular file)")
-    d = json.loads(active.read_text(encoding="utf-8"))
-    if not isinstance(d, dict) or d.get("schema_version") != 1:
-        raise SystemExit(f"error: invalid active.json schema_version at {active}")
-    rv, ruv = str(d.get("runtime_version", "")), str(d.get("rules_version", ""))
-    rd, rud = str(d.get("runtime_dir", "")), str(d.get("rules_dir", ""))
-    if not (valid_ver(rv) and valid_ver(ruv) and rd == f"runtime/releases/{rv}" and rud == f"rules/releases/{ruv}"):
-        raise SystemExit(f"error: invalid active.json coordinates at {active}")
-    cur_rt, cur_ru, cur_mode = rv, ruv, "combo"
-    prev = d.get("previous")
-    if isinstance(prev, dict):
-        prv, pruv = str(prev.get("runtime_version", "")), str(prev.get("rules_version", ""))
-        if valid_ver(prv) and valid_ver(pruv):
-            prev_rt, prev_ru = prv, pruv
-else:
-    rt_link = base / "runtime" / "current"
-    ru_link = base / "rules" / "current"
-    if rt_link.is_symlink():
-        tgt = os.readlink(rt_link)
-        if tgt.startswith("releases/"):
-            cur_rt = tgt.removeprefix("releases/")
-    if ru_link.is_symlink():
-        tgt = os.readlink(ru_link)
-        if tgt.startswith("releases/"):
-            cur_ru = tgt.removeprefix("releases/")
-    if cur_rt or cur_ru:
-        cur_mode = "legacy"
+if base.exists():
+    cur = pathlib.Path("/")
+    for seg in [s for s in base.parts[1:] if s]:
+        cur = cur / seg
+        st = os.lstat(cur)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"error: base path must not contain symlink at {cur}")
+    base_fd = os.open(str(cur), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.path.realpath(str(cur)) != str(cur):
+            raise SystemExit(f"error: base path contains symlink in ancestor chain: {cur}")
+        active_data = None
+        try:
+            afd = os.open("active.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=base_fd)
+            try:
+                st = os.fstat(afd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > (1 << 20):
+                    raise SystemExit(f"error: invalid combo state at {base / 'active.json'} (expected bounded regular file)")
+                active_data = os.read(afd, (1 << 20) + 1)
+                if len(active_data) > (1 << 20):
+                    raise SystemExit(f"error: combo state too large at {base / 'active.json'}")
+            finally:
+                os.close(afd)
+        except OSError as e:
+            if e.errno != errno.ENOENT:
+                raise SystemExit(f"error: invalid combo state at {base / 'active.json'}: {e}")
+    finally:
+        os.close(base_fd)
+
+    if active_data is not None:
+        d = json.loads(active_data.decode("utf-8"))
+        if not isinstance(d, dict) or type(d.get("schema_version")) is not int or d.get("schema_version") != 1:
+            raise SystemExit(f"error: invalid active.json schema_version at {base / 'active.json'}")
+        rv, ruv = d.get("runtime_version"), d.get("rules_version")
+        rd, rud = d.get("runtime_dir"), d.get("rules_dir")
+        if not (valid_ver(rv) and valid_ver(ruv) and type(rd) is str and type(rud) is str and rd == f"runtime/releases/{rv}" and rud == f"rules/releases/{ruv}"):
+            raise SystemExit(f"error: invalid active.json coordinates at {base / 'active.json'}")
+        cur_rt, cur_ru, cur_mode = rv, ruv, "combo"
+        prev = d.get("previous")
+        if isinstance(prev, dict):
+            prv, pruv = prev.get("runtime_version"), prev.get("rules_version")
+            prd, prud = prev.get("runtime_dir"), prev.get("rules_dir")
+            if valid_ver(prv) and valid_ver(pruv) and type(prd) is str and type(prud) is str and prd == f"runtime/releases/{prv}" and prud == f"rules/releases/{pruv}":
+                prev_rt, prev_ru = prv, pruv
+    else:
+        rt_link = base / "runtime" / "current"
+        ru_link = base / "rules" / "current"
+        if rt_link.is_symlink():
+            tgt = os.readlink(rt_link)
+            if tgt.startswith("releases/"):
+                cur_rt = tgt.removeprefix("releases/")
+        if ru_link.is_symlink():
+            tgt = os.readlink(ru_link)
+            if tgt.startswith("releases/"):
+                cur_ru = tgt.removeprefix("releases/")
+        if cur_rt or cur_ru:
+            cur_mode = "legacy"
 
 print("mode: check (read-only)")
 print(f"base: {base}")
@@ -465,9 +717,14 @@ else:
     cmd_parts = []
     if cm_path:
         cmd_parts.append(f"XZHI_COMPAT_MANIFEST={shlex.quote(cm_path)}")
-    else:
-        cmd_parts.append(f"XZHI_VERSION={shlex.quote(target_rt)}")
-        cmd_parts.append(f"XZHI_RULES_VERSION={shlex.quote(target_ru)}")
+    cmd_parts.append(f"XZHI_VERSION={shlex.quote(target_rt)}")
+    cmd_parts.append(f"XZHI_RULES_VERSION={shlex.quote(target_ru)}")
+    if offline_dir:
+        cmd_parts.append(f"XZHI_OFFLINE_DIR={shlex.quote(offline_dir)}")
+    if explicit_rt_url:
+        cmd_parts.append(f"XZHI_RUNTIME_URL={shlex.quote(explicit_rt_url)}")
+    if explicit_ru_url:
+        cmd_parts.append(f"XZHI_RULES_URL={shlex.quote(explicit_ru_url)}")
     if str(base) != os.path.expanduser("~/opt/xzhi"):
         cmd_parts.append(f"XZHI_BASE={shlex.quote(str(base))}")
     cmd_parts.append("bash scripts/install.sh")
@@ -477,14 +734,7 @@ PY
 fi
 
 if [[ "$MODE" == "rollback" ]]; then
-  if [[ -L "$BASE" ]]; then
-    echo "error: base directory must not be a symlink: ${BASE}" >&2
-    exit 2
-  fi
-  if [[ ! -d "$BASE" ]]; then
-    echo "error: install base not found: ${BASE}" >&2
-    exit 2
-  fi
+  assert_no_symlink_ancestors "$BASE" 1
   if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     echo "error: another install/activation holds ${LOCK_DIR}" >&2
     exit 2
@@ -493,88 +743,149 @@ if [[ "$MODE" == "rollback" ]]; then
   LOCK_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
   printf '%s\n' "$LOCK_TOKEN" > "${LOCK_DIR}/token"
 
-  if [[ ! -e "$ACTIVE_FILE" && ! -L "$ACTIVE_FILE" ]]; then
-    echo "error: ${ACTIVE_FILE} not found; combo rollback requires active.json" >&2
-    exit 2
-  fi
-  if [[ -L "$ACTIVE_FILE" || ! -f "$ACTIVE_FILE" ]]; then
-    echo "error: unsupported combo state at ${ACTIVE_FILE} (expected regular file)" >&2
-    exit 2
-  fi
+  PARSED_RB="$(python3 - "$BASE" <<'PY'
+import errno, json, os, pathlib, re, shlex, stat, sys
+base = pathlib.Path(sys.argv[1])
+if not base.is_absolute():
+    base = pathlib.Path.cwd() / base
 
-  PARSED_RB="$(python3 - "$ACTIVE_FILE" "$BASE" <<'PY'
-import json, pathlib, re, shlex, sys
-active_path = pathlib.Path(sys.argv[1])
-base = pathlib.Path(sys.argv[2])
-d = json.loads(active_path.read_text(encoding="utf-8"))
-if not isinstance(d, dict) or d.get("schema_version") != 1:
-    raise SystemExit("error: invalid active.json schema_version")
-ok = lambda v: bool(v) and bool(re.fullmatch(r"[A-Za-z0-9._+-]+", v)) and ".." not in v and v[0] not in ".-"
+WIN_RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", re.IGNORECASE)
+def valid_ver(v):
+    return (
+        type(v) is str
+        and 1 <= len(v) <= 64
+        and bool(re.fullmatch(r"[A-Za-z0-9._+-]+", v))
+        and ".." not in v
+        and v[0] not in ".-"
+        and v[-1] != "."
+        and WIN_RESERVED.match(v) is None
+    )
+
 def parse_entry(e, label):
     if not isinstance(e, dict):
         raise SystemExit(f"error: missing or invalid {label} entry in active.json")
-    rv, ruv = str(e.get("runtime_version", "")), str(e.get("rules_version", ""))
-    rd, rud = str(e.get("runtime_dir", "")), str(e.get("rules_dir", ""))
-    if not (ok(rv) and ok(ruv) and rd == f"runtime/releases/{rv}" and rud == f"rules/releases/{ruv}"):
+    rv, ruv = e.get("runtime_version"), e.get("rules_version")
+    rd, rud = e.get("runtime_dir"), e.get("rules_dir")
+    if not (valid_ver(rv) and valid_ver(ruv) and type(rd) is str and type(rud) is str and rd == f"runtime/releases/{rv}" and rud == f"rules/releases/{ruv}"):
         raise SystemExit(f"error: invalid {label} coordinates in active.json")
     return rv, ruv, rd, rud
 
-cur_rv, cur_ruv, cur_rd, cur_rud = parse_entry(d, "current")
-if "previous" not in d or d["previous"] is None:
-    raise SystemExit("error: no previous combo recorded in active.json; nothing to rollback")
-prev_rv, prev_ruv, prev_rd, prev_rud = parse_entry(d["previous"], "previous")
-if prev_rd == cur_rd and prev_rud == cur_rud:
-    raise SystemExit("error: active.json previous matches current; nothing to rollback")
+def open_dir_from_root(p: pathlib.Path, label: str):
+    cur = pathlib.Path("/")
+    for seg in [s for s in p.parts[1:] if s]:
+        cur = cur / seg
+        try:
+            st = os.lstat(cur)
+        except OSError as e:
+            raise SystemExit(f"error: rollback {label} path missing or inaccessible at {cur}: {e}")
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f"error: rollback {label} path must not contain symlink at {cur}")
+    try:
+        fd = os.open(str(cur), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise SystemExit(f"error: rollback {label} path rejected at {cur}: {e}")
+    if os.path.realpath(str(cur)) != str(cur):
+        os.close(fd)
+        raise SystemExit(f"error: rollback {label} path contains symlink in ancestor chain: {cur}")
+    return fd
 
-def reject_symlink_chain(root, rel_parts, label):
-    cur = root
-    if cur.is_symlink():
-        raise SystemExit(f"error: rollback {label} base must not be symlink: {cur}")
-    for part in rel_parts:
-        cur = cur / part
-        if cur.is_symlink():
-            raise SystemExit(f"error: rollback {label} path must not contain symlink: {cur}")
-    return cur
+def open_subdir_chain(root_fd: int, root_path: pathlib.Path, parts, label: str):
+    fd = os.dup(root_fd)
+    cur = root_path
+    try:
+        for seg in parts:
+            cur = cur / seg
+            nxt = os.open(seg, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        return fd, cur
+    except OSError as e:
+        os.close(fd)
+        raise SystemExit(f"error: rollback {label} path must not contain symlink or be missing at {cur}: {e}")
 
-prev_launcher = reject_symlink_chain(base, ("runtime", "releases", prev_rv, "bin", "xzhi-launcher"), "runtime")
-prev_xzhi = reject_symlink_chain(base, ("runtime", "releases", prev_rv, "bin", "xzhi"), "runtime")
-prev_manifest = reject_symlink_chain(base, ("runtime", "releases", prev_rv, "manifest.json"), "runtime")
-prev_rules = reject_symlink_chain(base, ("rules", "releases", prev_ruv), "rules")
-prev_rules_manifest = reject_symlink_chain(base, ("rules", "releases", prev_ruv, "rules-manifest.json"), "rules")
+def verify_regular_at(dir_fd: int, dir_path: pathlib.Path, name: str, label: str):
+    try:
+        ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError as e:
+        raise SystemExit(f"error: rollback {label} missing or symlink at {dir_path / name}: {e}")
+    try:
+        st = os.fstat(ffd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"error: rollback {label} must be regular file at {dir_path / name}")
+    finally:
+        os.close(ffd)
 
-if not prev_launcher.is_file():
-    raise SystemExit(f"error: previous runtime launcher missing at {prev_launcher}")
-if not prev_xzhi.is_file():
-    raise SystemExit(f"error: previous runtime binary missing at {prev_xzhi}")
-if not prev_manifest.is_file():
-    raise SystemExit(f"error: previous runtime manifest missing at {prev_manifest}")
-if not prev_rules.is_dir() or not prev_rules_manifest.is_file():
-    raise SystemExit(f"error: previous rules pack incomplete at {prev_rules}")
+base_fd = open_dir_from_root(base, "base")
+try:
+    try:
+        afd = os.open("active.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=base_fd)
+    except OSError as e:
+        if e.errno == errno.ENOENT:
+            raise SystemExit(f"error: {base / 'active.json'} not found; combo rollback requires active.json")
+        raise SystemExit(f"error: unsupported combo state at {base / 'active.json'}: {e}")
+    try:
+        st = os.fstat(afd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > (1 << 20):
+            raise SystemExit(f"error: unsupported combo state at {base / 'active.json'} (expected bounded regular file)")
+        active_bytes = os.read(afd, (1 << 20) + 1)
+        if len(active_bytes) > (1 << 20):
+            raise SystemExit(f"error: active.json exceeds size limit")
+    finally:
+        os.close(afd)
 
-for k, v in (
-    ("RB_CUR_RT_VER", cur_rv),
-    ("RB_CUR_RULES_VER", cur_ruv),
-    ("RB_PREV_RT_VER", prev_rv),
-    ("RB_PREV_RULES_VER", prev_ruv),
-    ("RB_PREV_RT_DIR", str(base / prev_rd)),
-):
-    print(f"{k}={shlex.quote(v)}")
+    d = json.loads(active_bytes.decode("utf-8"))
+    if not isinstance(d, dict) or type(d.get("schema_version")) is not int or d.get("schema_version") != 1:
+        raise SystemExit("error: invalid active.json schema_version")
+    cur_rv, cur_ruv, cur_rd, cur_rud = parse_entry(d, "current")
+    if "previous" not in d or d["previous"] is None:
+        raise SystemExit("error: no previous combo recorded in active.json; nothing to rollback")
+    prev_rv, prev_ruv, prev_rd, prev_rud = parse_entry(d["previous"], "previous")
+    if prev_rd == cur_rd and prev_rud == cur_rud:
+        raise SystemExit("error: active.json previous matches current; nothing to rollback")
+
+    rt_fd, rt_path = open_subdir_chain(base_fd, base, ("runtime", "releases", prev_rv), "runtime")
+    try:
+        verify_regular_at(rt_fd, rt_path, "manifest.json", "runtime manifest")
+        bin_fd, bin_path = open_subdir_chain(rt_fd, rt_path, ("bin",), "runtime bin")
+        try:
+            verify_regular_at(bin_fd, bin_path, "xzhi-launcher", "runtime launcher")
+            verify_regular_at(bin_fd, bin_path, "xzhi", "runtime binary")
+        finally:
+            os.close(bin_fd)
+    finally:
+        os.close(rt_fd)
+
+    ru_fd, ru_path = open_subdir_chain(base_fd, base, ("rules", "releases", prev_ruv), "rules")
+    try:
+        verify_regular_at(ru_fd, ru_path, "rules-manifest.json", "rules manifest")
+    finally:
+        os.close(ru_fd)
+
+    for k, v in (
+        ("RB_CUR_RT_VER", cur_rv),
+        ("RB_CUR_RULES_VER", cur_ruv),
+        ("RB_PREV_RT_VER", prev_rv),
+        ("RB_PREV_RULES_VER", prev_ruv),
+        ("RB_PREV_RT_DIR", str(base / prev_rd)),
+    ):
+        print(f"{k}={shlex.quote(v)}")
+finally:
+    os.close(base_fd)
 PY
 )"
   eval "$PARSED_RB"
 
   echo "[1/2] Verifying rollback target runtime (${RB_PREV_RT_VER}) and rules pack v${RB_PREV_RULES_VER}..."
-  assert_shim_safe "$BASE"
   RB_PREV_RT_REAL="$(cd "$RB_PREV_RT_DIR" && pwd -P)"
   verify_runtime_doctor "$RB_PREV_RT_REAL" "$RB_PREV_RT_VER"
 
   echo "[2/2] Switching active pointers to runtime (${RB_PREV_RT_VER}) and rules pack v${RB_PREV_RULES_VER}..."
-  HAD_PREV_ACTIVE_JSON=1
-  PREV_ACTIVE_BAK="$(mktemp "${BASE}/.active.json.bak.XXXXXX")"
-  cp -p "$ACTIVE_FILE" "$PREV_ACTIVE_BAK"
   if [[ -L "${BASE}/runtime/current" ]]; then
     HAD_PREV_CURRENT=1
     PREV_CURRENT="$(readlink "${BASE}/runtime/current")"
+  elif [[ -e "${BASE}/runtime/current" ]]; then
+    echo "error: unsupported runtime state at ${BASE}/runtime/current (expected symlink)" >&2
+    exit 2
   fi
   RULES_CUR_LINK="${BASE}/rules/current"
   RULES_PREV_FILE="${BASE}/rules/.previous"
@@ -593,9 +904,15 @@ PY
     echo "error: unsupported rules state at ${RULES_PREV_FILE} (expected regular file)" >&2
     exit 2
   fi
+  HAD_PREV_ACTIVE_JSON=1
+  PREV_ACTIVE_BAK="$(mktemp "${BASE}/.active.json.bak.XXXXXX")"
+  cp -p "$ACTIVE_FILE" "$PREV_ACTIVE_BAK"
+
+  # Pre-stage shim before mutating any pointer so unwritable bin/ fails cleanly with zero state change.
+  stage_unix_shim "$BASE"
 
   RUNTIME_CUR_ATTEMPTED=1
-  ln -sfn "releases/${RB_PREV_RT_VER}" "${BASE}/runtime/current"
+  replace_symlink_atomic "releases/${RB_PREV_RT_VER}" "${BASE}/runtime/current"
   RULES_ATTEMPTED=1
   XZHI_INSTALL_LOCK_TOKEN="$LOCK_TOKEN" run_clean_launcher "${RB_PREV_RT_REAL}/bin/xzhi-launcher" rules switch \
     --root "${BASE}/rules" \
@@ -604,7 +921,7 @@ PY
 
   DL="$(mktemp -d "${TMPDIR:-/tmp}/xzhi-rb.XXXXXX")"
   if supports_combo_lock "$RB_PREV_RT_REAL" "${DL}/combo-probe"; then
-    ACTIVE_TMP="${BASE}/.active.json.tmp.$$"
+    ACTIVE_TMP="$(mktemp "${BASE}/.active.json.tmp.XXXXXX")"
     python3 - "$ACTIVE_TMP" "$RB_PREV_RT_VER" "$RB_PREV_RULES_VER" "$RB_CUR_RT_VER" "$RB_CUR_RULES_VER" <<'PY'
 import json, pathlib, sys
 out, rt_ver, ru_ver, old_rt, old_ru = sys.argv[1:]
@@ -624,19 +941,20 @@ combo = {
 pathlib.Path(out).write_text(json.dumps(combo, indent=2) + "\n", encoding="utf-8")
 PY
     ACTIVE_ATTEMPTED=1
-    mv -f "$ACTIVE_TMP" "$ACTIVE_FILE"
+    replace_file_atomic "$ACTIVE_TMP" "$ACTIVE_FILE"
     ACTIVE_TMP=""
   else
     ACTIVE_ATTEMPTED=1
     rm -f "$ACTIVE_FILE"
     echo "note: runtime ${RB_PREV_RT_VER} does not support combo-lock sync; using legacy pointer mode."
   fi
+  commit_unix_shim "$BASE"
   COMMITTED=1
-  write_unix_shim "$BASE"
   echo "Rollback complete! Active combo: runtime=${RB_PREV_RT_VER}, rules=${RB_PREV_RULES_VER}"
   exit 0
 fi
 
+assert_no_symlink_ancestors "$BASE" 0
 DL="$(mktemp -d "${TMPDIR:-/tmp}/xzhi-dl.XXXXXX")"
 
 if [[ -n "$OFFLINE_DIR" ]]; then
@@ -677,6 +995,7 @@ fi
 
 echo "[3/5] Staging runtime for ${VER}..."
 mkdir -p "${BASE}/runtime/releases" "${BASE}/rules"
+assert_no_symlink_ancestors "$BASE" 1
 STAGE_RT="$(mktemp -d "${BASE}/runtime/releases/.${VER}.staging.XXXXXX")"
 tar -xzf "${DL}/${RT_PKG}" -C "$STAGE_RT" --strip-components=1
 STAGE_REAL="$(cd "$STAGE_RT" && pwd -P)"
@@ -719,6 +1038,9 @@ fi
 if [[ -L "${BASE}/runtime/current" ]]; then
   HAD_PREV_CURRENT=1
   PREV_CURRENT="$(readlink "${BASE}/runtime/current")"
+elif [[ -e "${BASE}/runtime/current" ]]; then
+  echo "error: unsupported runtime state at ${BASE}/runtime/current (expected symlink)" >&2
+  exit 2
 fi
 RULES_CUR_LINK="${BASE}/rules/current"
 RULES_PREV_FILE="${BASE}/rules/.previous"
@@ -737,8 +1059,11 @@ elif [[ -e "$RULES_PREV_FILE" || -L "$RULES_PREV_FILE" ]]; then
   echo "error: unsupported rules state at ${RULES_PREV_FILE} (expected regular file)" >&2
   exit 2
 fi
+# Pre-stage shim before mutating any pointer so unwritable bin/ fails cleanly with zero state change.
+stage_unix_shim "$BASE"
 if [[ -d "$RT_DIR" ]]; then
-  BAK_RT="${BASE}/runtime/releases/.${VER}.bak.$$"
+  BAK_RT_DIR="$(mktemp -d "${BASE}/runtime/releases/.${VER}.bak.XXXXXX")"
+  BAK_RT="${BAK_RT_DIR}/release"
   mv "$RT_DIR" "$BAK_RT"
 fi
 mv "$STAGE_RT" "$RT_DIR"
@@ -746,7 +1071,8 @@ MOVED_NEW=1
 STAGE_RT=""
 RT_REAL="$(cd "$RT_DIR" && pwd -P)"
 rewrite_manifest "${RT_DIR}/manifest.json" "$RT_REAL"
-ln -sfn "releases/${VER}" "${BASE}/runtime/current"
+RUNTIME_CUR_ATTEMPTED=1
+replace_symlink_atomic "releases/${VER}" "${BASE}/runtime/current"
 RULES_ATTEMPTED=1
 XZHI_INSTALL_LOCK_TOKEN="$LOCK_TOKEN" run_clean_launcher "${RT_REAL}/bin/xzhi-launcher" rules switch \
   --root "${BASE}/rules" \
@@ -754,7 +1080,7 @@ XZHI_INSTALL_LOCK_TOKEN="$LOCK_TOKEN" run_clean_launcher "${RT_REAL}/bin/xzhi-la
   --json >/dev/null
 # Only enable combo mode when the installed runtime enforces the combo-lock protocol.
 if supports_combo_lock "$RT_REAL" "${DL}/combo-probe"; then
-  ACTIVE_TMP="${BASE}/.active.json.tmp.$$"
+  ACTIVE_TMP="$(mktemp "${BASE}/.active.json.tmp.XXXXXX")"
   python3 - "$ACTIVE_TMP" "$VER" "$RULES_VER" "$PREV_ACTIVE_BAK" "$PREV_CURRENT" "$PREV_RULES_CUR" <<'PY'
 import json, pathlib, re, sys
 out, rt_ver, ru_ver, prev_bak, prev_rt_link, prev_ru_link = sys.argv[1:]
@@ -765,19 +1091,29 @@ combo = {
     "runtime_dir": f"runtime/releases/{rt_ver}",
     "rules_dir": f"rules/releases/{ru_ver}",
 }
+WIN_RESERVED = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\.|$)", re.IGNORECASE)
+def valid_ver(v):
+    return (
+        type(v) is str
+        and 1 <= len(v) <= 64
+        and bool(re.fullmatch(r"[A-Za-z0-9._+-]+", v))
+        and ".." not in v
+        and v[0] not in ".-"
+        and v[-1] != "."
+        and WIN_RESERVED.match(v) is None
+    )
 def valid_entry(e):
     if not isinstance(e, dict):
         return None
-    rv, ruv = str(e.get("runtime_version", "")), str(e.get("rules_version", ""))
-    rd, rud = str(e.get("runtime_dir", "")), str(e.get("rules_dir", ""))
-    ok = lambda v: bool(re.fullmatch(r"[A-Za-z0-9._+-]+", v)) and ".." not in v and v[0] not in ".-"
-    if not (ok(rv) and ok(ruv) and rd == f"runtime/releases/{rv}" and rud == f"rules/releases/{ruv}"):
+    rv, ruv = e.get("runtime_version"), e.get("rules_version")
+    rd, rud = e.get("runtime_dir"), e.get("rules_dir")
+    if not (valid_ver(rv) and valid_ver(ruv) and type(rd) is str and type(rud) is str and rd == f"runtime/releases/{rv}" and rud == f"rules/releases/{ruv}"):
         return None
     return {"runtime_version": rv, "rules_version": ruv, "runtime_dir": rd, "rules_dir": rud}
 prev = None
 if prev_bak and pathlib.Path(prev_bak).is_file():
     old = json.loads(pathlib.Path(prev_bak).read_text(encoding="utf-8"))
-    old_entry = valid_entry(old)
+    old_entry = valid_entry(old) if (isinstance(old, dict) and type(old.get("schema_version")) is int and old.get("schema_version") == 1) else None
     if old_entry:
         if old_entry["runtime_dir"] != combo["runtime_dir"] or old_entry["rules_dir"] != combo["rules_dir"]:
             prev = old_entry
@@ -797,7 +1133,7 @@ if prev and (prev["runtime_dir"] != combo["runtime_dir"] or prev["rules_dir"] !=
 pathlib.Path(out).write_text(json.dumps(combo, indent=2) + "\n", encoding="utf-8")
 PY
   ACTIVE_ATTEMPTED=1
-  mv -f "$ACTIVE_TMP" "$ACTIVE_FILE"
+  replace_file_atomic "$ACTIVE_TMP" "$ACTIVE_FILE"
   ACTIVE_TMP=""
 else
   if [[ "$HAD_PREV_ACTIVE_JSON" -eq 1 ]]; then
@@ -806,18 +1142,33 @@ else
   fi
   echo "note: runtime ${VER} does not support combo-lock sync; using legacy pointer mode."
 fi
+commit_unix_shim "$BASE"
 COMMITTED=1
-write_unix_shim "$BASE"
 
 cat <<EOF
 
 Done! Add this line to your ~/.zshrc or ~/.bashrc (optional: export XZHI_HOME="${BASE}"):
 
   export PATH="${BASE}/bin:\$PATH"
+EOF
+if supports_setup_cmd "$RT_REAL"; then
+  cat <<EOF
 
 Next step (preview first, then apply):
   xzhi setup --repo /path/to/your-repo --dry-run
   xzhi setup --repo /path/to/your-repo --apply
+EOF
+else
+  cat <<EOF
+
+Next step (runtime ${VER} does not include 'xzhi setup'; verify runtime or use v${VER} setup script):
+  xzhi doctor
+  # Preview repository init directly with the installed CLI:
+  xzhi init --repo /path/to/your-repo --dry-run
+  # Or use scripts/setup.sh from tag v${VER} (matching runtime ${VER}).
+EOF
+fi
+cat <<EOF
 
 Upgrade preview / rollback:
   bash scripts/install.sh --check

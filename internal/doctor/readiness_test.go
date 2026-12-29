@@ -244,7 +244,7 @@ func TestReadinessExplainsMissingRepoInvalidRepoAndMissingSetup(t *testing.T) {
 		t.Fatalf("git init: %v %s", err, out)
 	}
 	rep = RunWithOptions(context.Background(), stubVersionRunner{}, Options{Repo: rawRepo, Stage: "pre-commit", EvidenceDir: t.TempDir()})
-	if got := rep.Readiness["git_hooks"]; got.Status != "NOT_READY" || got.Reason != "setup_not_applied" || !strings.Contains(got.NextStep, "xzhi setup --repo . --dry-run") {
+	if got := rep.Readiness["git_hooks"]; got.Status != "NOT_READY" || got.Reason != "setup_not_applied" || !strings.Contains(got.NextStep, "xzhi setup --repo "+rawRepo+" --dry-run") {
 		t.Fatalf("setup_not_applied readiness: %+v", got)
 	}
 	if got := rep.Readiness["codex"]; got.Status != "UNVERIFIED" || got.Reason != "setup_not_applied" || got.NextStep == "" {
@@ -252,13 +252,34 @@ func TestReadinessExplainsMissingRepoInvalidRepoAndMissingSetup(t *testing.T) {
 	}
 	assertNoSensitiveOrAutoTrust(t, rep, secret)
 
-	// 4. Corrupt setup state file reports setup_state_invalid.
-	if err := os.WriteFile(filepath.Join(rawRepo, setupcmd.StatePath), []byte("{bad"), 0o600); err != nil {
+	// 3b. Uninitialized repo with custom core.hooksPath reports custom_hooks_path_requires_manual_integration immediately (not setup_not_applied).
+	hooksRepo := t.TempDir()
+	if out, err := exec.Command("git", "init", "-q", hooksRepo).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", hooksRepo, "config", "core.hooksPath", ".githooks").CombinedOutput(); err != nil {
+		t.Fatalf("git config core.hooksPath: %v %s", err, out)
+	}
+	rep = RunWithOptions(context.Background(), stubVersionRunner{}, Options{Repo: hooksRepo, Stage: "pre-commit"})
+	if got := rep.Readiness["git_hooks"]; got.Reason != "custom_hooks_path_requires_manual_integration" || !strings.Contains(got.NextStep, "core.hooksPath") {
+		t.Fatalf("uninitialized custom hooksPath should surface directly: %+v", got)
+	}
+
+	// 4. Corrupt setup state file reports setup_state_invalid; oversized state reports setup_state_unreadable (not setup_not_applied).
+	stateFile := filepath.Join(rawRepo, setupcmd.StatePath)
+	if err := os.WriteFile(stateFile, []byte("{bad"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	rep = RunWithOptions(context.Background(), stubVersionRunner{}, Options{Repo: rawRepo, Stage: "pre-commit"})
 	if got := rep.Readiness["git_hooks"]; got.Reason != "setup_state_invalid" {
 		t.Fatalf("expected setup_state_invalid, got %+v", got)
+	}
+	if err := os.WriteFile(stateFile, make([]byte, architecture.MaxBytes+64), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep = RunWithOptions(context.Background(), stubVersionRunner{}, Options{Repo: rawRepo, Stage: "pre-commit"})
+	if got := rep.Readiness["git_hooks"]; got.Reason != "setup_state_unreadable" {
+		t.Fatalf("oversized setup state must not be reported as setup_not_applied: %+v", got)
 	}
 }
 
@@ -336,6 +357,47 @@ func TestReadinessSeparatesGitHooksAndArchitectureReasons(t *testing.T) {
 	}
 	if got := rep.Readiness["git_hooks"]; got.Reason != "blocked_by_architecture_check" {
 		t.Fatalf("expected blocked_by_architecture_check for git_hooks, got %+v", got)
+	}
+
+	// E. Drift in git_hooks: NextStep preserves target repo and NEVER chains --dry-run && --apply.
+	repo4, manifest4, rules4 := setupReadinessFixture(t, true)
+	if err := os.Remove(filepath.Join(repo4, ".git", "hooks", "pre-commit")); err != nil {
+		t.Fatal(err)
+	}
+	rep = RunWithOptions(context.Background(), stubVersionRunner{}, Options{
+		ManifestPath: manifest4,
+		Repo:         repo4,
+		Stage:        "pre-commit",
+		RulesPack:    rules4,
+		Version:      "0.4.0",
+	})
+	if got := rep.Readiness["git_hooks"]; got.Reason != "setup_drift_or_incomplete" || strings.Contains(got.NextStep, "&&") || !strings.Contains(got.NextStep, repo4) {
+		t.Fatalf("drift NextStep must name target repo and avoid && chaining: %+v", got)
+	}
+
+	// F. setup_snapshot_failed (e.g., symlink at managed hook path) must NOT guide user to reinstall runtime.
+	if runtime.GOOS != "windows" {
+		repo5, manifest5, rules5 := setupReadinessFixture(t, true)
+		hookPath := filepath.Join(repo5, ".git", "hooks", "pre-commit")
+		if err := os.Remove(hookPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/etc/hosts", hookPath); err != nil {
+			t.Fatal(err)
+		}
+		rep = RunWithOptions(context.Background(), stubVersionRunner{}, Options{
+			ManifestPath: manifest5,
+			Repo:         repo5,
+			Stage:        "pre-commit",
+			RulesPack:    rules5,
+			Version:      "0.4.0",
+		})
+		if got := rep.Readiness["git_hooks"]; got.Reason != "setup_snapshot_failed" || strings.Contains(got.NextStep, "install.sh") {
+			t.Fatalf("setup_snapshot_failed must report repo issue, not runtime reinstall: %+v", got)
+		}
+		if got := rep.Readiness["architecture"]; got.Reason != "blocked_by_setup_check" {
+			t.Fatalf("expected blocked_by_setup_check for architecture on snapshot error, got %+v", got)
+		}
 	}
 }
 
@@ -465,5 +527,21 @@ func TestReadinessHostEvidenceBranches(t *testing.T) {
 	})
 	if got := rep.Readiness["claude"]; got.Status != "READY" || got.Reason != "" || got.NextStep != "" {
 		t.Fatalf("expected claude READY, got %+v", got)
+	}
+
+	// Oversized host evidence must report host_evidence_unreadable (not host_evidence_missing).
+	if err := os.WriteFile(filepath.Join(evDir, "codex-"+runtime.GOOS+"-"+runtime.GOARCH+".json"), make([]byte, architecture.MaxBytes+64), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rep = RunWithOptions(context.Background(), stubVersionRunner{results: map[string]executil.Result{"claude": {ExitCode: 0, Stdout: []byte("2.0.0\n")}}}, Options{
+		ManifestPath: manifest,
+		Repo:         repo,
+		Stage:        "agent",
+		RulesPack:    rules,
+		Version:      "0.4.0",
+		EvidenceDir:  evDir,
+	})
+	if got := rep.Readiness["codex"]; got.Reason != "host_evidence_unreadable" {
+		t.Fatalf("oversized host evidence must report host_evidence_unreadable: %+v", got)
 	}
 }

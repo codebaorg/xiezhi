@@ -46,6 +46,10 @@ type Result struct {
 	Init          *initcmd.Result        `json:"init,omitempty"`
 	Sync          *synccmd.Result        `json:"sync,omitempty"`
 	Error         string                 `json:"error,omitempty"`
+
+	rawRepo  string // caller's --repo for Human() next-step commands
+	client   string // caller's --client for Human() next-step commands
+	archFlag string // caller's --architecture for Human() next-step commands
 }
 
 type State struct {
@@ -58,6 +62,37 @@ type State struct {
 	Hooks          map[string]string `json:"hooks"`
 	BindingSHA256  string            `json:"binding_sha256,omitempty"`
 	BindingOwned   bool              `json:"binding_owned,omitempty"`
+}
+
+func quoteCLIArg(s string) string {
+	if s == "" {
+		return "."
+	}
+	if strings.ContainsAny(s, " \t\n\r'\"`$;&|()<>*?[]!\\") {
+		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	}
+	return s
+}
+
+func (r Result) repoArg() string {
+	if r.rawRepo != "" {
+		return quoteCLIArg(r.rawRepo)
+	}
+	return "."
+}
+
+func (r Result) clientFlag() string {
+	if r.client != "" && r.client != "all" {
+		return " --client " + r.client
+	}
+	return ""
+}
+
+func (r Result) archFlagArg() string {
+	if r.archFlag != "" {
+		return " --architecture " + quoteCLIArg(r.archFlag)
+	}
+	return ""
 }
 
 func (r Result) JSON() []byte { b, _ := json.MarshalIndent(r, "", "  "); return append(b, '\n') }
@@ -88,45 +123,48 @@ func (r Result) Human() string {
 		b, _ := json.MarshalIndent(r.Candidate, "", "  ")
 		summary += "Architecture candidate (requires confirmation)\n" + string(b) + "\n"
 	}
+	repoArg := r.repoArg()
+	setupBase := "xzhi setup --repo " + repoArg + r.clientFlag()
 	if r.Error != "" {
-		summary += "Hint: " + errorHint(r.Error) + "\n"
+		summary += "Hint: " + errorHint(r.Error, repoArg, setupBase) + "\n"
 		return summary
 	}
 	switch r.Mode {
 	case "dry-run":
 		if r.Candidate != nil {
-			summary += "Next: 请先审阅上方架构候选绑定并保存为 <bindings.json>，再执行 xzhi setup --repo . --architecture <bindings.json> --apply（或省略 --architecture 仅先应用 Git hooks）\n"
+			summary += "Next: 请先审阅上方架构候选绑定并保存为 <bindings.json>，再执行 " + setupBase + " --architecture <bindings.json> --apply（或省略 --architecture 仅先应用 Git hooks）\n"
 		} else {
-			summary += "Next: 确认上述改动无误后执行 xzhi setup --repo . --apply\n"
+			summary += "Next: 确认上述改动无误后执行 " + setupBase + r.archFlagArg() + " --apply\n"
 		}
 	case "apply":
 		if r.Status == "ready" || r.Status == "incomplete" || r.Status == "ok" {
+			docCmd := "xzhi doctor --repo " + repoArg + " --stage pre-commit --strict"
 			if r.Candidate != nil {
-				summary += "Next: 运行 xzhi doctor --repo . --stage pre-commit --strict 验证首条检查已就绪；确认架构候选绑定后可执行 xzhi setup --repo . --architecture <bindings.json> --apply 补全架构检查\n"
+				summary += "Next: 运行 " + docCmd + " 验证首条检查已就绪；确认架构候选绑定后可执行 " + setupBase + " --architecture <bindings.json> --apply 补全架构检查\n"
 			} else {
-				summary += "Next: 运行 xzhi doctor --repo . --stage pre-commit --strict 验证首条检查已就绪\n"
+				summary += "Next: 运行 " + docCmd + " 验证首条检查已就绪\n"
 			}
 		}
 	}
 	return summary
 }
 
-func errorHint(code string) string {
+func errorHint(code, repoArg, setupBase string) string {
 	switch code {
 	case "custom_hooks_path_requires_manual_integration":
-		return "检测到自定义 git config core.hooksPath，请先核对并选择手工集成或取消该配置后再重试"
+		return "检测到目标仓库（" + repoArg + "）自定义 git config core.hooksPath，请先核对并选择手工集成或取消该配置后再重试"
 	case "existing_hook_conflict":
-		return ".git/hooks/ 存在非 xzhi 托管的钩子文件，请先备份或迁移后再执行 setup"
+		return "目标仓库（" + repoArg + "）的 .git/hooks/ 存在非 xzhi 托管的钩子文件，请先备份或迁移后再执行 setup"
 	case "shared_or_nonstandard_git_directory":
 		return "仅支持独立标准 Git 仓库目录（不支持 linked worktree 或非标准 .git 目录）"
 	case "setup_client_change_requires_uninstall":
-		return "切换 --client 前请先执行 xzhi setup --repo . --uninstall"
+		return "切换 --client 前请先执行 xzhi setup --repo " + repoArg + " --uninstall"
 	case "architecture_binding_conflict":
 		return "仓库已有手动维护的架构绑定文件，请移除 --architecture 或手工更新该文件"
 	case "init_preflight_failed", "sync_preflight_failed":
-		return "请先处理上述 conflict/error 后重新运行 xzhi setup --repo . --dry-run"
+		return "请先处理上述 conflict/error 后重新运行 " + setupBase + " --dry-run"
 	default:
-		return "请先修复上述错误后重新运行 xzhi setup --repo . --dry-run"
+		return "请先修复上述错误后重新运行 " + setupBase + " --dry-run"
 	}
 }
 
@@ -139,6 +177,11 @@ func cleanEnv() []string {
 		}
 	}
 	return append(out, "GIT_TERMINAL_PROMPT=0")
+}
+
+// CheckHookDir performs a read-only preflight of the repository's Git directory and hooks configuration.
+func CheckHookDir(ctx context.Context, repo string) error {
+	return hookDir(ctx, repo)
 }
 
 func hookDir(ctx context.Context, repo string) error {
@@ -230,7 +273,16 @@ func Run(ctx context.Context, o Options) (res Result) {
 	if o.Client == "" {
 		o.Client = "all"
 	}
-	res = Result{SchemaVersion: 1, Mode: o.Mode, Status: "error", ExitCode: 2, Readiness: map[string]string{"runtime": "UNVERIFIED", "git_hooks": "NOT_READY", "architecture": "UNCONFIRMED", "claude": "UNVERIFIED", "codex": "UNVERIFIED"}}
+	res = Result{
+		SchemaVersion: 1,
+		Mode:          o.Mode,
+		Status:        "error",
+		ExitCode:      2,
+		Readiness:     map[string]string{"runtime": "UNVERIFIED", "git_hooks": "NOT_READY", "architecture": "UNCONFIRMED", "claude": "UNVERIFIED", "codex": "UNVERIFIED"},
+		rawRepo:       o.Repo,
+		client:        o.Client,
+		archFlag:      o.Architecture,
+	}
 	fail := func(code string) Result { res.Error = code; res.Status = "error"; res.ExitCode = 2; return res }
 	if o.Mode != "dry-run" && o.Mode != "apply" && o.Mode != "check" && o.Mode != "uninstall" {
 		return fail("invalid_setup_mode")

@@ -2,6 +2,8 @@ package doctor
 
 import (
 	"context"
+	"errors"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -43,6 +45,16 @@ func ToolNextStep(t ToolCheck) string {
 	}
 }
 
+func quoteCLIArg(s string) string {
+	if s == "" {
+		return "."
+	}
+	if strings.ContainsAny(s, " \t\n\r'\"`$;&|()<>*?[]!\\") {
+		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	}
+	return s
+}
+
 func isArchitectureError(code string) bool {
 	return strings.HasPrefix(code, "architecture_")
 }
@@ -55,6 +67,10 @@ func isGitHooksError(code string) bool {
 		"hooks_path_lookup_failed",
 		"hooks_directory_invalid",
 		"git_directory_invalid",
+		"open_repo_failed",
+		"setup_lock_failed",
+		"setup_busy",
+		"setup_snapshot_failed",
 		"setup_state_invalid",
 		"setup_client_change_requires_uninstall",
 		"existing_hook_conflict",
@@ -67,29 +83,37 @@ func isGitHooksError(code string) bool {
 	}
 }
 
-func gitHooksNextStep(code string) string {
+func gitHooksNextStep(code, repoArg, clientFlag string) string {
+	setupPreview := "xzhi setup --repo " + repoArg + clientFlag + " --dry-run"
 	switch code {
 	case "custom_hooks_path_requires_manual_integration":
-		return "检查 git config core.hooksPath 并手工集成，或取消自定义 hooksPath 后重跑 xzhi setup --repo . --dry-run"
+		return "检查目标仓库（" + repoArg + "）的 git config core.hooksPath 并手工集成，或取消自定义 hooksPath 后重跑 " + setupPreview
 	case "existing_hook_conflict":
-		return "先备份或迁移冲突的 .git/hooks/* 文件，再执行 xzhi setup --repo . --dry-run"
+		return "先备份或迁移目标仓库（" + repoArg + "）中冲突的 .git/hooks/* 文件，再执行 " + setupPreview
 	case "shared_or_nonstandard_git_directory":
 		return "请在独立标准 Git 仓库目录执行（不支持 linked worktree 或非标准 .git 目录）"
 	case "setup_client_change_requires_uninstall":
-		return "切换客户端前请先执行 xzhi setup --repo . --uninstall，再重新 setup"
+		return "切换客户端前请先执行 xzhi setup --repo " + repoArg + " --uninstall，再重新 setup"
+	case "setup_snapshot_failed":
+		return "检查目标仓库（" + repoArg + "）内 .git/hooks/、.xiezhi/ 及托管文件是否存在软链、权限异常或超大文件，处理后再执行 xzhi doctor --repo " + repoArg + " --stage pre-commit --strict"
+	case "open_repo_failed":
+		return "检查目标仓库路径（" + repoArg + "）的存在性与目录访问权限后重试"
+	case "setup_lock_failed", "setup_busy":
+		return "确认没有并发运行中的 xzhi setup 进程，并检查目标仓库 .git/xzhi-setup.lock 权限后重试"
 	default:
-		return "xzhi setup --repo . --dry-run"
+		return setupPreview
 	}
 }
 
-func architectureNextStep(code string) string {
+func architectureNextStep(code, repoArg, clientFlag string) string {
+	setupBase := "xzhi setup --repo " + repoArg + clientFlag
 	switch code {
 	case "architecture_binding_conflict":
-		return "仓库已有手动维护的架构绑定文件，请移除 --architecture 或手工更新后重试"
+		return "目标仓库（" + repoArg + "）已有手动维护的架构绑定文件，请移除 --architecture 或手工更新后重试"
 	case "architecture_binding_drift":
-		return "架构绑定文件已偏离 setup 记录，请运行 xzhi setup --repo . --dry-run 检查差异"
+		return "目标仓库（" + repoArg + "）的架构绑定文件已偏离 setup 记录，请运行 " + setupBase + " --dry-run 检查差异"
 	default:
-		return "审阅架构绑定配置后执行 xzhi setup --repo . --architecture <bindings.json> --dry-run"
+		return "审阅架构绑定配置后执行 " + setupBase + " --architecture <bindings.json> --dry-run"
 	}
 }
 
@@ -120,6 +144,7 @@ func repositoryReadiness(ctx context.Context, runner executil.Runner, opts Optio
 		}
 		return
 	}
+	repoArg := quoteCLIArg(opts.Repo)
 	resolved, code := initcmd.ResolveRepoRoot(opts.Repo)
 	if code != "" {
 		const next = "在 Git 仓库根目录执行或检查 --repo 路径"
@@ -131,26 +156,48 @@ func repositoryReadiness(ctx context.Context, runner executil.Runner, opts Optio
 		return
 	}
 	opts.Repo = resolved
+	// Read-only hooks preflight before ReadState so uninitialized repos with custom core.hooksPath or linked worktrees report the root cause directly.
+	hookPreflightErr := setupcmd.CheckHookDir(ctx, opts.Repo)
 	state, err := setupcmd.ReadState(opts.Repo)
 	if err != nil {
+		statePath := filepath.Join(opts.Repo, setupcmd.StatePath)
+		_, statErr := os.Lstat(statePath)
 		reason := "setup_not_applied"
-		if err.Error() == "setup_state_invalid" {
-			reason = "setup_state_invalid"
+		stateNext := "xzhi setup --repo " + repoArg + " --dry-run"
+		if statErr == nil || !errors.Is(statErr, os.ErrNotExist) {
+			if err.Error() == "setup_state_invalid" {
+				reason = "setup_state_invalid"
+			} else {
+				reason = "setup_state_unreadable"
+			}
+			stateNext = "检查目标仓库（" + repoArg + "）的 .git/xzhi-setup-state.json 权限、软链、文件大小或格式后，重新执行 xzhi setup --repo " + repoArg + " --dry-run"
 		}
-		rep.Readiness["git_hooks"] = Readiness{
-			Status:   "NOT_READY",
-			Reason:   reason,
-			NextStep: "xzhi setup --repo . --dry-run",
+		if hookPreflightErr != nil {
+			rep.Readiness["git_hooks"] = Readiness{
+				Status:   "NOT_READY",
+				Reason:   hookPreflightErr.Error(),
+				NextStep: gitHooksNextStep(hookPreflightErr.Error(), repoArg, ""),
+			}
+		} else {
+			rep.Readiness["git_hooks"] = Readiness{
+				Status:   "NOT_READY",
+				Reason:   reason,
+				NextStep: stateNext,
+			}
 		}
 		rep.Readiness["architecture"] = Readiness{
 			Status:   "UNCONFIRMED",
 			Reason:   reason,
-			NextStep: "xzhi setup --repo . --dry-run",
+			NextStep: stateNext,
 		}
-		const hostNext = "先完成 xzhi setup --repo . --apply，再在宿主客户端确认项目信任并采集验收回执"
+		hostNext := "先完成目标仓库 setup（先执行 xzhi setup --repo " + repoArg + " --dry-run 预览，再执行 --apply），再在宿主客户端确认项目信任并采集验收回执"
 		rep.Readiness["claude"] = Readiness{Status: "UNVERIFIED", Reason: reason, NextStep: hostNext}
 		rep.Readiness["codex"] = Readiness{Status: "UNVERIFIED", Reason: reason, NextStep: hostNext}
 		return
+	}
+	clientFlag := ""
+	if state.Client != "" && state.Client != "all" {
+		clientFlag = " --client " + state.Client
 	}
 	rules := opts.RulesPack
 	if rules == "" {
@@ -160,10 +207,10 @@ func repositoryReadiness(ctx context.Context, runner executil.Runner, opts Optio
 	if r.Error != "" {
 		switch {
 		case isArchitectureError(r.Error):
-			rep.Readiness["architecture"] = Readiness{Status: "UNCONFIRMED", Reason: r.Error, NextStep: architectureNextStep(r.Error)}
-			rep.Readiness["git_hooks"] = Readiness{Status: "NOT_READY", Reason: "blocked_by_architecture_check", NextStep: "先修复架构绑定错误后再运行 xzhi doctor --repo . --stage pre-commit --strict"}
+			rep.Readiness["architecture"] = Readiness{Status: "UNCONFIRMED", Reason: r.Error, NextStep: architectureNextStep(r.Error, repoArg, clientFlag)}
+			rep.Readiness["git_hooks"] = Readiness{Status: "NOT_READY", Reason: "blocked_by_architecture_check", NextStep: "先修复架构绑定错误后再运行 xzhi doctor --repo " + repoArg + " --stage pre-commit --strict"}
 		case isGitHooksError(r.Error):
-			rep.Readiness["git_hooks"] = Readiness{Status: "NOT_READY", Reason: r.Error, NextStep: gitHooksNextStep(r.Error)}
+			rep.Readiness["git_hooks"] = Readiness{Status: "NOT_READY", Reason: r.Error, NextStep: gitHooksNextStep(r.Error, repoArg, clientFlag)}
 			rep.Readiness["architecture"] = Readiness{Status: "UNCONFIRMED", Reason: "blocked_by_setup_check", NextStep: "先解决 git_hooks 检查错误后再检查架构绑定"}
 		default:
 			next := runtimeNextStep(r.Error)
@@ -174,10 +221,11 @@ func repositoryReadiness(ctx context.Context, runner executil.Runner, opts Optio
 		if r.Readiness["git_hooks"] == "READY" {
 			rep.Readiness["git_hooks"] = Readiness{Status: "READY"}
 		} else {
+			setupCmd := "xzhi setup --repo " + repoArg + clientFlag
 			rep.Readiness["git_hooks"] = Readiness{
 				Status:   "NOT_READY",
 				Reason:   "setup_drift_or_incomplete",
-				NextStep: "xzhi setup --repo . --dry-run && xzhi setup --repo . --apply",
+				NextStep: "先运行 " + setupCmd + " --dry-run 预览差异，确认无误后再单独执行 " + setupCmd + " --apply",
 			}
 		}
 		if r.Readiness["architecture"] == "CONFIGURED" {
@@ -186,7 +234,7 @@ func repositoryReadiness(ctx context.Context, runner executil.Runner, opts Optio
 			rep.Readiness["architecture"] = Readiness{
 				Status:   "UNCONFIRMED",
 				Reason:   "architecture_binding_unconfirmed",
-				NextStep: "审阅架构候选绑定后执行 xzhi setup --repo . --architecture <bindings.json> --dry-run",
+				NextStep: "审阅架构候选绑定后执行 xzhi setup --repo " + repoArg + clientFlag + " --architecture <bindings.json> --dry-run",
 			}
 		}
 	}
@@ -208,14 +256,22 @@ func repositoryReadiness(ctx context.Context, runner executil.Runner, opts Optio
 		p := filepath.Join(opts.EvidenceDir, client+"-"+runtime.GOOS+"-"+runtime.GOARCH+".json")
 		receipt, err := acceptance.Read(p)
 		if err != nil {
+			_, statErr := os.Lstat(p)
 			reason := "host_evidence_missing"
-			if err.Error() == "host_evidence_invalid" {
-				reason = "host_evidence_invalid"
+			next := "在 " + client + " 客户端按正常流程确认项目信任并采集验收回执"
+			if statErr == nil || !errors.Is(statErr, os.ErrNotExist) {
+				if err.Error() == "host_evidence_invalid" {
+					reason = "host_evidence_invalid"
+					next = "验收回执格式无效，请检查并在 " + client + " 客户端重新采集验收回执"
+				} else {
+					reason = "host_evidence_unreadable"
+					next = "验收回执不可读、过大或非普通文件，请检查回执文件并在 " + client + " 客户端重新采集"
+				}
 			}
 			rep.Readiness[client] = Readiness{
 				Status:   "UNVERIFIED",
 				Reason:   reason,
-				NextStep: "在 " + client + " 客户端按正常流程确认项目信任并采集验收回执",
+				NextStep: next,
 			}
 			continue
 		}
@@ -225,7 +281,7 @@ func repositoryReadiness(ctx context.Context, runner executil.Runner, opts Optio
 			rep.Readiness[client] = Readiness{
 				Status:   "UNVERIFIED",
 				Reason:   "host_evidence_identity_unavailable",
-				NextStep: "先完成 xzhi setup --repo . --apply（含架构绑定），再在 " + client + " 客户端重采验收回执",
+				NextStep: "先完成 xzhi setup --repo " + repoArg + clientFlag + " --apply（含架构绑定），再在 " + client + " 客户端重采验收回执",
 			}
 			continue
 		}

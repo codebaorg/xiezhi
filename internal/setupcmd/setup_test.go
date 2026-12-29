@@ -353,19 +353,23 @@ func TestSetupHumanGuidanceCoversDryRunApplyAndCustomHooksPath(t *testing.T) {
 	const secret = "SECRET_SETUP_ENV_12345"
 	t.Setenv("XZHI_TEST_SECRET", secret)
 
-	// 1. Dry-run with candidate suggests reviewing candidate and running --apply.
+	// 1. Dry-run with candidate preserves explicit --repo and --client claude, and never leaks env secrets.
 	o := fixture(t)
 	o.Mode = "dry-run"
 	r := Run(context.Background(), o)
 	h := r.Human()
-	if !strings.Contains(h, "Next:") || !strings.Contains(h, "--architecture <bindings.json> --apply") {
-		t.Fatalf("dry-run human guidance missing --architecture/--apply hint:\n%s", h)
+	if !strings.Contains(h, "Next:") ||
+		!strings.Contains(h, "xzhi setup --repo "+o.Repo+" --client claude --architecture <bindings.json> --apply") {
+		t.Fatalf("dry-run human guidance missing --repo/--client/--architecture/--apply hint:\n%s", h)
 	}
-	if strings.Contains(h, secret) || strings.Contains(h, o.Repo) {
-		t.Fatalf("dry-run human output leaked secret or raw repo path:\n%s", h)
+	if strings.Contains(h, secret) {
+		t.Fatalf("dry-run human output leaked secret:\n%s", h)
+	}
+	if strings.Contains(h, "&&") {
+		t.Fatalf("dry-run human guidance must not chain preview and apply with &&:\n%s", h)
 	}
 
-	// 2. Apply with confirmed architecture binding suggests doctor verification.
+	// 2. Apply with confirmed architecture binding preserves --repo, --client, and --architecture.
 	archFile := filepath.Join(t.TempDir(), "bindings.json")
 	if err := os.WriteFile(archFile, []byte(`{"schema_version":1,"base_packages":["org.demo"],"domain_packages":["org.demo.domain"],"service_packages":["org.demo.service"],"infra_packages":["org.demo.infra"]}`+"\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -374,27 +378,27 @@ func TestSetupHumanGuidanceCoversDryRunApplyAndCustomHooksPath(t *testing.T) {
 	o.Mode = "dry-run"
 	r = Run(context.Background(), o)
 	h = r.Human()
-	if !strings.Contains(h, "xzhi setup --repo . --apply") {
-		t.Fatalf("dry-run without candidate missing --apply hint:\n%s", h)
+	if !strings.Contains(h, "xzhi setup --repo "+o.Repo+" --client claude --architecture "+archFile+" --apply") {
+		t.Fatalf("dry-run without candidate missing preserved flags:\n%s", h)
 	}
 	o.Mode = "apply"
 	r = Run(context.Background(), o)
 	h = r.Human()
-	if r.ExitCode != 0 || !strings.Contains(h, "xzhi doctor --repo . --stage pre-commit --strict") {
-		t.Fatalf("apply human guidance missing doctor verification hint (rc=%d):\n%s", r.ExitCode, h)
+	if r.ExitCode != 0 || !strings.Contains(h, "xzhi doctor --repo "+o.Repo+" --stage pre-commit --strict") {
+		t.Fatalf("apply human guidance missing target-repo doctor verification hint (rc=%d):\n%s", r.ExitCode, h)
 	}
 
-	// 3. Failure with custom core.hooksPath prints targeted Hint.
+	// 3. Failure with custom core.hooksPath prints targeted Hint naming target repo without leaking secrets.
 	o2 := fixture(t)
 	if out, err := exec.Command("git", "-C", o2.Repo, "config", "core.hooksPath", ".githooks").CombinedOutput(); err != nil {
 		t.Fatalf("git config core.hooksPath: %v %s", err, out)
 	}
 	r2 := Run(context.Background(), o2)
 	h2 := r2.Human()
-	if r2.Error != "custom_hooks_path_requires_manual_integration" || !strings.Contains(h2, "Hint:") || !strings.Contains(h2, "core.hooksPath") {
+	if r2.Error != "custom_hooks_path_requires_manual_integration" || !strings.Contains(h2, "Hint:") || !strings.Contains(h2, "core.hooksPath") || !strings.Contains(h2, o2.Repo) {
 		t.Fatalf("custom_hooks_path human guidance missing targeted Hint:\n%s", h2)
 	}
-	if strings.Contains(h2, secret) || strings.Contains(h2, o2.Repo) {
-		t.Fatalf("failure human output leaked secret or raw repo path:\n%s", h2)
+	if strings.Contains(h2, secret) {
+		t.Fatalf("failure human output leaked secret:\n%s", h2)
 	}
 }

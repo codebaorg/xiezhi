@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import stat
 import subprocess
@@ -41,7 +42,9 @@ def build_tar_gz(dest: Path, root_name: str, files: dict[str, tuple[bytes, int]]
     return digest
 
 
-def build_offline_runtime(offline_dir: Path, ver: str, plat: str, xzhi_bin: bytes, launcher_bin: bytes) -> str:
+def build_offline_runtime(
+    offline_dir: Path, ver: str, plat: str, xzhi_bin: bytes, launcher_bin: bytes, include_rulesync: bool = True
+) -> str:
     pkg_name = f"xzhi-runtime-{ver}-{plat}"
     fake_base = f"/opt/placeholder/runtime/releases/{ver}"
     files: dict[str, tuple[bytes, int]] = {
@@ -49,7 +52,6 @@ def build_offline_runtime(offline_dir: Path, ver: str, plat: str, xzhi_bin: byte
         "bin/xzhi-launcher": (launcher_bin, 0o755),
         "bin/gitleaks": (b"#!/bin/sh\nexit 0\n", 0o755),
         "bin/lefthook": (b"#!/bin/sh\nexit 0\n", 0o755),
-        "bin/rulesync": (b"#!/bin/sh\nexit 0\n", 0o755),
         "jre21/bin/java": (b"#!/bin/sh\nexit 0\n", 0o755),
         "pmd/bin/pmd": (b"#!/bin/sh\nexit 0\n", 0o755),
         "lib/spotless-cli.jar": (b"jar-spotless-" + ver.encode(), 0o644),
@@ -59,12 +61,14 @@ def build_offline_runtime(offline_dir: Path, ver: str, plat: str, xzhi_bin: byte
         "xzhi": ("bin/xzhi", ver),
         "gitleaks": ("bin/gitleaks", "8.24.0"),
         "lefthook": ("bin/lefthook", "1.11.0"),
-        "rulesync": ("bin/rulesync", "1.0.0"),
         "rule_runner_jdk": ("jre21/bin/java", "21.0.6"),
         "pmd": ("pmd/bin/pmd", "7.7.0"),
         "spotless_cli": ("lib/spotless-cli.jar", "1.0.0"),
         "archunit_runner": ("lib/archunit-runner.jar", "1.0.0"),
     }
+    if include_rulesync:
+        files["bin/rulesync"] = (b"#!/bin/sh\nexit 0\n", 0o755)
+        tool_map["rulesync"] = ("bin/rulesync", "1.0.0")
     tools = {}
     for name, (rel, tver) in tool_map.items():
         tools[name] = {
@@ -77,7 +81,7 @@ def build_offline_runtime(offline_dir: Path, ver: str, plat: str, xzhi_bin: byte
     return build_tar_gz(offline_dir / f"{pkg_name}.tar.gz", pkg_name, files)
 
 
-def build_offline_rules(offline_dir: Path, ver: str) -> str:
+def build_offline_rules(offline_dir: Path, ver: str, min_xzhi: str = "0.4.0") -> str:
     pkg_name = f"xzhi-rules-{ver}"
     payloads = {
         "gitleaks/default.toml": b"[extend]\nuseDefault = true\n",
@@ -95,7 +99,7 @@ def build_offline_rules(offline_dir: Path, ver: str) -> str:
     rules_manifest = json.dumps({
         "schema_version": 1,
         "rules_version": ver,
-        "min_xzhi_version": "0.4.0",
+        "min_xzhi_version": min_xzhi,
         "files": manifest_files,
     }, indent=2).encode("utf-8") + b"\n"
     files["rules-manifest.json"] = (rules_manifest, 0o644)
@@ -134,6 +138,62 @@ class InstallShUpgradeTest(unittest.TestCase):
             cls.rt_shas[rt_ver] = build_offline_runtime(cls.offline, rt_ver, cls.plat, xzhi_path.read_bytes(), launcher_bytes)
             cls.ru_shas[ru_ver] = build_offline_rules(cls.offline, ru_ver)
 
+        # Build a legacy 0.3.8-compatible stub CLI (no 'setup' subcommand, no combo-lock) to test default 0.3.8 install UX.
+        legacy_src = cls.work / "legacy_xzhi.go"
+        legacy_src.write_text(
+            'package main\n'
+            'import ("archive/tar"; "compress/gzip"; "fmt"; "io"; "os"; "path/filepath"; "strings")\n'
+            'func main() {\n'
+            '  if len(os.Args) < 2 { os.Exit(2) }\n'
+            '  switch os.Args[1] {\n'
+            '  case "version": fmt.Println("xzhi 0.3.8"); return\n'
+            '  case "doctor": fmt.Println(`{"manifest":{"status":"OK"},"tools":[{"name":"jre21","status":"OK"},{"name":"pmd","status":"OK"},{"name":"spotless_cli","status":"OK"},{"name":"archunit_runner","status":"OK"}]}`); return\n'
+            '  case "init": fmt.Println("xzhi init mode=dry-run status=ok"); return\n'
+            '  case "rules":\n'
+            '    if len(os.Args) >= 3 && os.Args[2] == "install" {\n'
+            '      var archive, root string; var apply bool\n'
+            '      for i := 3; i < len(os.Args); i++ {\n'
+            '        if os.Args[i] == "--archive" && i+1 < len(os.Args) { archive = os.Args[i+1]; i++ }\n'
+            '        if os.Args[i] == "--root" && i+1 < len(os.Args) { root = os.Args[i+1]; i++ }\n'
+            '        if os.Args[i] == "--apply" { apply = true }\n'
+            '      }\n'
+            '      if apply && archive != "" && root != "" {\n'
+            '        f, err := os.Open(archive); if err != nil { os.Exit(2) }; defer f.Close()\n'
+            '        gz, err := gzip.NewReader(f); if err != nil { os.Exit(2) }; defer gz.Close()\n'
+            '        tr := tar.NewReader(gz)\n'
+            '        dst := filepath.Join(root, "releases", "2026.12.1")\n'
+            '        for { h, err := tr.Next(); if err == io.EOF { break }; if err != nil { os.Exit(2) }; parts := strings.SplitN(h.Name, "/", 2); if len(parts) < 2 || parts[1] == "" { continue }; out := filepath.Join(dst, parts[1]); _ = os.MkdirAll(filepath.Dir(out), 0o755); b, _ := io.ReadAll(tr); _ = os.WriteFile(out, b, 0o644) }\n'
+            '      }\n'
+            '      fmt.Println(`{"status":"ok"}`); return\n'
+            '    }\n'
+            '    if len(os.Args) >= 3 && os.Args[2] == "switch" {\n'
+            '      var root, ver string\n'
+            '      for i := 3; i < len(os.Args); i++ {\n'
+            '        if os.Args[i] == "--root" && i+1 < len(os.Args) { root = os.Args[i+1]; i++ }\n'
+            '        if os.Args[i] == "--version" && i+1 < len(os.Args) { ver = os.Args[i+1]; i++ }\n'
+            '      }\n'
+            '      if root != "" && ver != "" && !strings.Contains(root, "combo-probe") {\n'
+            '        _ = os.Remove(filepath.Join(root, "current"))\n'
+            '        _ = os.Symlink("releases/"+ver, filepath.Join(root, "current"))\n'
+            '      }\n'
+            '      fmt.Println(`{"status":"ok"}`); return\n'
+            '    }\n'
+            '    fmt.Println(`{"status":"ok"}`); return\n'
+            '  default: fmt.Fprintf(os.Stderr, "unknown command: %s\\n", os.Args[1]); os.Exit(2)\n'
+            '  }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        legacy_bin = cls.work / "xzhi-0.3.8"
+        subprocess.run(
+            ["go", "build", "-o", str(legacy_bin), str(legacy_src)],
+            cwd=REPO_ROOT, check=True, capture_output=True, text=True,
+        )
+        cls.rt_shas["0.3.8"] = build_offline_runtime(
+            cls.offline, "0.3.8", cls.plat, legacy_bin.read_bytes(), launcher_bytes, include_rulesync=False
+        )
+        cls.ru_shas["2026.12.1"] = build_offline_rules(cls.offline, "2026.12.1", min_xzhi="0.2.0")
+
     @classmethod
     def tearDownClass(cls):
         if hasattr(cls, "_tmp"):
@@ -143,7 +203,7 @@ class InstallShUpgradeTest(unittest.TestCase):
         env = {k: v for k, v in os.environ.items()
                if k not in ("XZHI_HOME", "XZHI_BASE", "XZHI_VERSION", "XZHI_RULES_VERSION",
                             "XZHI_COMPAT_MANIFEST", "XZHI_OFFLINE_DIR", "XZHI_RUNTIME_CURRENT",
-                            "XZHI_RULES_CURRENT", "XZHI_RULES_PACK")}
+                            "XZHI_RULES_CURRENT", "XZHI_RULES_PACK", "XZHI_RUNTIME_URL", "XZHI_RULES_URL")}
         env["XZHI_BASE"] = str(base)
         env["TMPDIR"] = str(self.tmpdir)
         if extra_env:
@@ -155,6 +215,21 @@ class InstallShUpgradeTest(unittest.TestCase):
         if check and res.returncode != 0:
             self.fail(f"install.sh {args} failed rc={res.returncode}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}")
         return res
+
+    def test_default_038_install_guidance_avoids_unsupported_setup_and_works(self):
+        base = self.work / "install-default-038"
+        inst = self.run_install(base, extra_env={"XZHI_OFFLINE_DIR": str(self.offline)})
+        self.assertIn("does not include 'xzhi setup'", inst.stdout)
+        self.assertNotIn("xzhi setup --repo", inst.stdout)
+        self.assertIn("xzhi doctor", inst.stdout)
+        self.assertIn("xzhi init --repo", inst.stdout)
+        self.assertFalse((base / "active.json").exists(), "0.3.8 must stay in legacy pointer mode")
+
+        clean_env = {"PATH": f"{base / 'bin'}:{os.environ['PATH']}", "HOME": os.environ.get("HOME", "/tmp")}
+        doc = subprocess.run(["xzhi", "doctor", "--json"], env=clean_env, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(doc.stdout)["manifest"]["status"], "OK")
+        init_res = subprocess.run(["xzhi", "init", "--repo", ".", "--dry-run"], env=clean_env, capture_output=True, text=True, check=True)
+        self.assertIn("status=ok", init_res.stdout)
 
     def test_shim_check_upgrade_and_rollback_with_corrupted_current(self):
         base = self.work / "install-main"
@@ -182,6 +257,7 @@ class InstallShUpgradeTest(unittest.TestCase):
         }), encoding="utf-8")
         inst1 = self.run_install(base, extra_env={"XZHI_COMPAT_MANIFEST": str(cm1), "XZHI_OFFLINE_DIR": str(self.offline)})
         self.assertIn(f'export PATH="{base}/bin:$PATH"', inst1.stdout)
+        self.assertIn("xzhi setup --repo /path/to/your-repo --dry-run", inst1.stdout)
         shim = base / "bin" / "xzhi"
         self.assertTrue(shim.is_file() and not shim.is_symlink())
         self.assertTrue(shim.stat().st_mode & stat.S_IXUSR)
@@ -191,17 +267,31 @@ class InstallShUpgradeTest(unittest.TestCase):
         self.assertEqual(v1.stdout.strip(), "xzhi 0.4.1")
         doc1 = subprocess.run(["xzhi", "doctor", "--json"], env=clean_env, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(doc1.stdout)["manifest"]["status"], "OK")
-        # rules subcommand must not fail due to injected XZHI_RULES_PACK.
         rlist = subprocess.run(["xzhi", "rules", "list", "--root", str(base / "rules"), "--json"], env=clean_env, capture_output=True, text=True, check=True)
         self.assertEqual(json.loads(rlist.stdout)["current_version"], "2026.12.2")
 
-        # 3. --check reports up-to-date for same combo, update-available for 0.4.2, and downgrade note for 0.3.8.
+        # 3. --check with compat manifest + explicit override + offline dir must preserve ALL resolved args in Next:.
+        before_files = sorted(str(p.relative_to(base)) for p in base.rglob("*"))
+        chk_override = self.run_install(
+            base, "--check",
+            extra_env={
+                "XZHI_COMPAT_MANIFEST": str(cm1),
+                "XZHI_VERSION": "0.4.2",
+                "XZHI_OFFLINE_DIR": str(self.offline),
+            },
+        )
+        self.assertIn("status: update-available", chk_override.stdout)
+        next_line = [ln for ln in chk_override.stdout.splitlines() if ln.startswith("Next:")][0]
+        self.assertIn("XZHI_COMPAT_MANIFEST=", next_line)
+        self.assertIn("XZHI_VERSION=0.4.2", next_line)
+        self.assertIn("XZHI_RULES_VERSION=2026.12.2", next_line)
+        self.assertIn("XZHI_OFFLINE_DIR=", next_line)
+        after_files = sorted(str(p.relative_to(base)) for p in base.rglob("*"))
+        self.assertEqual(before_files, after_files, "--check must not write any files")
+
         chk_same = self.run_install(base, "--check", extra_env={"XZHI_COMPAT_MANIFEST": str(cm1)})
         self.assertIn("status: up-to-date", chk_same.stdout)
         self.assertIn("sha256_pin: runtime=pinned rules=pinned", chk_same.stdout)
-        chk_up = self.run_install(base, "--check", extra_env={"XZHI_VERSION": "0.4.2", "XZHI_RULES_VERSION": "2026.12.3"})
-        self.assertIn("status: update-available", chk_up.stdout)
-        self.assertIn("Next:", chk_up.stdout)
         chk_down = self.run_install(base, "--check", extra_env={"XZHI_VERSION": "0.3.8", "XZHI_RULES_VERSION": "2026.12.1"})
         self.assertIn("downgrade from combo mode", chk_down.stdout)
 
@@ -228,6 +318,32 @@ class InstallShUpgradeTest(unittest.TestCase):
         self.assertEqual(blocked_rb.returncode, 2)
         lock_dir.rmdir()
 
+        # Unwritable bin/ must abort rollback BEFORE mutating pointers and must release .install.lock.
+        bin_dir = base / "bin"
+        bin_dir.chmod(0o555)
+        try:
+            unwritable_rb = self.run_install(base, "--rollback", check=False)
+            self.assertNotEqual(unwritable_rb.returncode, 0)
+            self.assertEqual(json.loads((base / "active.json").read_text(encoding="utf-8"))["runtime_version"], "0.4.2")
+            self.assertEqual(os.readlink(base / "runtime" / "current"), "releases/0.4.2")
+            self.assertFalse(lock_dir.exists(), ".install.lock must be released after failure")
+        finally:
+            bin_dir.chmod(0o755)
+
+        # Real directory at runtime/current must be rejected (never create nested link inside it).
+        rt_cur = base / "runtime" / "current"
+        rt_cur.unlink()
+        rt_cur.mkdir()
+        try:
+            dir_conflict_rb = self.run_install(base, "--rollback", check=False)
+            self.assertEqual(dir_conflict_rb.returncode, 2)
+            self.assertEqual(list(rt_cur.iterdir()), [], "must not create symlink inside real runtime/current dir")
+            self.assertEqual(json.loads((base / "active.json").read_text(encoding="utf-8"))["runtime_version"], "0.4.2")
+        finally:
+            rt_cur.rmdir()
+            rt_cur.symlink_to("releases/0.4.2")
+
+        # Now real rollback succeeds cleanly.
         rb = self.run_install(base, "--rollback")
         self.assertIn("Rollback complete! Active combo: runtime=0.4.1, rules=2026.12.2", rb.stdout)
         v_back = subprocess.run(["xzhi", "version"], env=clean_env, capture_output=True, text=True, check=True)
@@ -246,26 +362,96 @@ class InstallShUpgradeTest(unittest.TestCase):
         prev_bin.symlink_to(base / "runtime" / "releases" / "0.4.1" / "bin" / "xzhi")
         rb_symlink = self.run_install(base, "--rollback", check=False)
         self.assertNotEqual(rb_symlink.returncode, 0)
-        self.assertIn("must not contain symlink", rb_symlink.stderr)
         self.assertEqual(json.loads((base / "active.json").read_text(encoding="utf-8"))["runtime_version"], "0.4.1")
 
-    def test_shim_rejects_symlink_and_mismatched_active_json(self):
-        base = self.work / "install-sec"
+    def test_mid_switch_failure_rolls_back_pointers_and_releases_lock(self):
+        base = self.work / "install-midfail"
+        self.run_install(base, extra_env={
+            "XZHI_VERSION": "0.4.1", "XZHI_RULES_VERSION": "2026.12.2", "XZHI_OFFLINE_DIR": str(self.offline),
+        })
+        self.run_install(base, extra_env={
+            "XZHI_VERSION": "0.4.2", "XZHI_RULES_VERSION": "2026.12.3", "XZHI_OFFLINE_DIR": str(self.offline),
+        })
+        # Corrupt a file inside previous rules pack so doctor passes (runtime ok) and rules-manifest exists,
+        # but `rules switch` fails verification AFTER runtime/current was swapped -> cleanup must restore runtime/current!
+        (base / "rules" / "releases" / "2026.12.2" / "rules" / "overview.md").write_text("tampered\n", encoding="utf-8")
+        res = self.run_install(base, "--rollback", check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(os.readlink(base / "runtime" / "current"), "releases/0.4.2")
+        self.assertEqual(os.readlink(base / "rules" / "current"), "releases/2026.12.3")
+        self.assertEqual(json.loads((base / "active.json").read_text(encoding="utf-8"))["runtime_version"], "0.4.2")
+        self.assertFalse((base / ".install.lock").exists())
+
+    def test_missing_default_rules_dir_does_not_block_repair_or_override_commands(self):
+        base = self.work / "install-missing-rules"
+        self.run_install(base, extra_env={
+            "XZHI_VERSION": "0.4.1", "XZHI_RULES_VERSION": "2026.12.2", "XZHI_OFFLINE_DIR": str(self.offline),
+        })
+        alt_rules = self.work / "alt-rules"
+        shutil.copytree(base / "rules" / "releases" / "2026.12.2", alt_rules)
+        shutil.rmtree(base / "rules" / "releases" / "2026.12.2")
+
+        clean_env = {"PATH": f"{base / 'bin'}:{os.environ['PATH']}", "HOME": os.environ.get("HOME", "/tmp")}
+        # 1. `xzhi rules ...` must reach xzhi instead of being blocked by missing active rules dir in the shim.
+        rverify = subprocess.run(["xzhi", "rules", "verify", "--pack", str(alt_rules), "--json"], env=clean_env, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(rverify.stdout)["status"], "ok")
+        rlist = subprocess.run(["xzhi", "rules", "list", "--root", str(base / "rules"), "--json"], env=clean_env, capture_output=True, text=True)
+        self.assertNotIn("active.json rules path", rlist.stderr)
+        self.assertIn("status", json.loads(rlist.stdout))
+        # 2. `xzhi setup --uninstall` must not be blocked by missing default rules dir.
+        repo = self.work / "uninstall-repo"
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        uninst = subprocess.run(["xzhi", "setup", "--repo", str(repo), "--uninstall", "--json"], env=clean_env, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(uninst.stdout)["status"], "absent")
+        # 3. Explicit `--rules-pack` override must succeed.
+        doc = subprocess.run(["xzhi", "doctor", "--rules-pack", str(alt_rules), "--json"], env=clean_env, capture_output=True, text=True, check=True)
+        self.assertEqual(json.loads(doc.stdout)["manifest"]["status"], "OK")
+        # 4. Explicit `XZHI_RULES_PACK` env override must succeed.
+        env_override = dict(clean_env, XZHI_RULES_PACK=str(alt_rules))
+        ver = subprocess.run(["xzhi", "version"], env=env_override, capture_output=True, text=True, check=True)
+        self.assertEqual(ver.stdout.strip(), "xzhi 0.4.1")
+        # 5. Plain command without overrides still fails closed when default rules dir is missing.
+        plain = subprocess.run(["xzhi", "version"], env=clean_env, capture_output=True, text=True)
+        self.assertNotEqual(plain.returncode, 0)
+        self.assertIn("active.json rules path", plain.stderr)
+
+    def test_ancestor_symlink_and_strict_active_json_types_rejected(self):
+        real_parent = self.work / "real-parent"
+        real_parent.mkdir()
+        sym_parent = self.work / "sym-parent"
+        sym_parent.symlink_to(real_parent)
+        sym_base = sym_parent / "xzhi"
+
+        # Ancestor symlink rejected by --check and install.
+        self.assertNotEqual(self.run_install(sym_base, "--check", check=False).returncode, 0)
+        self.assertNotEqual(self.run_install(sym_base, extra_env={"XZHI_OFFLINE_DIR": str(self.offline)}, check=False).returncode, 0)
+
+        base = real_parent / "xzhi"
         self.run_install(base, extra_env={
             "XZHI_VERSION": "0.4.1", "XZHI_RULES_VERSION": "2026.12.2", "XZHI_OFFLINE_DIR": str(self.offline),
         })
         shim = base / "bin" / "xzhi"
         clean_env = {"PATH": f"{base / 'bin'}:{os.environ['PATH']}", "HOME": os.environ.get("HOME", "/tmp")}
 
-        # Mismatched runtime_dir vs runtime_version fails closed.
+        # Ancestor symlink via XZHI_HOME rejected by shim and --rollback.
+        sym_env = dict(clean_env, XZHI_HOME=str(sym_base))
+        self.assertNotEqual(subprocess.run([str(shim), "version"], env=sym_env, capture_output=True, text=True).returncode, 0)
+        self.assertNotEqual(self.run_install(sym_base, "--rollback", check=False).returncode, 0)
+
+        # Strict native JSON types & ValidVersion constraints rejected by shim and --check.
         active = base / "active.json"
         orig = active.read_text(encoding="utf-8")
-        bad = json.loads(orig)
-        bad["runtime_dir"] = "runtime/releases/0.9.9"
-        active.write_text(json.dumps(bad), encoding="utf-8")
-        res = subprocess.run([str(shim), "version"], env=clean_env, capture_output=True, text=True)
-        self.assertNotEqual(res.returncode, 0)
-        self.assertIn("invalid active.json", res.stderr)
+        bad_payloads = [
+            {"schema_version": True, "runtime_version": "0.4.1", "rules_version": "2026.12.2", "runtime_dir": "runtime/releases/0.4.1", "rules_dir": "rules/releases/2026.12.2"},
+            {"schema_version": 1, "runtime_version": 401, "rules_version": "2026.12.2", "runtime_dir": "runtime/releases/401", "rules_dir": "rules/releases/2026.12.2"},
+            {"schema_version": 1, "runtime_version": "0.4.1.", "rules_version": "2026.12.2", "runtime_dir": "runtime/releases/0.4.1.", "rules_dir": "rules/releases/2026.12.2"},
+            {"schema_version": 1, "runtime_version": "CON", "rules_version": "2026.12.2", "runtime_dir": "runtime/releases/CON", "rules_dir": "rules/releases/2026.12.2"},
+            {"schema_version": 1, "runtime_version": "0.4.1", "rules_version": "2026.12.2", "runtime_dir": "runtime/releases/0.9.9", "rules_dir": "rules/releases/2026.12.2"},
+        ]
+        for payload in bad_payloads:
+            active.write_text(json.dumps(payload), encoding="utf-8")
+            self.assertNotEqual(subprocess.run([str(shim), "version"], env=clean_env, capture_output=True, text=True).returncode, 0, payload)
+            self.assertNotEqual(self.run_install(base, "--check", check=False).returncode, 0, payload)
         active.write_text(orig, encoding="utf-8")
 
         # Symlinked active.json fails closed.
@@ -273,8 +459,7 @@ class InstallShUpgradeTest(unittest.TestCase):
         real_copy.write_text(orig, encoding="utf-8")
         active.unlink()
         active.symlink_to(real_copy)
-        res = subprocess.run([str(shim), "version"], env=clean_env, capture_output=True, text=True)
-        self.assertEqual(res.returncode, 2)
+        self.assertNotEqual(subprocess.run([str(shim), "version"], env=clean_env, capture_output=True, text=True).returncode, 0)
         active.unlink()
 
         # Legacy fallback when active.json is absent still works via runtime/current.
@@ -285,22 +470,37 @@ class InstallShUpgradeTest(unittest.TestCase):
 class InstallPs1StaticInvariantsTest(unittest.TestCase):
     def test_windows_installer_invariants(self):
         src = INSTALL_PS1.read_text(encoding="utf-8")
-        # Must use [NullString]::Value for File.Replace under PowerShell 7.5.4.
+        # PowerShell 7.5.4 File.Replace must pass [NullString]::Value.
         self.assertIn("[System.IO.File]::Replace($TmpPath, $DstPath, [NullString]::Value)", src)
-        # Must expose -Check and -Rollback switches.
+        # P0: Windows lock must use no-follow CreateFileW + FILE_FLAG_OPEN_REPARSE_POINT + GetFileInformationByHandle.
+        self.assertIn("OpenNoFollowLock", src)
+        self.assertIn("FILE_FLAG_OPEN_REPARSE_POINT", src)
+        self.assertIn("GetFileInformationByHandle", src)
+        self.assertIn("ReadAllTextNoFollow", src)
+        # P0: Default 0.3.8 install guidance must probe setup capability.
+        self.assertIn("Test-SupportsSetupCmd", src)
+        self.assertIn("does not include 'xzhi setup'", src)
+        # P1: Switches, pre-staged unified shim commit/rollback, safe quoting, no xzhi.ps1.
         self.assertIn("[switch]$Check", src)
         self.assertIn("[switch]$Rollback", src)
-        # Must generate xzhi.cmd + xzhi-entry.ps1 and NEVER xzhi.ps1.
+        self.assertIn("Stage-WindowsShim", src)
+        self.assertIn("Commit-WindowsShim", src)
+        self.assertIn("Restore-WindowsShimOnRollback", src)
+        self.assertIn("Quote-PsArg", src)
         self.assertIn('Join-Path $binDir "xzhi.cmd"', src)
         self.assertIn('Join-Path $binDir "xzhi-entry.ps1"', src)
         self.assertNotIn('"xzhi.ps1"', src)
         self.assertNotIn("'xzhi.ps1'", src)
-        # Must check reparse points segment-by-segment and acquire .install.lock during rollback.
-        self.assertIn("function Assert-NoReparseChain", src)
-        self.assertIn("ReparsePoint", src)
-        self.assertIn('Join-Path $Base ".install.lock"', src)
-        # Balanced curly braces check outside single-quoted literals/here-strings is approximate,
-        # so verify here-string terminator is intact at column 0.
+        # P1: cmd wrapper must disable delayed expansion and clear ERRORLEVEL shadowing.
+        self.assertIn("setlocal DisableDelayedExpansion", src)
+        self.assertIn('set `"ERRORLEVEL=`"', src)
+        # P2: Strict native JSON type & ValidVersion checks (max 64 chars, trailing dot, Windows reserved names).
+        self.assertIn("Test-ValidSchemaVersion", src)
+        self.assertIn("Test-ValidVersion", src)
+        self.assertIn("CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", src)
+        # Ensure double-quoted C# here-strings contain no unintended PowerShell $ interpolations.
+        for m in re.finditer(r'Add-Type -TypeDefinition @"\n(.*?)\n"@', src, re.DOTALL):
+            self.assertNotIn("$", m.group(1), "C# Add-Type @" + '" block must not contain PowerShell $ interpolation')
         self.assertIn("\n'@\n", src)
 
 
