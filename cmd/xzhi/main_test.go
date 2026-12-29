@@ -644,17 +644,24 @@ func TestSetupFalseFlagsDefaultToPreview(t *testing.T) {
 
 func TestCLICIGateFlagsAndPlanSubcommand(t *testing.T) {
 	// New CI flags rejected on non-ci stages.
-	for _, flagArg := range []string{"--policy-config=/tmp/p.yaml", "--verify-head", "--expected-target-sha=" + strings.Repeat("a", 40)} {
+	for _, flagArg := range []string{"--policy-config=/tmp/p.yaml", "--checks=java", "--verify-head", "--expected-target-sha=" + strings.Repeat("a", 40)} {
 		var out, errBuf bytes.Buffer
 		if code := run([]string{"check", "--stage=pre-push", flagArg}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "disallowed_flag_for_stage") {
 			t.Fatalf("flag %s on pre-push expected disallowed_flag_for_stage/2, got %d: %s", flagArg, code, out.String())
 		}
 	}
 	// Empty values rejected on CI stage.
-	for _, flagName := range []string{"policy-config", "expected-target-sha", "gitleaks-bin", "gitleaks-sha256", "gitleaks-config", "gitleaks-ignore"} {
+	for _, flagName := range []string{"policy-config", "checks", "expected-target-sha", "gitleaks-bin", "gitleaks-sha256", "gitleaks-config", "gitleaks-ignore"} {
 		var out, errBuf bytes.Buffer
 		if code := run([]string{"check", "--stage=ci", "--plan=/tmp/none.json", "--" + flagName + "="}, strings.NewReader(""), &out, &errBuf); code != 2 || !strings.Contains(out.String(), "empty_path_flag") {
 			t.Fatalf("empty --%s on ci expected empty_path_flag/2, got %d: %s", flagName, code, out.String())
+		}
+	}
+	// `xzhi plan --help` returns 0 with usage on stderr.
+	{
+		var out, errBuf bytes.Buffer
+		if code := run([]string{"plan", "--help"}, strings.NewReader(""), &out, &errBuf); code != 0 || !strings.Contains(errBuf.String(), "Usage of plan") {
+			t.Fatalf("xzhi plan --help expected 0 with usage, got %d out=%q err=%q", code, out.String(), errBuf.String())
 		}
 	}
 

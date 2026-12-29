@@ -477,8 +477,8 @@ func TestBoundArchitectureRequiresLockedDefaultRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	bindingSHA := architecture.Digest(binding)
-	_, cleanup, err := bindArchitecture(Options{RepoPath: repo, RulesPackDir: pack, XzhiVersion: "0.4.0",
-		ArchUnitBindingsSHA256: bindingSHA}, config, architecture.PolicyDigest(architecture.Digest(manifest), bindingSHA))
+	_, _, cleanup, err := bindArchitecture(Options{RepoPath: repo, RulesPackDir: pack, XzhiVersion: "0.4.0",
+		ArchUnitBindingsSHA256: bindingSHA}, config, architecture.PolicyDigest(architecture.Digest(manifest), bindingSHA), nil)
 	defer cleanup()
 	if err == nil || err.Error() != "architecture_binding_rules_missing" {
 		t.Fatalf("missing locked rules must fail closed, got %v", err)
@@ -666,6 +666,13 @@ func TestCIAntiBypassToolDigestAndPolicyDigestWithoutBindings(t *testing.T) {
 
 func TestCIAntiBypassVerifyHeadAndExpectedTargetSHA(t *testing.T) {
 	f := setupCIFixture(t)
+	packDir, packSHA := createTestRulesPackWithGitleaks(t, "2026.12.3", "0.4.0")
+	manifestPath, manifestSHA := writeTestManifestFile(t, map[string]map[string]any{
+		"rule_runner_jdk": {"version": "21.0.8", "path": filepath.Join(f.jre, "bin", "java"), "sha256": fileSHA256Test(t, filepath.Join(f.jre, "bin", "java"))},
+		"pmd":             {"version": "7.7.0", "path": f.pmdBin, "sha256": fileSHA256Test(t, f.pmdBin)},
+		"spotless_cli":    {"version": "3.1.1", "path": f.spotlessJar, "sha256": fileSHA256Test(t, f.spotlessJar)},
+		"archunit_runner": {"version": "1.3.0", "path": f.archJar, "sha256": fileSHA256Test(t, f.archJar)},
+	})
 	runGitTest(t, f.repo, "init", "-b", "main")
 	runGitTest(t, f.repo, "add", ".")
 	runGitTest(t, f.repo, "commit", "-m", "chore: commit a")
@@ -680,8 +687,12 @@ func TestCIAntiBypassVerifyHeadAndExpectedTargetSHA(t *testing.T) {
 
 	writePlanWithSubject := func(subj verdict.Subject) string {
 		t.Helper()
-		p, plan := writeCIPlanFile(t, []verdict.CheckExpectation{ciExpectation("pmd", "", true)})
+		exp := ciExpectation("pmd", "", true)
+		exp.RequireNonzeroExecuted = true
+		p, plan := writeCIPlanFile(t, []verdict.CheckExpectation{exp})
 		plan.Subject = subj
+		plan.ToolDigest = manifestSHA
+		plan.PolicyDigest = packSHA
 		b, _ := json.Marshal(plan)
 		if err := os.WriteFile(p, b, 0o600); err != nil {
 			t.Fatal(err)
@@ -691,28 +702,42 @@ func TestCIAntiBypassVerifyHeadAndExpectedTargetSHA(t *testing.T) {
 
 	// HEAD (shaB) != TargetSHA (shaA) => subject_head_mismatch with 0 tool calls.
 	planMismatch := writePlanWithSubject(verdict.Subject{Kind: "commit_range", ObjectFormat: "sha1", BaseSHA: shaA, TargetSHA: shaA})
-	opts := ciOptionsWithTools(planMismatch, f, executil.SystemRunner{})
-	opts.VerifyHead = true
-	opts.CompileOK = true
-	opts.CompileOKSet = true
-	outMismatch := Run(context.Background(), opts)
+	outMismatch := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planMismatch, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		ExpectedChecks: []string{"pmd"}, VerifyHead: true, CompileOK: true, CompileOKSet: true,
+		Runner: executil.SystemRunner{},
+	})
 	if outMismatch.ExitCode != 2 || !strings.Contains(string(outMismatch.JSON), "subject_head_mismatch") {
 		t.Fatalf("HEAD mismatch expected subject_head_mismatch/2, got %d: %s", outMismatch.ExitCode, outMismatch.JSON)
 	}
 
 	// ExpectedTargetSHA mismatch => subject_head_mismatch.
 	planB := writePlanWithSubject(verdict.Subject{Kind: "commit_range", ObjectFormat: "sha1", BaseSHA: shaA, TargetSHA: shaB})
-	optsExp := ciOptionsWithTools(planB, f, executil.SystemRunner{})
-	optsExp.VerifyHead = true
-	optsExp.ExpectedTargetSHA = shaA
-	optsExp.CompileOK = true
-	optsExp.CompileOKSet = true
-	outExp := Run(context.Background(), optsExp)
+	outExp := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planB, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		ExpectedChecks: []string{"pmd"}, VerifyHead: true, ExpectedTargetSHA: shaA,
+		CompileOK: true, CompileOKSet: true, Runner: executil.SystemRunner{},
+	})
 	if outExp.ExitCode != 2 || !strings.Contains(string(outExp.JSON), "subject_head_mismatch") {
 		t.Fatalf("ExpectedTargetSHA mismatch expected subject_head_mismatch/2, got %d: %s", outExp.ExitCode, outExp.JSON)
 	}
 
-	// Exact match (including MergeResultSHA == HEAD) proceeds and passes.
+	// Subdirectory of git repo rejected as subject_repo_not_toplevel (P1-3).
+	subDir := filepath.Join(f.repo, "src")
+	outSub := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planB, RepoPath: subDir,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		ExpectedChecks: []string{"pmd"}, VerifyHead: true, ExpectedTargetSHA: shaB,
+		CompileOK: true, CompileOKSet: true, Runner: executil.SystemRunner{},
+	})
+	if outSub.ExitCode != 2 || !strings.Contains(string(outSub.JSON), "subject_repo_not_toplevel") {
+		t.Fatalf("subdir RepoPath expected subject_repo_not_toplevel/2, got %d: %s", outSub.ExitCode, outSub.JSON)
+	}
+
+	// Exact match (including MergeResultSHA == HEAD on detached HEAD) proceeds and passes (P1-3).
+	runGitTest(t, f.repo, "checkout", "--detach", shaB)
 	pmdPassRunner := &ciStubRunner{fn: func(ctx context.Context, spec executil.Spec) (executil.Result, error) {
 		if filepath.Base(spec.Path) == "git" {
 			return executil.SystemRunner{}.Run(ctx, spec)
@@ -725,30 +750,53 @@ func TestCIAntiBypassVerifyHeadAndExpectedTargetSHA(t *testing.T) {
 		return executil.Result{ExitCode: 0}, nil
 	}}
 	planMerge := writePlanWithSubject(verdict.Subject{Kind: "commit_range", ObjectFormat: "sha1", BaseSHA: shaA, TargetSHA: shaA, MergeResultSHA: shaB})
-	optsOK := ciOptionsWithTools(planMerge, f, pmdPassRunner)
-	optsOK.VerifyHead = true
-	optsOK.ExpectedTargetSHA = shaB
-	optsOK.CompileOK = true
-	optsOK.CompileOKSet = true
-	outOK := Run(context.Background(), optsOK)
+	outOK := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planMerge, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		ExpectedChecks: []string{"pmd"}, VerifyHead: true, ExpectedTargetSHA: shaB,
+		CompileOK: true, CompileOKSet: true, Runner: pmdPassRunner,
+	})
 	if outOK.ExitCode != 0 {
-		t.Fatalf("matching MergeResultSHA == HEAD expected PASS/0, got %d: %s", outOK.ExitCode, outOK.JSON)
+		t.Fatalf("matching MergeResultSHA == detached HEAD expected PASS/0, got %d: %s", outOK.ExitCode, outOK.JSON)
 	}
 }
 
 func TestCIAntiBypassCentralPolicyIgnoresRepoConfigAndBlocksDowngrade(t *testing.T) {
 	f := setupCIFixture(t)
+	packDir, packSHA := createTestRulesPackWithGitleaks(t, "2026.12.3", "0.4.0")
+	manifestPath, manifestSHA := writeTestManifestFile(t, map[string]map[string]any{
+		"rule_runner_jdk": {"version": "21.0.8", "path": filepath.Join(f.jre, "bin", "java"), "sha256": fileSHA256Test(t, filepath.Join(f.jre, "bin", "java"))},
+		"pmd":             {"version": "7.7.0", "path": f.pmdBin, "sha256": fileSHA256Test(t, f.pmdBin)},
+		"spotless_cli":    {"version": "3.1.1", "path": f.spotlessJar, "sha256": fileSHA256Test(t, f.spotlessJar)},
+		"archunit_runner": {"version": "1.3.0", "path": f.archJar, "sha256": fileSHA256Test(t, f.archJar)},
+	})
 	// PR attempts to disable PMD in repo's .xiezhi/config.yaml.
 	if err := os.WriteFile(filepath.Join(f.repo, ".xiezhi", "config.yaml"), []byte("schema_version: 1\nrules:\n  gitleaks: block\n  pmd: off\n  spotless: off\n  archunit: off\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	policyPath := filepath.Join(t.TempDir(), "central-policy.yaml")
-	if err := os.WriteFile(policyPath, []byte("schema_version: 1\nrules:\n  gitleaks: block\n  pmd: block\n  spotless: block\n  archunit: block\n"), 0o600); err != nil {
+	if err := os.WriteFile(policyPath, []byte("schema_version: 1\nrules:\n  gitleaks: block\n  pmd: block\n  spotless: block\n  archunit: block\n  enforcer: warn\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. With --policy-config, repo .xiezhi/config.yaml is ignored and PMD still runs & blocks.
-	planBlock, _ := writeCIPlanFile(t, []verdict.CheckExpectation{ciExpectation("pmd", "", true)})
+	writeProtectedPlan := func(exps []verdict.CheckExpectation, approvedEmpty string) string {
+		t.Helper()
+		p, plan := writeCIPlanFile(t, exps)
+		plan.ToolDigest = manifestSHA
+		plan.PolicyDigest = packSHA
+		plan.ApprovedEmptyReason = approvedEmpty
+		b, _ := json.Marshal(plan)
+		_ = os.WriteFile(p, b, 0o600)
+		return p
+	}
+	blockExp := func(id, mod string) verdict.CheckExpectation {
+		e := ciExpectation(id, mod, true)
+		e.RequireNonzeroExecuted = true
+		return e
+	}
+
+	// 1. With --policy-config + --checks pmd, repo .xiezhi/config.yaml is ignored and PMD still runs & blocks.
+	planBlock := writeProtectedPlan([]verdict.CheckExpectation{blockExp("pmd", "")}, "")
 	pmdViolRunner := &ciStubRunner{fn: func(ctx context.Context, spec executil.Spec) (executil.Result, error) {
 		if spec.Path == f.pmdBin {
 			_ = os.WriteFile(ciArgAfter(spec.Args, "-r"), []byte(f.pmdReportXML), 0o600)
@@ -757,65 +805,300 @@ func TestCIAntiBypassCentralPolicyIgnoresRepoConfigAndBlocksDowngrade(t *testing
 		t.Fatalf("unexpected invocation: %s %v", spec.Path, spec.Args)
 		return executil.Result{ExitCode: 0}, nil
 	}}
-	opts := ciOptionsWithTools(planBlock, f, pmdViolRunner)
-	opts.PolicyConfigPath = policyPath
-	opts.CompileOK = true
-	opts.CompileOKSet = true
-	out := Run(context.Background(), opts)
+	out := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planBlock, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"pmd"},
+		CompileOK: true, CompileOKSet: true, Runner: pmdViolRunner,
+	})
 	if out.ExitCode != 1 {
 		t.Fatalf("central policy must override repo pmd=off and block (1), got %d: %s", out.ExitCode, out.JSON)
 	}
 
-	// 2. Plan downgrading PMD to warn while central policy is block => rejected via ValidatePolicyUpgrade.
-	planWarn, _ := writeCIPlanFile(t, []verdict.CheckExpectation{
-		{CheckID: "pmd", Module: "", Required: false, Level: "warn", Applicable: true},
-	})
-	// ApprovedEmptyReason needed to pass ValidatePlan so ValidatePolicyUpgrade is reached.
-	{
-		raw, _ := os.ReadFile(planWarn)
-		var p verdict.CheckPlan
-		_ = json.Unmarshal(raw, &p)
-		p.ApprovedEmptyReason = "attempted_downgrade"
-		nb, _ := json.Marshal(p)
-		_ = os.WriteFile(planWarn, nb, 0o600)
-	}
 	noRun := &ciStubRunner{}
-	optsWarn := ciOptionsWithTools(planWarn, f, noRun)
-	optsWarn.PolicyConfigPath = policyPath
-	optsWarn.CompileOK = true
-	optsWarn.CompileOKSet = true
-	outWarn := Run(context.Background(), optsWarn)
+
+	// 2. Plan downgrading PMD to warn while central policy is block => rejected via ValidatePolicyUpgrade.
+	planWarn := writeProtectedPlan([]verdict.CheckExpectation{
+		{CheckID: "pmd", Module: "", Required: false, Level: "warn", Applicable: true, RequireNonzeroExecuted: true},
+	}, "attempted_downgrade")
+	outWarn := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planWarn, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"pmd"},
+		CompileOK: true, CompileOKSet: true, Runner: noRun,
+	})
 	if outWarn.ExitCode != 2 || !strings.Contains(string(outWarn.JSON), "policy_upgrade_downgraded") || len(noRun.specs) != 0 {
 		t.Fatalf("plan level downgrade expected policy_upgrade_downgraded/2 with 0 calls, got %d: %s", outWarn.ExitCode, outWarn.JSON)
 	}
 
 	// 3. Plan marking PMD inapplicable on a Java repo while central policy is block => rejected.
-	planDisable, _ := writeCIPlanFile(t, []verdict.CheckExpectation{
+	planDisable := writeProtectedPlan([]verdict.CheckExpectation{
 		{CheckID: "pmd", Module: "", Required: false, Level: "warn", Applicable: false, ApplicabilityReason: "fake"},
+	}, "fake")
+	outDis := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planDisable, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"pmd"},
+		CompileOK: true, CompileOKSet: true, Runner: noRun,
 	})
-	{
-		raw, _ := os.ReadFile(planDisable)
-		var p verdict.CheckPlan
-		_ = json.Unmarshal(raw, &p)
-		p.ApprovedEmptyReason = "fake"
-		nb, _ := json.Marshal(p)
-		_ = os.WriteFile(planDisable, nb, 0o600)
-	}
-	optsDis := ciOptionsWithTools(planDisable, f, noRun)
-	optsDis.PolicyConfigPath = policyPath
-	optsDis.CompileOK = true
-	optsDis.CompileOKSet = true
-	outDis := Run(context.Background(), optsDis)
 	if outDis.ExitCode != 2 || !strings.Contains(string(outDis.JSON), "policy_upgrade_disabled_expectation") || len(noRun.specs) != 0 {
 		t.Fatalf("plan disabling java check expected policy_upgrade_disabled_expectation/2, got %d: %s", outDis.ExitCode, outDis.JSON)
 	}
 
-	// 4. Policy config inside checked repo is rejected.
-	optsInRepo := ciOptionsWithTools(planBlock, f, noRun)
-	optsInRepo.PolicyConfigPath = filepath.Join(f.repo, ".xiezhi", "config.yaml")
-	outInRepo := Run(context.Background(), optsInRepo)
+	// 4. P1-1: Independent baseline catches omitted checks (plan has only pmd, scope requires java).
+	outOmitted := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planBlock, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"java"},
+		CompileOK: true, CompileOKSet: true, Runner: noRun,
+	})
+	if outOmitted.ExitCode != 2 || !strings.Contains(string(outOmitted.JSON), "policy_upgrade_removed_expectation") || len(noRun.specs) != 0 {
+		t.Fatalf("omitted spotless/archunit expected policy_upgrade_removed_expectation/2, got %d: %s", outOmitted.ExitCode, outOmitted.JSON)
+	}
+
+	// 5. P1-1: Independent baseline catches narrowed module scope ("core" instead of whole-repo "").
+	planNarrow := writeProtectedPlan([]verdict.CheckExpectation{blockExp("pmd", "core")}, "")
+	outNarrow := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planNarrow, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"pmd"},
+		CompileOK: true, CompileOKSet: true, Runner: noRun,
+	})
+	if outNarrow.ExitCode != 2 || !strings.Contains(string(outNarrow.JSON), "policy_upgrade_removed_expectation") || len(noRun.specs) != 0 {
+		t.Fatalf("narrowed module scope expected policy_upgrade_removed_expectation/2, got %d: %s", outNarrow.ExitCode, outNarrow.JSON)
+	}
+
+	// 6. P1-1: Central policy enabling enforcer=block on Maven repo catches plan omitting enforcer.
+	enforcerPolicy := filepath.Join(t.TempDir(), "enforcer-policy.json")
+	if err := os.WriteFile(enforcerPolicy, []byte(`{"schema_version":1,"rules":{"gitleaks":"block","pmd":"block","spotless":"block","archunit":"block","enforcer":"block"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	planNoEnforcer := writeProtectedPlan([]verdict.CheckExpectation{
+		blockExp("pmd", ""), blockExp("spotless", ""), blockExp("archunit", ""),
+	}, "")
+	outNoEnf := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planNoEnforcer, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: enforcerPolicy, ExpectedChecks: []string{"java"},
+		CompileOK: true, CompileOKSet: true, Runner: noRun,
+	})
+	if outNoEnf.ExitCode != 2 || !strings.Contains(string(outNoEnf.JSON), "policy_upgrade_removed_expectation") || len(noRun.specs) != 0 {
+		t.Fatalf("omitted central enforcer=block expected policy_upgrade_removed_expectation/2, got %d: %s", outNoEnf.ExitCode, outNoEnf.JSON)
+	}
+
+	// 7. P1-1: Downgrading require_nonzero_executed to false is rejected.
+	planZero := writeProtectedPlan([]verdict.CheckExpectation{ciExpectation("pmd", "", true)}, "")
+	outZero := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planZero, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"pmd"},
+		CompileOK: true, CompileOKSet: true, Runner: noRun,
+	})
+	if outZero.ExitCode != 2 || !strings.Contains(string(outZero.JSON), "policy_upgrade_downgraded_nonzero") || len(noRun.specs) != 0 {
+		t.Fatalf("downgraded require_nonzero_executed expected policy_upgrade_downgraded_nonzero/2, got %d: %s", outZero.ExitCode, outZero.JSON)
+	}
+
+	// 8. Policy config inside checked repo is rejected.
+	outInRepo := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planBlock, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: filepath.Join(f.repo, ".xiezhi", "config.yaml"),
+		Runner: noRun,
+	})
 	if outInRepo.ExitCode != 2 || !strings.Contains(string(outInRepo.JSON), "policy_config_in_repo_forbidden") {
 		t.Fatalf("repo-local policy config expected policy_config_in_repo_forbidden/2, got %d: %s", outInRepo.ExitCode, outInRepo.JSON)
+	}
+}
+
+func TestCIAntiBypassProtectedArchUnitBaselineAndManifestLock(t *testing.T) {
+	f := setupCIFixture(t)
+	packDir, packSHA := createTestRulesPackWithGitleaks(t, "2026.12.3", "0.4.0")
+	manifestPath, manifestSHA := writeTestManifestFile(t, map[string]map[string]any{
+		"rule_runner_jdk": {"version": "21.0.8", "path": filepath.Join(f.jre, "bin", "java"), "sha256": fileSHA256Test(t, filepath.Join(f.jre, "bin", "java"))},
+		"archunit_runner": {"version": "1.3.0", "path": f.archJar, "sha256": fileSHA256Test(t, f.archJar)},
+	})
+	policyPath := filepath.Join(t.TempDir(), "policy.yaml")
+	_ = os.WriteFile(policyPath, []byte("schema_version: 1\nrules:\n  gitleaks: block\n  pmd: block\n  spotless: block\n  archunit: block\n"), 0o600)
+
+	exp := ciExpectation("archunit", "", true)
+	exp.RequireNonzeroExecuted = true
+	planPath, plan := writeCIPlanFile(t, []verdict.CheckExpectation{exp})
+	plan.ToolDigest = manifestSHA
+	plan.PolicyDigest = packSHA
+	pb, _ := json.Marshal(plan)
+	_ = os.WriteFile(planPath, pb, 0o600)
+
+	// P0-5: PR adds .xiezhi/archunit-baseline inside repo -> protected CI ignores it and records audit flag.
+	repoBaseline := filepath.Join(f.repo, ".xiezhi", "archunit-baseline")
+	if err := os.MkdirAll(repoBaseline, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoBaseline, "violations.txt"), []byte("suppressed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawBaselineFlag bool
+	archRunner := &ciStubRunner{fn: func(ctx context.Context, spec executil.Spec) (executil.Result, error) {
+		for _, a := range spec.Args {
+			if strings.HasPrefix(a, "--baseline-dir=") {
+				sawBaselineFlag = true
+			}
+		}
+		_ = os.WriteFile(ciArgPrefix(spec.Args, "--report="), []byte(f.archReport), 0o600)
+		return executil.Result{ExitCode: 0}, nil
+	}}
+	resPath := filepath.Join(t.TempDir(), "arch-results.json")
+	out := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planPath, ResultsOutPath: resPath, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"archunit"},
+		CompileOK: true, CompileOKSet: true, Runner: archRunner,
+	})
+	if out.ExitCode != 0 {
+		t.Fatalf("expected PASS/0 ignoring PR baseline, got %d: %s", out.ExitCode, out.JSON)
+	}
+	if sawBaselineFlag {
+		t.Fatal("protected CI mode must NOT pass PR worktree .xiezhi/archunit-baseline to archunit-runner")
+	}
+	evBytes, err := os.ReadFile(resPath + ".evidence.json")
+	if err != nil || !strings.Contains(string(evBytes), `"ignored_repo_archunit_baseline": true`) {
+		t.Fatalf("expected ignored_repo_archunit_baseline audit marker in %s (err=%v)", evBytes, err)
+	}
+
+	// P0-5: Explicit --archunit-baseline pointing inside repo fails closed.
+	noRun := &ciStubRunner{}
+	outInRepoBase := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planPath, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"archunit"},
+		ArchUnitBaseline: repoBaseline, CompileOK: true, CompileOKSet: true, Runner: noRun,
+	})
+	if outInRepoBase.ExitCode != 2 || !strings.Contains(string(outInRepoBase.JSON), "archunit_baseline_in_repo_forbidden") || len(noRun.specs) != 0 {
+		t.Fatalf("repo-local --archunit-baseline expected archunit_baseline_in_repo_forbidden/2, got %d: %s", outInRepoBase.ExitCode, outInRepoBase.JSON)
+	}
+
+	// P0-5: Explicit trusted --archunit-baseline outside repo IS passed to archunit-runner.
+	trustedBaseline := t.TempDir()
+	sawBaselineFlag = false
+	outTrustedBase := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planPath, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"archunit"},
+		ArchUnitBaseline: trustedBaseline, CompileOK: true, CompileOKSet: true, Runner: archRunner,
+	})
+	if outTrustedBase.ExitCode != 0 || !sawBaselineFlag {
+		t.Fatalf("trusted external baseline expected PASS with --baseline-dir passed, got rc=%d saw=%v out=%s", outTrustedBase.ExitCode, sawBaselineFlag, outTrustedBase.JSON)
+	}
+
+	// P1-2: Protected mode requires --manifest and --rules-pack, and blocks CLI tool overrides.
+	outNoMan := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planPath, RepoPath: f.repo,
+		RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"archunit"}, Runner: noRun,
+	})
+	if outNoMan.ExitCode != 2 || !strings.Contains(string(outNoMan.JSON), "manifest_required") {
+		t.Fatalf("protected mode without manifest expected manifest_required/2, got %d: %s", outNoMan.ExitCode, outNoMan.JSON)
+	}
+	outNoPack := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planPath, RepoPath: f.repo,
+		ManifestPath: manifestPath, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"archunit"}, Runner: noRun,
+	})
+	if outNoPack.ExitCode != 2 || !strings.Contains(string(outNoPack.JSON), "rules_pack_required") {
+		t.Fatalf("protected mode without rules-pack expected rules_pack_required/2, got %d: %s", outNoPack.ExitCode, outNoPack.JSON)
+	}
+	outOverride := Run(context.Background(), Options{
+		Stage: "ci", PlanPath: planPath, RepoPath: f.repo,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"archunit"},
+		ArchUnitJar: filepath.Join(t.TempDir(), "evil-archunit.jar"), Runner: noRun,
+	})
+	if outOverride.ExitCode != 2 || !strings.Contains(string(outOverride.JSON), "manifest_tool_override_forbidden") {
+		t.Fatalf("CLI override of manifest tool expected manifest_tool_override_forbidden/2, got %d: %s", outOverride.ExitCode, outOverride.JSON)
+	}
+}
+
+func TestCIPlanMavenPomOnlyAndMergeResultSHAParity(t *testing.T) {
+	packDir, _ := createTestRulesPackWithGitleaks(t, "2026.12.3", "0.4.0")
+	argsLog := filepath.Join(t.TempDir(), "gl-args.txt")
+	glStub := filepath.Join(t.TempDir(), "gitleaks")
+	if err := os.WriteFile(glStub, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \""+argsLog+"\"\nprintf '[]'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath, _ := writeTestManifestFile(t, map[string]map[string]any{
+		"gitleaks": {"version": "8.30.1", "path": glStub, "sha256": fileSHA256Test(t, glStub)},
+	})
+
+	// P1-5: Repo with pom.xml ONLY (no .java files pre-build) must NOT be approved empty.
+	pomRepo := t.TempDir()
+	if err := os.WriteFile(filepath.Join(pomRepo, "pom.xml"), []byte("<project/>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pomPlan, err := GeneratePlan(PlanOptions{
+		RepoPath:     pomRepo,
+		TargetSHA:    strings.Repeat("1", 40),
+		ManifestPath: manifestPath,
+		RulesPackDir: packDir,
+		XzhiVersion:  "0.4.0",
+		Checks:       []string{"java"},
+	})
+	if err != nil {
+		t.Fatalf("GeneratePlan(pom-only repo): %v", err)
+	}
+	if pomPlan.ApprovedEmptyReason != "" {
+		t.Fatalf("pom-only repo must not have approved_empty_reason, got %q", pomPlan.ApprovedEmptyReason)
+	}
+	for _, exp := range pomPlan.Expectations {
+		if !exp.Applicable || !exp.Required || exp.ApplicabilityReason != "maven_pom_detected" {
+			t.Fatalf("pom-only expectation should be applicable/required/maven_pom_detected, got %+v", exp)
+		}
+	}
+
+	// P1-3: When MergeResultSHA is set, BOTH --verify-head and gitleaks scan use MergeResultSHA.
+	repo := t.TempDir()
+	runGitTest(t, repo, "init", "-b", "main")
+	_ = os.WriteFile(filepath.Join(repo, "a.txt"), []byte("base\n"), 0o644)
+	runGitTest(t, repo, "add", "a.txt")
+	runGitTest(t, repo, "commit", "-m", "chore: base")
+	baseSHA := runGitTest(t, repo, "rev-parse", "HEAD")
+
+	_ = os.WriteFile(filepath.Join(repo, "b.txt"), []byte("pr\n"), 0o644)
+	runGitTest(t, repo, "add", "b.txt")
+	runGitTest(t, repo, "commit", "-m", "feat: pr")
+	prSHA := runGitTest(t, repo, "rev-parse", "HEAD")
+
+	_ = os.WriteFile(filepath.Join(repo, "c.txt"), []byte("merge\n"), 0o644)
+	runGitTest(t, repo, "add", "c.txt")
+	runGitTest(t, repo, "commit", "-m", "chore: merge result")
+	mergeSHA := runGitTest(t, repo, "rev-parse", "HEAD")
+
+	policyPath := filepath.Join(t.TempDir(), "policy.yaml")
+	_ = os.WriteFile(policyPath, []byte("schema_version: 1\nrules:\n  gitleaks: block\n"), 0o600)
+
+	glPlan, err := GeneratePlan(PlanOptions{
+		RepoPath: repo, BaseSHA: baseSHA, TargetSHA: prSHA, MergeResultSHA: mergeSHA,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, Checks: []string{"gitleaks"},
+	})
+	if err != nil {
+		t.Fatalf("GeneratePlan with MergeResultSHA: %v", err)
+	}
+	planFile := filepath.Join(t.TempDir(), "merge-plan.json")
+	pb, _ := json.Marshal(glPlan)
+	_ = os.WriteFile(planFile, pb, 0o600)
+
+	out := Run(context.Background(), Options{
+		Stage: "ci", RepoPath: repo, PlanPath: planFile,
+		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"gitleaks"},
+		VerifyHead: true, ExpectedTargetSHA: mergeSHA,
+	})
+	if out.ExitCode != 0 {
+		t.Fatalf("MergeResultSHA gitleaks check expected PASS/0, got %d: %s", out.ExitCode, out.JSON)
+	}
+	captured, err := os.ReadFile(argsLog)
+	if err != nil || !strings.Contains(string(captured), baseSHA+".."+mergeSHA) {
+		t.Fatalf("gitleaks must scan base..MergeResultSHA (%s..%s), got args:\n%s", baseSHA, mergeSHA, captured)
 	}
 }
 

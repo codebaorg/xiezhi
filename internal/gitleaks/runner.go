@@ -180,6 +180,13 @@ func isolatedEnv(isoDir, trustedPath string, extra ...string) []string {
 		"LC_ALL=C",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_COUNT=3",
+		"GIT_CONFIG_KEY_0=core.attributesfile",
+		"GIT_CONFIG_VALUE_0=/dev/null",
+		"GIT_CONFIG_KEY_1=diff.noprefix",
+		"GIT_CONFIG_VALUE_1=false",
+		"GIT_CONFIG_KEY_2=diff.mnemonicPrefix",
+		"GIT_CONFIG_VALUE_2=false",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_NO_REPLACE_OBJECTS=1",
 		"GIT_OPTIONAL_LOCKS=0",
@@ -335,9 +342,21 @@ func hasDotDotSegment(p string) bool {
 	return false
 }
 
+func sameResolvedPath(a, b string) bool {
+	resolve := func(p string) string {
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(real)
+		}
+		return filepath.Clean(p)
+	}
+	return resolve(a) == resolve(b)
+}
+
 // ScanCommitRange executes locked-version Gitleaks against an explicit base..target commit range for CI.
-// It validates commit OIDs, refuses symlink repo roots and unapproved repo .gitleaksignore files,
-// always passes --ignore-gitleaks-allow, and returns UNCOVERED (never silent PASS) on empty ranges.
+// It enforces an exact non-shallow worktree root, validates commit OIDs and history connectivity,
+// refuses symlink repo roots and unapproved repo .gitleaksignore files, scans merge-commit diffs
+// and text-forced diffs against .gitattributes/external-diff bypasses, always passes
+// --ignore-gitleaks-allow, and returns UNCOVERED (never silent PASS) on empty ranges.
 func ScanCommitRange(ctx context.Context, runner executil.Runner, opts CommitRangeOptions) ScanResult {
 	if runner == nil {
 		runner = executil.SystemRunner{}
@@ -414,6 +433,45 @@ func ScanCommitRange(ctx context.Context, runner executil.Runner, opts CommitRan
 	_ = os.Chmod(gitIsoDir, 0o700)
 	gitEnv := isolatedEnv(gitIsoDir, trustedPath)
 
+	// Enforce exact repository worktree root (reject subdirectories and parent-repo discovery).
+	topRes, topErr := runner.Run(ctx, executil.Spec{
+		Path:           gitBin,
+		Args:           []string{"rev-parse", "--show-toplevel"},
+		Dir:            opts.RepoRoot,
+		Env:            gitEnv,
+		Timeout:        opts.Timeout,
+		MaxStdoutBytes: 4096,
+		MaxStderrBytes: 4096,
+	})
+	if topErr != nil || topRes.TimedOut || topRes.Canceled || topRes.ExitCode != 0 {
+		return ScanResult{Status: verdict.StatusError, Reason: "gitleaks_repo_root_not_toplevel"}
+	}
+	topDir := safeio.StripSingleCRLF(string(topRes.Stdout))
+	if topDir == "" || !sameResolvedPath(opts.RepoRoot, topDir) {
+		return ScanResult{Status: verdict.StatusError, Reason: "gitleaks_repo_root_not_toplevel"}
+	}
+
+	// Refuse shallow repositories where intermediate commit history may be truncated.
+	shRes, shErr := runner.Run(ctx, executil.Spec{
+		Path:           gitBin,
+		Args:           []string{"rev-parse", "--is-shallow-repository"},
+		Dir:            opts.RepoRoot,
+		Env:            gitEnv,
+		Timeout:        opts.Timeout,
+		MaxStdoutBytes: 1024,
+		MaxStderrBytes: 4096,
+	})
+	if shErr != nil || shRes.TimedOut || shRes.Canceled || shRes.ExitCode != 0 {
+		return ScanResult{Status: verdict.StatusError, Reason: "gitleaks_shallow_probe_failed"}
+	}
+	switch safeio.StripSingleCRLF(string(shRes.Stdout)) {
+	case "false":
+	case "true":
+		return ScanResult{Status: verdict.StatusUncovered, Reason: "gitleaks_shallow_repository"}
+	default:
+		return ScanResult{Status: verdict.StatusError, Reason: "gitleaks_shallow_probe_failed"}
+	}
+
 	for _, item := range []struct {
 		sha    string
 		reason string
@@ -433,6 +491,20 @@ func ScanCommitRange(ctx context.Context, runner executil.Runner, opts CommitRan
 		if cfErr != nil || cf.TimedOut || cf.Canceled || cf.ExitCode != 0 || safeio.StripSingleCRLF(string(cf.Stdout)) != "commit" {
 			return ScanResult{Status: verdict.StatusError, Reason: item.reason}
 		}
+	}
+
+	// Confirm base and target share a reachable merge-base so history in base..target is connected.
+	mbRes, mbErr := runner.Run(ctx, executil.Spec{
+		Path:           gitBin,
+		Args:           []string{"merge-base", opts.BaseSHA, opts.TargetSHA},
+		Dir:            opts.RepoRoot,
+		Env:            gitEnv,
+		Timeout:        opts.Timeout,
+		MaxStdoutBytes: 1024,
+		MaxStderrBytes: 4096,
+	})
+	if mbErr != nil || mbRes.TimedOut || mbRes.Canceled || mbRes.ExitCode != 0 || !isValidLowerHexOID(safeio.StripSingleCRLF(string(mbRes.Stdout)), oidLen) {
+		return ScanResult{Status: verdict.StatusUncovered, Reason: "gitleaks_commit_history_incomplete"}
 	}
 
 	rangeSpec := opts.BaseSHA + ".." + opts.TargetSHA
@@ -456,9 +528,13 @@ func ScanCommitRange(ctx context.Context, runner executil.Runner, opts CommitRan
 		return ScanResult{Status: verdict.StatusUncovered, Reason: "gitleaks_empty_commit_range"}
 	}
 
+	// Force merge-commit diffs (--diff-merges=first-parent) and text patches without
+	// external diff or textconv drivers so merge-only secrets and .gitattributes binary/-diff
+	// markers cannot produce false PASS outcomes.
+	logOpts := "--diff-merges=first-parent --text --no-ext-diff --no-textconv " + rangeSpec
 	args := []string{
 		"git",
-		"--log-opts=" + rangeSpec,
+		"--log-opts=" + logOpts,
 		"--redact=100",
 		"--no-banner",
 		"--no-color",

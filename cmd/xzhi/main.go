@@ -35,7 +35,7 @@ var stageAllowedFlags = map[string]map[string]bool{
 	"commit-msg": {"stage": true, "repo": true, "config": true, "msg-file": true, "json": true},
 	"pre-push":   {"stage": true, "repo": true, "config": true, "json": true},
 	"ci": {
-		"stage": true, "plan": true, "results-out": true, "repo": true, "config": true, "policy-config": true, "json": true,
+		"stage": true, "plan": true, "results-out": true, "repo": true, "config": true, "policy-config": true, "checks": true, "json": true,
 		"verify-head": true, "expected-target-sha": true,
 		"gitleaks-bin": true, "gitleaks-sha256": true, "gitleaks-config": true, "gitleaks-ignore": true,
 		"manifest": true, "rules-pack": true, "rules-version": true, "rules-sha256": true,
@@ -234,6 +234,8 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 	repo := fs.String("repo", "", "target repository path")
 	cfgPath := fs.String("config", "", "explicit config json path")
 	policyCfgPath := fs.String("policy-config", "", "trusted central policy config path (ci stage)")
+	var checksFlag multiOnceFlag
+	fs.Var(&checksFlag, "checks", "comma-separated protected check scope (ci stage)")
 	planPath := fs.String("plan", "", "check plan json path")
 	resultsOut := fs.String("results-out", "", "optional path to write ResultBundle JSON")
 	verifyHead := fs.Bool("verify-head", false, "verify git HEAD matches plan subject SHA (ci stage)")
@@ -313,7 +315,7 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 			emptyPathFlag = true
 		}
 		switch f.Name {
-		case "repo", "policy-config", "expected-target-sha", "gitleaks-bin", "gitleaks-sha256", "gitleaks-config", "gitleaks-ignore",
+		case "repo", "policy-config", "checks", "expected-target-sha", "gitleaks-bin", "gitleaks-sha256", "gitleaks-config", "gitleaks-ignore",
 			"manifest", "rules-pack", "rules-version", "rules-sha256", "jre21-home", "pmd-bin", "pmd-ruleset", "spotless-jar",
 			"formatter-xml", "archunit-jar", "archunit-config", "archunit-baseline", "archunit-bindings", "archunit-bindings-sha256",
 			"build-bin", "build-jdk", "maven-repo-local":
@@ -354,12 +356,18 @@ func cmdCheck(args []string, ctx context.Context, stdin io.Reader, stdout, stder
 		}
 	}
 
+	var expectedChecks []string
+	if checksFlag.set {
+		expectedChecks = []string{checksFlag.val}
+	}
+
 	out := check.Run(ctx, check.Options{
 		Stage:                  stageFlag.val,
 		Client:                 *client,
 		RepoPath:               *repo,
 		ConfigPath:             *cfgPath,
 		PolicyConfigPath:       *policyCfgPath,
+		ExpectedChecks:         expectedChecks,
 		PlanPath:               *planPath,
 		ResultsOutPath:         *resultsOut,
 		VerifyHead:             *verifyHead,
@@ -842,6 +850,11 @@ func cmdPlan(args []string, stdout, stderr io.Writer) int {
 		return writeMachineErr(stdout, "duplicate_flag")
 	}
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			fs.SetOutput(stderr)
+			fs.Usage()
+			return 0
+		}
 		return writeMachineErr(stdout, "invalid_plan_flags")
 	}
 	if fs.NArg() != 0 {

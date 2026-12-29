@@ -11,12 +11,7 @@ import (
 )
 
 // The binding digest must come from protected CI inputs, not the checked branch.
-func bindArchitecture(opts Options, configPath, policyDigest string) (string, func(), error) {
-	p, _, cleanup, err := bindArchitectureState(opts, configPath, policyDigest, nil)
-	return p, cleanup, err
-}
-
-func bindArchitectureState(opts Options, configPath, policyDigest string, verifiedPack *rulespack.Pack) (string, bool, func(), error) {
+func bindArchitecture(opts Options, configPath, policyDigest string, verifiedPack *rulespack.Pack) (string, bool, func(), error) {
 	cleanup := func() {}
 	p := opts.ArchUnitBindings
 	if p == "" {

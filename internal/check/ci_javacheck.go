@@ -107,14 +107,15 @@ func buildCITools(opts Options) ciTools {
 	}
 }
 
-func applyCIManifest(path string, tools *ciTools) (string, error) {
+func applyCIManifest(path string, tools *ciTools) (string, map[string]bool, error) {
 	if path == "" {
-		return "", nil
+		return "", nil, nil
 	}
 	m, manifestSHA, err := xzruntime.LoadManifestWithDigest(normalizeCLIPath(path))
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
+	verified := make(map[string]bool, 6)
 	// Verify every CI execution tool entry present in the manifest before any
 	// tool is launched. Any SHA-256/identity failure is fail-closed.
 	for _, name := range []string{"rule_runner_jdk", "pmd", "spotless_cli", "archunit_runner", "mvnd", "gitleaks"} {
@@ -123,7 +124,7 @@ func applyCIManifest(path string, tools *ciTools) (string, error) {
 			continue
 		}
 		if err := xzruntime.VerifyTool(e); err != nil {
-			return "", errManifestToolVerify
+			return "", nil, errManifestToolVerify
 		}
 		if name == "rule_runner_jdk" {
 			binBase := filepath.Base(filepath.Dir(e.Path))
@@ -132,49 +133,59 @@ func applyCIManifest(path string, tools *ciTools) (string, error) {
 				binOK = strings.EqualFold(binBase, "bin")
 			}
 			if !safeio.IsJavaExecutableBase(filepath.Base(e.Path)) || !binOK {
-				return "", errManifestToolVerify
+				return "", nil, errManifestToolVerify
 			}
 		}
+		verified[name] = true
 	}
-	if tools.jre21 == "" {
-		if e, ok := m.Tools["rule_runner_jdk"]; ok {
-			// Manifest records <jre-home>/bin/java as the verified executable.
-			tools.jre21 = filepath.Dir(filepath.Dir(e.Path))
+	lockToolPath := func(dst *string, manifestVal string) error {
+		if *dst == "" {
+			*dst = manifestVal
+			return nil
+		}
+		if !sameResolvedPathCI(*dst, manifestVal) {
+			return errManifestToolOverride
+		}
+		*dst = manifestVal
+		return nil
+	}
+	if e, ok := m.Tools["rule_runner_jdk"]; ok {
+		// Manifest records <jre-home>/bin/java as the verified executable.
+		if err := lockToolPath(&tools.jre21, filepath.Dir(filepath.Dir(e.Path))); err != nil {
+			return "", nil, err
 		}
 	}
-	if tools.pmdBin == "" {
-		if e, ok := m.Tools["pmd"]; ok {
-			tools.pmdBin = e.Path
+	if e, ok := m.Tools["pmd"]; ok {
+		if err := lockToolPath(&tools.pmdBin, e.Path); err != nil {
+			return "", nil, err
 		}
 	}
-	if tools.spotlessJar == "" {
-		if e, ok := m.Tools["spotless_cli"]; ok {
-			tools.spotlessJar = e.Path
+	if e, ok := m.Tools["spotless_cli"]; ok {
+		if err := lockToolPath(&tools.spotlessJar, e.Path); err != nil {
+			return "", nil, err
 		}
 	}
-	if tools.archunitJar == "" {
-		if e, ok := m.Tools["archunit_runner"]; ok {
-			tools.archunitJar = e.Path
+	if e, ok := m.Tools["archunit_runner"]; ok {
+		if err := lockToolPath(&tools.archunitJar, e.Path); err != nil {
+			return "", nil, err
 		}
 	}
-	if tools.buildBin == "" {
-		if e, ok := m.Tools["mvnd"]; ok {
-			tools.buildBin = e.Path
+	if e, ok := m.Tools["mvnd"]; ok {
+		if err := lockToolPath(&tools.buildBin, e.Path); err != nil {
+			return "", nil, err
 		}
 	}
 	if e, ok := m.Tools["gitleaks"]; ok {
-		if tools.gitleaksBin == "" {
-			tools.gitleaksBin = e.Path
-		} else if tools.gitleaksBin != e.Path {
-			return "", errManifestToolOverride
+		if err := lockToolPath(&tools.gitleaksBin, e.Path); err != nil {
+			return "", nil, err
 		}
 		if tools.gitleaksSHA256 == "" {
 			tools.gitleaksSHA256 = e.SHA256
 		} else if !strings.EqualFold(tools.gitleaksSHA256, e.SHA256) {
-			return "", errManifestToolOverride
+			return "", nil, errManifestToolOverride
 		}
 	}
-	return manifestSHA, nil
+	return manifestSHA, verified, nil
 }
 
 func applyCIRulesPack(opts Options, tools *ciTools) (*rulespack.Pack, error) {
@@ -365,6 +376,124 @@ func repoHasRootPom(root string) bool {
 	return err == nil && fi.Mode().IsRegular()
 }
 
+func repoHasMavenPom(root string) bool {
+	if root == "" {
+		return false
+	}
+	if repoHasRootPom(root) {
+		return true
+	}
+	found := false
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == ".git" || name == "target" || name == "node_modules" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type().IsRegular() && d.Name() == "pom.xml" {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
+}
+
+func sameResolvedPathCI(a, b string) bool {
+	resolve := func(p string) string {
+		if real, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Clean(real)
+		}
+		return filepath.Clean(p)
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(resolve(a), resolve(b))
+	}
+	return resolve(a) == resolve(b)
+}
+
+func isProtectedCIMode(opts Options) bool {
+	return opts.PolicyConfigPath != "" || opts.VerifyHead || opts.ExpectedTargetSHA != "" || len(opts.ExpectedChecks) > 0
+}
+
+func validateProtectedManifestAndPack(plan verdict.CheckPlan, opts Options, manifestTools map[string]bool, pack *rulespack.Pack) error {
+	if opts.ManifestPath == "" {
+		return errors.New("manifest_required")
+	}
+	if opts.RulesPackDir == "" || pack == nil {
+		return errors.New("rules_pack_required")
+	}
+	// Reject explicit CLI executable overrides when that tool is absent from the verified manifest.
+	overrides := []struct {
+		flagVal string
+		toolKey string
+	}{
+		{opts.JRE21Home, "rule_runner_jdk"},
+		{opts.PMDBin, "pmd"},
+		{opts.SpotlessJar, "spotless_cli"},
+		{opts.ArchUnitJar, "archunit_runner"},
+		{opts.GitleaksBin, "gitleaks"},
+	}
+	for _, ov := range overrides {
+		if ov.flagVal != "" && !manifestTools[ov.toolKey] {
+			return errManifestToolOverride
+		}
+	}
+	for _, exp := range plan.Expectations {
+		if !exp.Applicable {
+			continue
+		}
+		switch ciCheckKind(exp.CheckID) {
+		case "gitleaks":
+			if !manifestTools["gitleaks"] {
+				return errors.New("manifest_gitleaks_missing")
+			}
+			if _, ok := pack.FilePath(rulespack.RelGitleaksConfig); !ok {
+				return errors.New("rules_pack_gitleaks_config_missing")
+			}
+			if _, ok := pack.FilePath(rulespack.RelGitleaksIgnore); !ok {
+				return errors.New("rules_pack_gitleaks_ignore_missing")
+			}
+		case "pmd":
+			if !manifestTools["rule_runner_jdk"] || !manifestTools["pmd"] {
+				return errors.New("manifest_pmd_missing")
+			}
+			if _, ok := pack.FilePath(rulespack.RelPMDRuleset); !ok {
+				return errors.New("rules_pack_pmd_missing")
+			}
+		case "spotless":
+			if !manifestTools["rule_runner_jdk"] || !manifestTools["spotless_cli"] {
+				return errors.New("manifest_spotless_missing")
+			}
+			if _, ok := pack.FilePath(rulespack.RelFormatterXML); !ok {
+				return errors.New("rules_pack_spotless_missing")
+			}
+		case "archunit":
+			if !manifestTools["rule_runner_jdk"] || !manifestTools["archunit_runner"] {
+				return errors.New("manifest_archunit_missing")
+			}
+			if _, ok := pack.FilePath(rulespack.RelArchUnitConfig); !ok {
+				return errors.New("rules_pack_archunit_missing")
+			}
+		}
+	}
+	return nil
+}
+
 func repoHasJavaSources(root string) bool {
 	if root == "" {
 		return false
@@ -425,79 +554,63 @@ func pathInsideDir(baseDir, candidate string) bool {
 	return rel == "." || (!strings.HasPrefix(rel, ".."+string(os.PathSeparator)) && rel != ".." && !filepath.IsAbs(rel))
 }
 
-func validatePlanAgainstCentralPolicy(plan verdict.CheckPlan, policyCfg config.Config, repoRoot string) error {
-	baseline := verdict.CheckPlan{
-		SchemaVersion: plan.SchemaVersion,
-		RunID:         plan.RunID,
-		Stage:         plan.Stage,
-		Subject:       plan.Subject,
-		PolicyDigest:  plan.PolicyDigest,
-		ToolDigest:    plan.ToolDigest,
-		Expectations:  make([]verdict.CheckExpectation, 0, len(plan.Expectations)),
-	}
-	hasJava := repoHasJavaSources(repoRoot)
-	hasPom := repoHasRootPom(repoRoot)
-	applicableRequired := 0
-
-	for _, exp := range plan.Expectations {
-		kind := ciCheckKind(exp.CheckID)
-		if kind == "" {
-			baseline.Expectations = append(baseline.Expectations, exp)
-			if exp.Applicable && exp.Required {
-				applicableRequired++
-			}
-			continue
-		}
-		lvl := ciRuleLevel(policyCfg, kind)
-		if lvl == "off" {
-			continue
-		}
-		wantApplicable := exp.Applicable
-		if !wantApplicable {
-			switch kind {
-			case "gitleaks":
-				wantApplicable = true
-			case "enforcer":
-				wantApplicable = hasPom
-			default:
-				wantApplicable = hasJava
+func validatePlanAgainstCentralPolicy(plan verdict.CheckPlan, policyCfg config.Config, repoRoot string, expectedChecks []string) error {
+	scope := expectedChecks
+	if len(scope) == 0 {
+		// Derive independent baseline scope without trusting plan's check subset or module slicing.
+		onlyGitleaks := len(plan.Expectations) > 0
+		hasGitleaks := false
+		for _, exp := range plan.Expectations {
+			if ciCheckKind(exp.CheckID) == "gitleaks" {
+				hasGitleaks = true
+			} else {
+				onlyGitleaks = false
 			}
 		}
-		baseExp := exp
-		baseExp.Applicable = wantApplicable
-		if wantApplicable {
-			baseExp.Required = lvl == "block"
-			baseExp.Level = lvl
-			if baseExp.Required {
-				applicableRequired++
-			}
+		if onlyGitleaks {
+			scope = []string{"gitleaks"}
 		} else {
-			baseExp.Required = false
-			baseExp.Level = "warn"
-			if strings.TrimSpace(baseExp.ApplicabilityReason) == "" {
-				baseExp.ApplicabilityReason = "not_applicable"
+			scope = []string{}
+			if hasGitleaks {
+				scope = append(scope, "gitleaks")
 			}
-		}
-		baseline.Expectations = append(baseline.Expectations, baseExp)
-	}
-
-	if len(plan.Expectations) == 0 && hasJava {
-		for _, kind := range []string{"pmd", "spotless", "archunit"} {
-			if ciRuleLevel(policyCfg, kind) == "block" {
-				baseline.Expectations = append(baseline.Expectations, verdict.CheckExpectation{
-					CheckID:  kind,
-					Required: true,
-					Level:    "block",
-					Applicable: true,
-				})
-				applicableRequired++
+			scope = append(scope, "java")
+			if policyCfg.Rules.Enforcer != "off" && repoHasRootPom(repoRoot) {
+				scope = append(scope, "enforcer")
 			}
 		}
 	}
-	if applicableRequired == 0 {
-		baseline.ApprovedEmptyReason = "policy_baseline"
+	_, baseExps, baseEmpty, err := buildPolicyExpectations(repoRoot, policyCfg, scope)
+	if err != nil {
+		return err
 	}
-	return verdict.ValidatePolicyUpgrade(baseline, plan)
+	baseline := verdict.CheckPlan{
+		SchemaVersion:       plan.SchemaVersion,
+		RunID:               plan.RunID,
+		Stage:               plan.Stage,
+		Subject:             plan.Subject,
+		PolicyDigest:        plan.PolicyDigest,
+		ToolDigest:          plan.ToolDigest,
+		Expectations:        baseExps,
+		ApprovedEmptyReason: baseEmpty,
+	}
+	if err := verdict.ValidatePolicyUpgrade(baseline, plan); err != nil {
+		return err
+	}
+	type expKey struct{ id, mod string }
+	planByKey := make(map[expKey]verdict.CheckExpectation, len(plan.Expectations))
+	for _, pe := range plan.Expectations {
+		planByKey[expKey{pe.CheckID, pe.Module}] = pe
+	}
+	for _, be := range baseline.Expectations {
+		if be.Applicable && be.RequireNonzeroExecuted {
+			pe := planByKey[expKey{be.CheckID, be.Module}]
+			if !pe.RequireNonzeroExecuted {
+				return errors.New("policy_upgrade_downgraded_nonzero")
+			}
+		}
+	}
+	return nil
 }
 
 func verifyCISubjectHead(ctx context.Context, runner executil.Runner, repoRoot string, plan verdict.CheckPlan, opts Options) error {
@@ -520,6 +633,23 @@ func verifyCISubjectHead(ctx context.Context, runner executil.Runner, repoRoot s
 	gitBin, err := exec.LookPath("git")
 	if err != nil {
 		return errors.New("subject_head_mismatch")
+	}
+	// Verify repoRoot is the actual Git worktree root (never a subdirectory discovering a parent repo).
+	topRes, topErr := runner.Run(ctx, executil.Spec{
+		Path:           gitBin,
+		Args:           []string{"rev-parse", "--show-toplevel"},
+		Dir:            repoRoot,
+		Env:            minimalEnv(),
+		Timeout:        5 * time.Second,
+		MaxStdoutBytes: 4096,
+		MaxStderrBytes: 4096,
+	})
+	if topErr != nil || topRes.TimedOut || topRes.Canceled || topRes.ExitCode != 0 {
+		return errors.New("subject_repo_not_toplevel")
+	}
+	topDir := safeio.StripSingleCRLF(string(topRes.Stdout))
+	if topDir == "" || !sameResolvedPathCI(repoRoot, topDir) {
+		return errors.New("subject_repo_not_toplevel")
 	}
 	res, err := runner.Run(ctx, executil.Spec{
 		Path:           gitBin,
@@ -558,6 +688,11 @@ func runCIGitleaks(ctx context.Context, runner executil.Runner, repoRoot string,
 			return fail(verdict.StatusError, "gitleaks_repo_path_forbidden")
 		}
 	}
+	// Scan the exact effective target commit (MergeResultSHA when present, matching --verify-head).
+	scanTarget := plan.Subject.TargetSHA
+	if plan.Subject.MergeResultSHA != "" {
+		scanTarget = plan.Subject.MergeResultSHA
+	}
 	gl := gitleaks.ScanCommitRange(ctx, runner, gitleaks.CommitRangeOptions{
 		Options: gitleaks.Options{
 			BinaryPath:           tools.gitleaksBin,
@@ -568,7 +703,7 @@ func runCIGitleaks(ctx context.Context, runner executil.Runner, repoRoot string,
 		},
 		RepoRoot:     repoRoot,
 		BaseSHA:      plan.Subject.BaseSHA,
-		TargetSHA:    plan.Subject.TargetSHA,
+		TargetSHA:    scanTarget,
 		ObjectFormat: plan.Subject.ObjectFormat,
 	})
 	findings := gl.Findings
@@ -849,6 +984,7 @@ func runCI(ctx context.Context, opts Options) Outcome {
 	}
 	cfgOpts := opts
 	cfgOpts.RepoPath = repoRoot
+	protectedCI := isProtectedCIMode(opts)
 	var cfg config.Config
 	if opts.PolicyConfigPath != "" {
 		policyPath := normalizeCLIPath(opts.PolicyConfigPath)
@@ -859,7 +995,12 @@ func runCI(ctx context.Context, opts Options) Outcome {
 		if err != nil {
 			return statusOutcome(verdict.StatusError, "ci", "policy_config_error", nil)
 		}
-		if err := validatePlanAgainstCentralPolicy(plan, cfg, repoRoot); err != nil {
+		if err := validatePlanAgainstCentralPolicy(plan, cfg, repoRoot, opts.ExpectedChecks); err != nil {
+			return statusOutcome(verdict.StatusError, "ci", err.Error(), nil)
+		}
+	} else if protectedCI {
+		cfg = defaultCIPolicyConfig()
+		if err := validatePlanAgainstCentralPolicy(plan, cfg, repoRoot, opts.ExpectedChecks); err != nil {
 			return statusOutcome(verdict.StatusError, "ci", err.Error(), nil)
 		}
 	} else {
@@ -869,7 +1010,7 @@ func runCI(ctx context.Context, opts Options) Outcome {
 		}
 	}
 	tools := buildCITools(opts)
-	manifestSHA, err := applyCIManifest(opts.ManifestPath, &tools)
+	manifestSHA, manifestTools, err := applyCIManifest(opts.ManifestPath, &tools)
 	if err != nil {
 		reason := "manifest_invalid"
 		switch {
@@ -887,16 +1028,26 @@ func runCI(ctx context.Context, opts Options) Outcome {
 	if err != nil {
 		return statusOutcome(verdict.StatusError, "ci", err.Error(), nil)
 	}
-	archConfig, err := defaultArchUnitConfig(repoRoot, tools.archunitConfig)
-	if err != nil {
-		return statusOutcome(verdict.StatusError, "ci", xiezhiDirErrorReason(err), nil)
+	if protectedCI {
+		if err := validateProtectedManifestAndPack(plan, opts, manifestTools, pack); err != nil {
+			return statusOutcome(verdict.StatusError, "ci", err.Error(), nil)
+		}
+	}
+	var archConfig string
+	if protectedCI {
+		archConfig = tools.archunitConfig
+	} else {
+		archConfig, err = defaultArchUnitConfig(repoRoot, tools.archunitConfig)
+		if err != nil {
+			return statusOutcome(verdict.StatusError, "ci", xiezhiDirErrorReason(err), nil)
+		}
 	}
 	bound := false
 	cleanup := func() {}
 	if planHasApplicableKind(plan, "archunit") || opts.ArchUnitBindings != "" || opts.ArchUnitBindingsSHA256 != "" {
 		var boundConfig string
 		var bindErr error
-		boundConfig, bound, cleanup, bindErr = bindArchitectureState(cfgOpts, archConfig, plan.PolicyDigest, pack)
+		boundConfig, bound, cleanup, bindErr = bindArchitecture(cfgOpts, archConfig, plan.PolicyDigest, pack)
 		if bindErr != nil {
 			return statusOutcome(verdict.StatusError, "ci", bindErr.Error(), nil)
 		}
@@ -906,9 +1057,23 @@ func runCI(ctx context.Context, opts Options) Outcome {
 	if !bound && pack != nil && subtle.ConstantTimeCompare([]byte(plan.PolicyDigest), []byte(pack.ManifestSHA256)) != 1 {
 		return statusOutcome(verdict.StatusError, "ci", "policy_digest_mismatch", nil)
 	}
-	archBaseline, err := defaultArchUnitBaseline(repoRoot, tools.archunitBaseline)
-	if err != nil {
-		return statusOutcome(verdict.StatusError, "ci", xiezhiDirErrorReason(err), nil)
+	var archBaseline string
+	ignoredRepoArchBaseline := false
+	if protectedCI {
+		// Protected CI mode never trusts an unapproved PR worktree ArchUnit baseline.
+		if tools.archunitBaseline != "" {
+			if pathInsideDir(repoRoot, tools.archunitBaseline) {
+				return statusOutcome(verdict.StatusError, "ci", "archunit_baseline_in_repo_forbidden", nil)
+			}
+			archBaseline = tools.archunitBaseline
+		} else if _, bErr := os.Lstat(filepath.Join(repoRoot, ".xiezhi", "archunit-baseline")); bErr == nil {
+			ignoredRepoArchBaseline = true
+		}
+	} else {
+		archBaseline, err = defaultArchUnitBaseline(repoRoot, tools.archunitBaseline)
+		if err != nil {
+			return statusOutcome(verdict.StatusError, "ci", xiezhiDirErrorReason(err), nil)
+		}
 	}
 	timings["manifest_rules"] = time.Since(tMR)
 
@@ -1138,15 +1303,16 @@ func runCI(ctx context.Context, opts Options) Outcome {
 			start = time.Now()
 			ranTool = true
 			res = javacheck.RunArchUnit(ctx, javacheck.ArchUnitOptions{
-				Common:        javacheck.Common{Runner: opts.Runner, JRE21Home: tools.jre21},
-				RepoRoot:      repoRoot,
-				Module:        exp.Module,
-				CheckID:       exp.CheckID,
-				JarPath:       tools.archunitJar,
-				ClassesDirs:   classesDirs,
-				ConfigPath:    archConfig,
-				BaselineDir:   archBaseline,
-				CompileStatus: compileStatus,
+				Common:                javacheck.Common{Runner: opts.Runner, JRE21Home: tools.jre21},
+				RepoRoot:              repoRoot,
+				Module:                exp.Module,
+				CheckID:               exp.CheckID,
+				JarPath:               tools.archunitJar,
+				ClassesDirs:           classesDirs,
+				ConfigPath:            archConfig,
+				BaselineDir:           archBaseline,
+				AllowExternalBaseline: protectedCI,
+				CompileStatus:         compileStatus,
 			})
 		case "enforcer":
 			start = time.Now()
@@ -1213,7 +1379,11 @@ func runCI(ctx context.Context, opts Options) Outcome {
 		for k, d := range timings {
 			timingsMS[k+"_ms"] = d.Milliseconds()
 		}
-		detail, _ := json.MarshalIndent(map[string]any{"schema_version": 1, "evidence": evidence, "timings_ms": timingsMS}, "", "  ")
+		sidecarDoc := map[string]any{"schema_version": 1, "evidence": evidence, "timings_ms": timingsMS}
+		if ignoredRepoArchBaseline {
+			sidecarDoc["ignored_repo_archunit_baseline"] = true
+		}
+		detail, _ := json.MarshalIndent(sidecarDoc, "", "  ")
 		detail = append(detail, '\n')
 		if len(evidence) > 0 {
 			if err := safeWriteResultFile(planFI, opts.PlanPath, evidencePath, detail); err != nil {

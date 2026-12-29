@@ -66,24 +66,30 @@ func TestApplyCIManifestCrossPlatform(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotSHA, err := applyCIManifest(okPath, &tools)
+	gotSHA, verifiedTools, err := applyCIManifest(okPath, &tools)
 	if err != nil {
 		t.Fatalf("applyCIManifest(ok): %v", err)
 	}
-	if gotSHA != checkTestSHA(rawOK) {
-		t.Fatalf("manifest digest got %q want %q", gotSHA, checkTestSHA(rawOK))
+	if gotSHA != checkTestSHA(rawOK) || !verifiedTools["rule_runner_jdk"] || !verifiedTools["spotless_cli"] {
+		t.Fatalf("manifest digest/tools mismatch: sha=%q tools=%v", gotSHA, verifiedTools)
 	}
 	if tools.jre21 != jreHome || tools.spotlessJar != jarPath {
 		t.Fatalf("unexpected tools: %+v", tools)
 	}
 
+	// Conflicting CLI override of a manifest tool must fail closed (P1-2).
+	overrideTools := ciTools{spotlessJar: filepath.Join(dir, "other.jar")}
+	if _, _, err := applyCIManifest(okPath, &overrideTools); err != errManifestToolOverride {
+		t.Fatalf("expected errManifestToolOverride for conflicting spotless_cli path, got %v", err)
+	}
+
 	var badTools ciTools
-	if _, err := applyCIManifest(writeM("bad-base.json", badBin, checkTestSHA(javaBytes)), &badTools); err == nil {
+	if _, _, err := applyCIManifest(writeM("bad-base.json", badBin, checkTestSHA(javaBytes)), &badTools); err == nil {
 		t.Fatalf("expected non-java executable name rejection")
 	}
 
 	var tamperTools ciTools
-	if _, err := applyCIManifest(writeM("tamper.json", javaBin, strings.Repeat("0", 64)), &tamperTools); err == nil {
+	if _, _, err := applyCIManifest(writeM("tamper.json", javaBin, strings.Repeat("0", 64)), &tamperTools); err == nil {
 		t.Fatalf("expected tampered digest rejection")
 	}
 }

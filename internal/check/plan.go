@@ -44,7 +44,7 @@ func defaultCIPolicyConfig() config.Config {
 	return cfg
 }
 
-func expandPlanChecks(raw []string) ([]string, error) {
+func expandPlanChecks(raw []string, policyCfg config.Config, hasRootPom bool) ([]string, error) {
 	if len(raw) == 0 {
 		raw = []string{"gitleaks", "java"}
 	}
@@ -67,6 +67,11 @@ func expandPlanChecks(raw []string) ([]string, error) {
 				add("pmd")
 				add("spotless")
 				add("archunit")
+				// When central policy promotes enforcer to block on a Maven repo,
+				// expanding "java" must include enforcer so it cannot be silently omitted.
+				if policyCfg.Rules.Enforcer == "block" && hasRootPom {
+					add("enforcer")
+				}
 			case "gitleaks", "pmd", "spotless", "archunit", "enforcer":
 				add(tok)
 			default:
@@ -78,6 +83,122 @@ func expandPlanChecks(raw []string) ([]string, error) {
 		return nil, errors.New("invalid_check_kind")
 	}
 	return out, nil
+}
+
+// buildPolicyExpectations is the single source of truth shared by `xzhi plan`
+// and `xzhi check --stage=ci --policy-config` to construct independent
+// whole-repo expectations from protected job scope and central policy.
+func buildPolicyExpectations(repoRoot string, policyCfg config.Config, rawChecks []string) ([]string, []verdict.CheckExpectation, string, error) {
+	hasJavaSources := repoHasJavaSources(repoRoot)
+	hasAnyPom := repoHasMavenPom(repoRoot)
+	hasRootPom := repoHasRootPom(repoRoot)
+	// Any Maven POM repo may generate Java sources/bytecode during compilation,
+	// so it must NEVER be approved as an empty non-Java project pre-build.
+	hasJavaProject := hasJavaSources || hasAnyPom
+
+	checks, err := expandPlanChecks(rawChecks, policyCfg, hasRootPom)
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	hasGitleaks := false
+	expectations := make([]verdict.CheckExpectation, 0, len(checks))
+	applicableRequired := 0
+	for _, kind := range checks {
+		if kind == "gitleaks" {
+			hasGitleaks = true
+		}
+		lvl := ciRuleLevel(policyCfg, kind)
+		if lvl == "off" {
+			expectations = append(expectations, verdict.CheckExpectation{
+				CheckID:             kind,
+				Module:              "",
+				Required:            false,
+				Level:               "warn",
+				Applicable:          false,
+				ApplicabilityReason: "policy_rule_off",
+			})
+			continue
+		}
+		switch kind {
+		case "gitleaks":
+			expectations = append(expectations, verdict.CheckExpectation{
+				CheckID:                "gitleaks",
+				Module:                 "",
+				Required:               true,
+				Level:                  "block",
+				Applicable:             true,
+				ApplicabilityReason:    "commit_range_secret_scan",
+				RequireNonzeroExecuted: true,
+			})
+			applicableRequired++
+		case "pmd", "spotless", "archunit":
+			if hasJavaProject {
+				req := lvl == "block"
+				reason := "java_sources_detected"
+				if !hasJavaSources && hasAnyPom {
+					reason = "maven_pom_detected"
+				}
+				expectations = append(expectations, verdict.CheckExpectation{
+					CheckID:                kind,
+					Module:                 "",
+					Required:               req,
+					Level:                  lvl,
+					Applicable:             true,
+					ApplicabilityReason:    reason,
+					RequireNonzeroExecuted: true,
+				})
+				if req {
+					applicableRequired++
+				}
+			} else {
+				expectations = append(expectations, verdict.CheckExpectation{
+					CheckID:             kind,
+					Module:              "",
+					Required:            false,
+					Level:               "warn",
+					Applicable:          false,
+					ApplicabilityReason: "no_java_project",
+				})
+			}
+		case "enforcer":
+			if hasRootPom {
+				req := lvl == "block"
+				expectations = append(expectations, verdict.CheckExpectation{
+					CheckID:                "enforcer",
+					Module:                 "",
+					Required:               req,
+					Level:                  lvl,
+					Applicable:             true,
+					ApplicabilityReason:    "maven_pom_detected",
+					RequireNonzeroExecuted: true,
+				})
+				if req {
+					applicableRequired++
+				}
+			} else {
+				expectations = append(expectations, verdict.CheckExpectation{
+					CheckID:             "enforcer",
+					Module:              "",
+					Required:            false,
+					Level:               "warn",
+					Applicable:          false,
+					ApplicabilityReason: "no_maven_pom",
+				})
+			}
+		}
+	}
+
+	approvedEmpty := ""
+	if applicableRequired == 0 && !hasGitleaks {
+		switch {
+		case !hasJavaProject:
+			approvedEmpty = "no_java_project"
+		default:
+			approvedEmpty = "policy_no_blocking_checks"
+		}
+	}
+	return checks, expectations, approvedEmpty, nil
 }
 
 func validCommitHexOID(s string, wantLen int) bool {
@@ -119,18 +240,31 @@ func GeneratePlan(opts PlanOptions) (verdict.CheckPlan, error) {
 		return verdict.CheckPlan{}, errors.New(xiezhiDirErrorReason(err))
 	}
 
-	checks, err := expandPlanChecks(opts.Checks)
+	policyCfg := defaultCIPolicyConfig()
+	if opts.PolicyConfigPath != "" {
+		policyPath := normalizeCLIPath(opts.PolicyConfigPath)
+		if pathInsideDir(repoRoot, policyPath) {
+			return verdict.CheckPlan{}, errors.New("policy_config_in_repo_forbidden")
+		}
+		loaded, lErr := config.LoadConfigFile(policyPath)
+		if lErr != nil {
+			return verdict.CheckPlan{}, errors.New("policy_config_error")
+		}
+		policyCfg = loaded
+	}
+
+	checks, expectations, approvedEmpty, err := buildPolicyExpectations(repoRoot, policyCfg, opts.Checks)
 	if err != nil {
 		return verdict.CheckPlan{}, err
 	}
 	hasGitleaks := false
-	hasArchUnit := false
-	for _, c := range checks {
-		if c == "gitleaks" {
+	archApplicable := false
+	for _, exp := range expectations {
+		if exp.CheckID == "gitleaks" && exp.Applicable {
 			hasGitleaks = true
 		}
-		if c == "archunit" {
-			hasArchUnit = true
+		if exp.CheckID == "archunit" && exp.Applicable {
+			archApplicable = true
 		}
 	}
 
@@ -172,7 +306,7 @@ func GeneratePlan(opts PlanOptions) (verdict.CheckPlan, error) {
 		return verdict.CheckPlan{}, errors.New("manifest_required")
 	}
 	var tools ciTools
-	manifestSHA, err := applyCIManifest(opts.ManifestPath, &tools)
+	manifestSHA, _, err := applyCIManifest(opts.ManifestPath, &tools)
 	if err != nil {
 		if errors.Is(err, errManifestToolVerify) {
 			return verdict.CheckPlan{}, errors.New("manifest_tool_verify_failed")
@@ -197,24 +331,7 @@ func GeneratePlan(opts PlanOptions) (verdict.CheckPlan, error) {
 		return verdict.CheckPlan{}, errors.New(rulespack.ErrorReason(err))
 	}
 
-	policyCfg := defaultCIPolicyConfig()
-	if opts.PolicyConfigPath != "" {
-		policyPath := normalizeCLIPath(opts.PolicyConfigPath)
-		if pathInsideDir(repoRoot, policyPath) {
-			return verdict.CheckPlan{}, errors.New("policy_config_in_repo_forbidden")
-		}
-		loaded, lErr := config.LoadConfigFile(policyPath)
-		if lErr != nil {
-			return verdict.CheckPlan{}, errors.New("policy_config_error")
-		}
-		policyCfg = loaded
-	}
-
-	hasJava := repoHasJavaSources(repoRoot)
-	hasPom := repoHasRootPom(repoRoot)
-
 	policyDigest := pack.ManifestSHA256
-	archApplicable := hasArchUnit && hasJava && ciRuleLevel(policyCfg, "archunit") != "off"
 	if archApplicable || opts.ArchUnitBindings != "" || opts.ArchUnitBindingsSHA256 != "" {
 		bindingsPath := opts.ArchUnitBindings
 		bindingsPresent := false
@@ -255,102 +372,6 @@ func GeneratePlan(opts PlanOptions) (verdict.CheckPlan, error) {
 			policyDigest = architecture.PolicyDigest(pack.ManifestSHA256, opts.ArchUnitBindingsSHA256)
 		} else if opts.ArchUnitBindingsSHA256 != "" {
 			return verdict.CheckPlan{}, errors.New("archunit_bindings_required")
-		}
-	}
-
-	expectations := make([]verdict.CheckExpectation, 0, len(checks))
-	applicableRequired := 0
-	for _, kind := range checks {
-		lvl := ciRuleLevel(policyCfg, kind)
-		if lvl == "off" {
-			expectations = append(expectations, verdict.CheckExpectation{
-				CheckID:             kind,
-				Module:              "",
-				Required:            false,
-				Level:               "warn",
-				Applicable:          false,
-				ApplicabilityReason: "policy_rule_off",
-			})
-			continue
-		}
-		switch kind {
-		case "gitleaks":
-			expectations = append(expectations, verdict.CheckExpectation{
-				CheckID:                "gitleaks",
-				Module:                 "",
-				Required:               true,
-				Level:                  "block",
-				Applicable:             true,
-				ApplicabilityReason:    "commit_range_secret_scan",
-				RequireNonzeroExecuted: true,
-			})
-			applicableRequired++
-		case "pmd", "spotless", "archunit":
-			if hasJava {
-				req := lvl == "block"
-				expectations = append(expectations, verdict.CheckExpectation{
-					CheckID:                kind,
-					Module:                 "",
-					Required:               req,
-					Level:                  lvl,
-					Applicable:             true,
-					ApplicabilityReason:    "java_sources_detected",
-					RequireNonzeroExecuted: true,
-				})
-				if req {
-					applicableRequired++
-				}
-			} else {
-				reason := "no_java_project"
-				if hasPom {
-					reason = "no_java_sources"
-				}
-				expectations = append(expectations, verdict.CheckExpectation{
-					CheckID:             kind,
-					Module:              "",
-					Required:            false,
-					Level:               "warn",
-					Applicable:          false,
-					ApplicabilityReason: reason,
-				})
-			}
-		case "enforcer":
-			if hasPom {
-				req := lvl == "block"
-				expectations = append(expectations, verdict.CheckExpectation{
-					CheckID:                "enforcer",
-					Module:                 "",
-					Required:               req,
-					Level:                  lvl,
-					Applicable:             true,
-					ApplicabilityReason:    "maven_pom_detected",
-					RequireNonzeroExecuted: true,
-				})
-				if req {
-					applicableRequired++
-				}
-			} else {
-				expectations = append(expectations, verdict.CheckExpectation{
-					CheckID:             "enforcer",
-					Module:              "",
-					Required:            false,
-					Level:               "warn",
-					Applicable:          false,
-					ApplicabilityReason: "no_maven_pom",
-				})
-			}
-		}
-	}
-
-	approvedEmpty := ""
-	if applicableRequired == 0 && !hasGitleaks {
-		switch {
-		case !hasJava && !hasPom:
-			approvedEmpty = "no_java_project"
-		case !hasJava && hasPom:
-			approvedEmpty = "no_java_sources"
-		default:
-			approvedEmpty = "policy_no_blocking_checks"
 		}
 	}
 

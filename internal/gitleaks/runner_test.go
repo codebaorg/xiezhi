@@ -403,7 +403,7 @@ func TestScanCommitRangeSuccessArgsRedactionAndIgnoreAllow(t *testing.T) {
 	gotArgs := strings.Split(strings.TrimSuffix(string(rawArgs), "\n"), "\n")
 	wantArgs := []string{
 		"git",
-		"--log-opts=" + baseSHA + ".." + targetSHA,
+		"--log-opts=--diff-merges=first-parent --text --no-ext-diff --no-textconv " + baseSHA + ".." + targetSHA,
 		"--redact=100",
 		"--no-banner",
 		"--no-color",
@@ -419,7 +419,9 @@ func TestScanCommitRangeSuccessArgsRedactionAndIgnoreAllow(t *testing.T) {
 		t.Fatalf("unexpected commit-range args:\ngot:  %v\nwant: %v", gotArgs, wantArgs)
 	}
 	rawEnv, _ := os.ReadFile(envFile)
-	if strings.Contains(string(rawEnv), "/evil/gitleaks.toml") || !strings.Contains(string(rawEnv), "GIT_CONFIG_NOSYSTEM=1") {
+	if strings.Contains(string(rawEnv), "/evil/gitleaks.toml") ||
+		!strings.Contains(string(rawEnv), "GIT_CONFIG_NOSYSTEM=1") ||
+		!strings.Contains(string(rawEnv), "GIT_CONFIG_KEY_0=core.attributesfile") {
 		t.Fatalf("env not isolated: %s", rawEnv)
 	}
 }
@@ -529,4 +531,183 @@ func TestScanCommitRangeValidationEmptyRangeIgnoreAndStderr(t *testing.T) {
 	}); res.Status != verdict.StatusError || res.Reason != "gitleaks_git_subprocess_error" {
 		t.Fatalf("expected ERROR/gitleaks_git_subprocess_error, got %+v", res)
 	}
+}
+
+func TestScanCommitRangeSubdirShallowDetachedAndForcePush(t *testing.T) {
+	repo, baseSHA, targetSHA := makeTwoCommitRepo(t)
+	cfg, ign := makeTrustedFiles(t)
+	stub := makeStub(t, `printf '[]'; exit 0`)
+
+	// 1. Subdirectory of repo must be rejected as non-toplevel (P1-3).
+	sub := filepath.Join(repo, "nested")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if res := ScanCommitRange(context.Background(), executil.SystemRunner{}, CommitRangeOptions{
+		Options:   Options{BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign},
+		RepoRoot:  sub,
+		BaseSHA:   baseSHA,
+		TargetSHA: targetSHA,
+	}); res.Status != verdict.StatusError || res.Reason != "gitleaks_repo_root_not_toplevel" {
+		t.Fatalf("subdir expected ERROR/gitleaks_repo_root_not_toplevel, got %+v", res)
+	}
+
+	// 2. Shallow clone must return UNCOVERED (P1-3).
+	shallowDir := filepath.Join(t.TempDir(), "shallow")
+	runGitGL(t, t.TempDir(), "clone", "--depth=1", "file://"+repo, shallowDir)
+	if res := ScanCommitRange(context.Background(), executil.SystemRunner{}, CommitRangeOptions{
+		Options:   Options{BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign},
+		RepoRoot:  shallowDir,
+		BaseSHA:   baseSHA,
+		TargetSHA: targetSHA,
+	}); res.Status != verdict.StatusUncovered || res.Reason != "gitleaks_shallow_repository" {
+		t.Fatalf("shallow clone expected UNCOVERED/gitleaks_shallow_repository, got %+v", res)
+	}
+
+	// 3. Detached HEAD scans cleanly (P1-3).
+	runGitGL(t, repo, "checkout", "--detach", targetSHA)
+	if res := ScanCommitRange(context.Background(), executil.SystemRunner{}, CommitRangeOptions{
+		Options:   Options{BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign},
+		RepoRoot:  repo,
+		BaseSHA:   baseSHA,
+		TargetSHA: targetSHA,
+	}); res.Status != verdict.StatusPass {
+		t.Fatalf("detached HEAD expected PASS, got %+v", res)
+	}
+
+	// 4. Diverged / force-push branch (main moved ahead after PR branched) still scans base..target (P1-3).
+	runGitGL(t, repo, "checkout", "-b", "pr-rebased", baseSHA)
+	_ = os.WriteFile(filepath.Join(repo, "pr.txt"), []byte("rebased\n"), 0o644)
+	runGitGL(t, repo, "add", "pr.txt")
+	runGitGL(t, repo, "commit", "-m", "feat: force pushed pr")
+	prHead := runGitGL(t, repo, "rev-parse", "HEAD")
+	// Advance main past baseSHA so main (newBase) is not an ancestor of prHead.
+	runGitGL(t, repo, "checkout", "main")
+	_ = os.WriteFile(filepath.Join(repo, "main-only.txt"), []byte("main\n"), 0o644)
+	runGitGL(t, repo, "add", "main-only.txt")
+	runGitGL(t, repo, "commit", "-m", "chore: advance main")
+	newBase := runGitGL(t, repo, "rev-parse", "HEAD")
+
+	if res := ScanCommitRange(context.Background(), executil.SystemRunner{}, CommitRangeOptions{
+		Options:   Options{BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign},
+		RepoRoot:  repo,
+		BaseSHA:   newBase,
+		TargetSHA: prHead,
+	}); res.Status != verdict.StatusPass || res.ExecutedCount != 1 {
+		t.Fatalf("diverged/force-push range expected PASS with executed=1, got %+v", res)
+	}
+}
+
+func TestScanCommitRangeRealGitleaksMergeAndGitattributesBypass(t *testing.T) {
+	glBin, err := exec.LookPath("gitleaks")
+	if err != nil {
+		t.Skip("gitleaks not installed on host PATH")
+	}
+	realGitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git not installed")
+	}
+	// Prefer direct CLT git over Apple's /usr/bin/git xcrun shim so sandboxed runs do not hit xcrun_db EPERM.
+	for _, cand := range []string{"/Library/Developer/CommandLineTools/usr/bin/git", "/opt/homebrew/bin/git"} {
+		if fi, sErr := os.Stat(cand); sErr == nil && !fi.IsDir() {
+			realGitBin = cand
+			break
+		}
+	}
+
+	trustedDir := t.TempDir()
+	cfgPath := filepath.Join(trustedDir, "gitleaks.toml")
+	ignPath := filepath.Join(trustedDir, "approved.ignore")
+	if err := os.WriteFile(cfgPath, []byte("title = \"ci-regression\"\n[[rules]]\nid = \"generic-api-key\"\ndescription = \"synthetic\"\nregex = '''SYNTH_CI_TOKEN_[A-Z0-9]{12}'''\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ignPath, []byte(""), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// P0-3: Merge-commit-only secret introduced solely in conflict resolution (absent from both parents).
+	t.Run("merge-only conflict secret caught", func(t *testing.T) {
+		repo := t.TempDir()
+		runGitGL(t, repo, "init", "-b", "main")
+		_ = os.WriteFile(filepath.Join(repo, "shared.txt"), []byte("base\n"), 0o644)
+		runGitGL(t, repo, "add", "shared.txt")
+		runGitGL(t, repo, "commit", "-m", "chore: base")
+		cBase := runGitGL(t, repo, "rev-parse", "HEAD")
+
+		runGitGL(t, repo, "checkout", "-b", "side", cBase)
+		_ = os.WriteFile(filepath.Join(repo, "shared.txt"), []byte("side\n"), 0o644)
+		runGitGL(t, repo, "add", "shared.txt")
+		runGitGL(t, repo, "commit", "-m", "feat: side")
+
+		runGitGL(t, repo, "checkout", "main")
+		_ = os.WriteFile(filepath.Join(repo, "shared.txt"), []byte("main\n"), 0o644)
+		runGitGL(t, repo, "add", "shared.txt")
+		runGitGL(t, repo, "commit", "-m", "chore: main")
+		mainBase := runGitGL(t, repo, "rev-parse", "HEAD")
+
+		// Trigger conflict, then resolve by introducing a synthetic secret only in the merge commit.
+		cmd := exec.Command("git", "merge", "--no-commit", "side")
+		cmd.Dir = repo
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"), "HOME=" + repo,
+			"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com",
+			"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com",
+		}
+		_ = cmd.Run()
+		secretVal := "SYNTH_CI_TOKEN_MERGE9988776"
+		_ = os.WriteFile(filepath.Join(repo, "shared.txt"), []byte("resolved "+secretVal+"\n"), 0o644)
+		runGitGL(t, repo, "add", "shared.txt")
+		runGitGL(t, repo, "commit", "-m", "chore: resolve merge")
+		mergeHead := runGitGL(t, repo, "rev-parse", "HEAD")
+
+		res := ScanCommitRange(context.Background(), executil.SystemRunner{}, CommitRangeOptions{
+			Options:   Options{BinaryPath: glBin, ConfigPath: cfgPath, IgnorePath: ignPath},
+			RepoRoot:  repo,
+			GitBin:    realGitBin,
+			BaseSHA:   mainBase,
+			TargetSHA: mergeHead,
+		})
+		if res.Status != verdict.StatusViolation || len(res.Findings) == 0 {
+			t.Fatalf("merge-only secret must be VIOLATION, got %+v", res)
+		}
+		raw, _ := json.Marshal(res)
+		if strings.Contains(string(raw), secretVal) || strings.Contains(string(raw), "shared.txt") {
+			t.Fatalf("secret or filename leaked in output: %s", raw)
+		}
+	})
+
+	// P0-4: .gitattributes marking text files as binary / -diff must not bypass gitleaks.
+	t.Run("gitattributes binary and -diff bypass blocked", func(t *testing.T) {
+		repo := t.TempDir()
+		runGitGL(t, repo, "init", "-b", "main")
+		_ = os.WriteFile(filepath.Join(repo, "init.txt"), []byte("ok\n"), 0o644)
+		runGitGL(t, repo, "add", "init.txt")
+		runGitGL(t, repo, "commit", "-m", "chore: base")
+		base := runGitGL(t, repo, "rev-parse", "HEAD")
+
+		secret1 := "SYNTH_CI_TOKEN_BIN112233445"
+		secret2 := "SYNTH_CI_TOKEN_NDF556677889"
+		_ = os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.txt binary\n*.dat -diff\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(repo, "masked.txt"), []byte("k="+secret1+"\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(repo, "masked.dat"), []byte("k="+secret2+"\n"), 0o644)
+		runGitGL(t, repo, "add", ".")
+		runGitGL(t, repo, "commit", "-m", "feat: add binary-attributed secrets")
+		head := runGitGL(t, repo, "rev-parse", "HEAD")
+
+		res := ScanCommitRange(context.Background(), executil.SystemRunner{}, CommitRangeOptions{
+			Options:   Options{BinaryPath: glBin, ConfigPath: cfgPath, IgnorePath: ignPath},
+			RepoRoot:  repo,
+			GitBin:    realGitBin,
+			BaseSHA:   base,
+			TargetSHA: head,
+		})
+		if res.Status != verdict.StatusViolation || len(res.Findings) != 2 {
+			t.Fatalf("expected 2 VIOLATION findings despite .gitattributes binary/-diff, got %+v", res)
+		}
+		raw, _ := json.Marshal(res)
+		if strings.Contains(string(raw), secret1) || strings.Contains(string(raw), secret2) {
+			t.Fatalf("secret leaked in output: %s", raw)
+		}
+	})
 }
