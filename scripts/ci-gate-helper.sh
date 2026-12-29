@@ -52,7 +52,7 @@ cmd_resolve_event() {
       echo "error: runs_on='${runs_on}' is unsupported; ci-gate.yml / scripts/install.sh only supports linux-amd64, linux-arm64, and darwin-arm64" >&2
       exit 1
       ;;
-    ubuntu-latest|ubuntu-24.04|ubuntu-22.04|ubuntu-24.04-arm|ubuntu-22.04-arm|macos-latest|macos-15|macos-14)
+    ubuntu-latest|ubuntu-24.04|ubuntu-22.04|ubuntu-24.04-arm|ubuntu-22.04-arm|macos-latest|macos-15)
       ;;
     *)
       if [[ "$allow_self_hosted" != "true" ]]; then

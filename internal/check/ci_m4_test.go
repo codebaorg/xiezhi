@@ -1029,11 +1029,18 @@ func TestCIPlanMavenPomOnlyAndMergeResultSHAParity(t *testing.T) {
 		"gitleaks": {"version": "8.30.1", "path": glStub, "sha256": fileSHA256Test(t, glStub)},
 	})
 
-	// P1-5: Repo with pom.xml ONLY (no hand-written .java files pre-build) must NOT be approved empty;
-	// pmd/archunit remain applicable/required while spotless is explicitly inapplicable for codegen-only repos.
+	// P1-5: Repo with pom.xml and empty src/main/java/.gitkeep (no hand-written .java files pre-build)
+	// must NOT be approved empty; pmd/archunit remain applicable/required while spotless is explicitly
+	// inapplicable for codegen-only repos, and PMD falls back to target/generated-sources.
 	f := setupCIFixture(t)
 	pomRepo := t.TempDir()
 	if err := os.WriteFile(filepath.Join(pomRepo, "pom.xml"), []byte("<project/>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(pomRepo, "src", "main", "java"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pomRepo, "src", "main", "java", ".gitkeep"), []byte(""), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	fullManifest, _ := writeTestManifestFile(t, map[string]map[string]any{
@@ -1087,6 +1094,9 @@ func TestCIPlanMavenPomOnlyAndMergeResultSHAParity(t *testing.T) {
 		joined := strings.Join(spec.Args, " ")
 		switch {
 		case spec.Path == f.pmdBin:
+			if !strings.HasSuffix(ciArgAfter(spec.Args, "-d"), filepath.Join("target", "generated-sources")) {
+				t.Fatalf("expected PMD -d to fall back to target/generated-sources, got %q", ciArgAfter(spec.Args, "-d"))
+			}
 			_ = os.WriteFile(ciArgAfter(spec.Args, "-r"), []byte(`<pmd xmlns="http://pmd.sourceforge.net/report/2.0.0"></pmd>`), 0o600)
 			return executil.Result{ExitCode: 0}, nil
 		case spec.Path == f.jre+"/bin/java" && strings.Contains(joined, f.archJar):

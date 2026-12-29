@@ -803,6 +803,15 @@ func discoverSourceDirs(root string) []string {
 	return out
 }
 
+func sourceDirsContainJava(dirs []string) bool {
+	for _, d := range dirs {
+		if repoHasJavaSources(d) {
+			return true
+		}
+	}
+	return false
+}
+
 // discoverGeneratedSourceDirs finds Maven `**/target/generated-sources` directories
 // (non-symlink) used as fallback for PMD when a Maven module contains no hand-written
 // `src/main/java` sources.
@@ -1167,8 +1176,10 @@ func runCI(ctx context.Context, opts Options) Outcome {
 	if planHasApplicableJavaCheck(plan) {
 		tDisc := time.Now()
 		sourceDirs = discoverSourceDirs(repoRoot)
-		if len(sourceDirs) == 0 {
-			sourceDirs = discoverGeneratedSourceDirs(repoRoot)
+		if !sourceDirsContainJava(sourceDirs) {
+			if genDirs := discoverGeneratedSourceDirs(repoRoot); len(genDirs) > 0 {
+				sourceDirs = genDirs
+			}
 		}
 		if len(sourceDirs) == 0 {
 			sourceDirs = []string{repoRoot}
@@ -1267,8 +1278,10 @@ func runCI(ctx context.Context, opts Options) Outcome {
 			pmdSources := sourceDirs
 			if ms.concrete {
 				modSources := discoverSourceDirs(ms.abs)
-				if len(modSources) == 0 {
-					modSources = discoverGeneratedSourceDirs(ms.abs)
+				if !sourceDirsContainJava(modSources) {
+					if genDirs := discoverGeneratedSourceDirs(ms.abs); len(genDirs) > 0 {
+						modSources = genDirs
+					}
 				}
 				if len(modSources) == 0 {
 					modSources = []string{ms.abs}
