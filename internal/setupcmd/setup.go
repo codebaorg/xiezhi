@@ -62,7 +62,12 @@ type State struct {
 
 func (r Result) JSON() []byte { b, _ := json.MarshalIndent(r, "", "  "); return append(b, '\n') }
 func (r Result) Human() string {
-	summary := fmt.Sprintf("xzhi setup mode=%s status=%s git_hooks=%s architecture=%s agent_hosts=UNVERIFIED\n", r.Mode, r.Status, r.Readiness["git_hooks"], r.Readiness["architecture"]) + r.Error + "\n"
+	summary := fmt.Sprintf("xzhi setup mode=%s status=%s git_hooks=%s architecture=%s agent_hosts=UNVERIFIED\n", r.Mode, r.Status, r.Readiness["git_hooks"], r.Readiness["architecture"])
+	if r.Error != "" {
+		summary += r.Error + "\n"
+	} else {
+		summary += "\n"
+	}
 	if r.Init != nil {
 		for _, c := range r.Init.Conflicts {
 			summary += "init conflict: " + c + "\n"
@@ -83,7 +88,46 @@ func (r Result) Human() string {
 		b, _ := json.MarshalIndent(r.Candidate, "", "  ")
 		summary += "Architecture candidate (requires confirmation)\n" + string(b) + "\n"
 	}
+	if r.Error != "" {
+		summary += "Hint: " + errorHint(r.Error) + "\n"
+		return summary
+	}
+	switch r.Mode {
+	case "dry-run":
+		if r.Candidate != nil {
+			summary += "Next: 请先审阅上方架构候选绑定并保存为 <bindings.json>，再执行 xzhi setup --repo . --architecture <bindings.json> --apply（或省略 --architecture 仅先应用 Git hooks）\n"
+		} else {
+			summary += "Next: 确认上述改动无误后执行 xzhi setup --repo . --apply\n"
+		}
+	case "apply":
+		if r.Status == "ready" || r.Status == "incomplete" || r.Status == "ok" {
+			if r.Candidate != nil {
+				summary += "Next: 运行 xzhi doctor --repo . --stage pre-commit --strict 验证首条检查已就绪；确认架构候选绑定后可执行 xzhi setup --repo . --architecture <bindings.json> --apply 补全架构检查\n"
+			} else {
+				summary += "Next: 运行 xzhi doctor --repo . --stage pre-commit --strict 验证首条检查已就绪\n"
+			}
+		}
+	}
 	return summary
+}
+
+func errorHint(code string) string {
+	switch code {
+	case "custom_hooks_path_requires_manual_integration":
+		return "检测到自定义 git config core.hooksPath，请先核对并选择手工集成或取消该配置后再重试"
+	case "existing_hook_conflict":
+		return ".git/hooks/ 存在非 xzhi 托管的钩子文件，请先备份或迁移后再执行 setup"
+	case "shared_or_nonstandard_git_directory":
+		return "仅支持独立标准 Git 仓库目录（不支持 linked worktree 或非标准 .git 目录）"
+	case "setup_client_change_requires_uninstall":
+		return "切换 --client 前请先执行 xzhi setup --repo . --uninstall"
+	case "architecture_binding_conflict":
+		return "仓库已有手动维护的架构绑定文件，请移除 --architecture 或手工更新该文件"
+	case "init_preflight_failed", "sync_preflight_failed":
+		return "请先处理上述 conflict/error 后重新运行 xzhi setup --repo . --dry-run"
+	default:
+		return "请先修复上述错误后重新运行 xzhi setup --repo . --dry-run"
+	}
 }
 
 func cleanEnv() []string {

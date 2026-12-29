@@ -29,3 +29,19 @@ func TestSetupRejectsEmptyOrDuplicateTrustedSources(t *testing.T) {
 		}
 	}
 }
+
+func TestDoctorHumanPrintsNextStepForReadinessAndTools(t *testing.T) {
+	missingManifest := filepath.Join(t.TempDir(), "missing-manifest.json")
+	var out, stderr bytes.Buffer
+	code := run([]string{"doctor", "--manifest", missingManifest, "--stage", "pre-commit", "--strict"}, strings.NewReader(""), &out, &stderr)
+	if code != 1 {
+		t.Fatalf("expected strict exit 1, got %d (out=%q err=%q)", code, out.String(), stderr.String())
+	}
+	got := out.String()
+	if !strings.Contains(got, "repo_not_specified") || !strings.Contains(got, "-> 下一步: xzhi doctor --repo . --stage pre-commit --strict") {
+		t.Fatalf("expected readiness reason and next-step in human output:\n%s", got)
+	}
+	if !strings.Contains(got, "-> 下一步: 重新运行安装脚本") {
+		t.Fatalf("expected tool next-step for missing manifest:\n%s", got)
+	}
+}
