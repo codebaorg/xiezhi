@@ -1029,15 +1029,24 @@ func TestCIPlanMavenPomOnlyAndMergeResultSHAParity(t *testing.T) {
 		"gitleaks": {"version": "8.30.1", "path": glStub, "sha256": fileSHA256Test(t, glStub)},
 	})
 
-	// P1-5: Repo with pom.xml ONLY (no .java files pre-build) must NOT be approved empty.
+	// P1-5: Repo with pom.xml ONLY (no hand-written .java files pre-build) must NOT be approved empty;
+	// pmd/archunit remain applicable/required while spotless is explicitly inapplicable for codegen-only repos.
+	f := setupCIFixture(t)
 	pomRepo := t.TempDir()
 	if err := os.WriteFile(filepath.Join(pomRepo, "pom.xml"), []byte("<project/>\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	fullManifest, _ := writeTestManifestFile(t, map[string]map[string]any{
+		"rule_runner_jdk": {"version": "21.0.8", "path": filepath.Join(f.jre, "bin", "java"), "sha256": fileSHA256Test(t, filepath.Join(f.jre, "bin", "java"))},
+		"pmd":             {"version": "7.7.0", "path": f.pmdBin, "sha256": fileSHA256Test(t, f.pmdBin)},
+		"spotless_cli":    {"version": "3.1.1", "path": f.spotlessJar, "sha256": fileSHA256Test(t, f.spotlessJar)},
+		"archunit_runner": {"version": "1.3.0", "path": f.archJar, "sha256": fileSHA256Test(t, f.archJar)},
+		"gitleaks":        {"version": "8.30.1", "path": glStub, "sha256": fileSHA256Test(t, glStub)},
+	})
 	pomPlan, err := GeneratePlan(PlanOptions{
 		RepoPath:     pomRepo,
 		TargetSHA:    strings.Repeat("1", 40),
-		ManifestPath: manifestPath,
+		ManifestPath: fullManifest,
 		RulesPackDir: packDir,
 		XzhiVersion:  "0.4.0",
 		Checks:       []string{"java"},
@@ -1048,10 +1057,61 @@ func TestCIPlanMavenPomOnlyAndMergeResultSHAParity(t *testing.T) {
 	if pomPlan.ApprovedEmptyReason != "" {
 		t.Fatalf("pom-only repo must not have approved_empty_reason, got %q", pomPlan.ApprovedEmptyReason)
 	}
+	byID := map[string]verdict.CheckExpectation{}
 	for _, exp := range pomPlan.Expectations {
+		byID[exp.CheckID] = exp
+	}
+	for _, id := range []string{"pmd", "archunit"} {
+		exp := byID[id]
 		if !exp.Applicable || !exp.Required || exp.ApplicabilityReason != "maven_pom_detected" {
-			t.Fatalf("pom-only expectation should be applicable/required/maven_pom_detected, got %+v", exp)
+			t.Fatalf("pom-only %s should be applicable/required/maven_pom_detected, got %+v", id, exp)
 		}
+	}
+	if sp := byID["spotless"]; sp.Applicable || sp.ApplicabilityReason != "no_handwritten_java_sources_for_spotless" {
+		t.Fatalf("pom-only spotless should be explicitly inapplicable, got %+v", sp)
+	}
+	// End-to-end P1-5 regression: simulate Maven build producing only target/generated-sources + target/classes,
+	// then run `xzhi check --stage=ci` and verify adjudication passes with spotless recorded in ExcludedItems.
+	genSrc := filepath.Join(pomRepo, "target", "generated-sources", "gen", "Gen.java")
+	genCls := filepath.Join(pomRepo, "target", "classes", "gen", "Gen.class")
+	_ = os.MkdirAll(filepath.Dir(genSrc), 0o755)
+	_ = os.MkdirAll(filepath.Dir(genCls), 0o755)
+	_ = os.WriteFile(genSrc, []byte("package gen; public class Gen {}\n"), 0o644)
+	_ = os.WriteFile(genCls, []byte{0xca, 0xfe, 0xba, 0xbe}, 0o644)
+	pomPlanPath := filepath.Join(t.TempDir(), "pom-only-plan.json")
+	pomPlanBytes, _ := json.Marshal(pomPlan)
+	_ = os.WriteFile(pomPlanPath, pomPlanBytes, 0o600)
+	pomPolicy := filepath.Join(t.TempDir(), "pom-policy.yaml")
+	_ = os.WriteFile(pomPolicy, []byte("schema_version: 1\nrules:\n  gitleaks: block\n  pmd: block\n  spotless: block\n  archunit: block\n  enforcer: warn\n"), 0o600)
+	pomRunner := &ciStubRunner{fn: func(ctx context.Context, spec executil.Spec) (executil.Result, error) {
+		joined := strings.Join(spec.Args, " ")
+		switch {
+		case spec.Path == f.pmdBin:
+			_ = os.WriteFile(ciArgAfter(spec.Args, "-r"), []byte(`<pmd xmlns="http://pmd.sourceforge.net/report/2.0.0"></pmd>`), 0o600)
+			return executil.Result{ExitCode: 0}, nil
+		case spec.Path == f.jre+"/bin/java" && strings.Contains(joined, f.archJar):
+			_ = os.WriteFile(ciArgPrefix(spec.Args, "--report="), []byte(f.archReport), 0o600)
+			return executil.Result{ExitCode: 0}, nil
+		}
+		t.Fatalf("unexpected invocation in generated-sources-only repo: %s %v", spec.Path, spec.Args)
+		return executil.Result{ExitCode: 0}, nil
+	}}
+	pomResOut := filepath.Join(t.TempDir(), "pom-results.json")
+	outPom := Run(context.Background(), Options{
+		Stage: "ci", RepoPath: pomRepo, PlanPath: pomPlanPath, ResultsOutPath: pomResOut,
+		ManifestPath: fullManifest, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: pomPolicy, ExpectedChecks: []string{"java"},
+		CompileOK: true, CompileOKSet: true, Runner: pomRunner,
+	})
+	if outPom.ExitCode != 0 {
+		t.Fatalf("generated-sources-only Maven repo expected PASS/0 (no zero_executed deadlock), got %d: %s", outPom.ExitCode, outPom.JSON)
+	}
+	var pomRep verdict.AdjudicationReport
+	if err := json.Unmarshal(outPom.JSON, &pomRep); err != nil {
+		t.Fatal(err)
+	}
+	if len(pomRep.ExcludedItems) != 1 || pomRep.ExcludedItems[0].CheckID != "spotless" || pomRep.ExcludedItems[0].ApplicabilityReason != "no_handwritten_java_sources_for_spotless" {
+		t.Fatalf("expected spotless excluded with no_handwritten_java_sources_for_spotless, got %+v", pomRep.ExcludedItems)
 	}
 
 	// P1-3: When MergeResultSHA is set, BOTH --verify-head and gitleaks scan use MergeResultSHA.
@@ -1171,7 +1231,8 @@ func TestCIPlanAndGitleaksDispatchEndToEnd(t *testing.T) {
 	out := Run(context.Background(), Options{
 		Stage: "ci", RepoPath: repo, PlanPath: planFile, ResultsOutPath: resFile,
 		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
-		PolicyConfigPath: policyPath, VerifyHead: true, ExpectedTargetSHA: targetSHA,
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"gitleaks"},
+		VerifyHead: true, ExpectedTargetSHA: targetSHA,
 	})
 	if out.ExitCode != 0 {
 		t.Fatalf("CI gitleaks clean expected PASS/0, got %d: %s", out.ExitCode, out.JSON)
@@ -1206,7 +1267,8 @@ func TestCIPlanAndGitleaksDispatchEndToEnd(t *testing.T) {
 	outNonJava := Run(context.Background(), Options{
 		Stage: "ci", RepoPath: repo, PlanPath: jpFile,
 		ManifestPath: manifestPath, RulesPackDir: packDir, XzhiVersion: "0.4.0",
-		PolicyConfigPath: policyPath, VerifyHead: true, ExpectedTargetSHA: targetSHA,
+		PolicyConfigPath: policyPath, ExpectedChecks: []string{"java"},
+		VerifyHead: true, ExpectedTargetSHA: targetSHA,
 	})
 	if outNonJava.ExitCode != 0 {
 		t.Fatalf("non-Java repo with approved empty plan expected PASS/0, got %d: %s", outNonJava.ExitCode, outNonJava.JSON)
@@ -1267,5 +1329,173 @@ func TestCIPlanAndGitleaksDispatchEndToEnd(t *testing.T) {
 	}
 	if boundPlan.PolicyDigest != architecture.PolicyDigest(packSHA, bindingSHA) {
 		t.Fatalf("unexpected bound PolicyDigest: got %s want %s", boundPlan.PolicyDigest, architecture.PolicyDigest(packSHA, bindingSHA))
+	}
+}
+
+func TestCIAntiBypassDefaultScopeWithoutChecksAndProtectedEnforcerLock(t *testing.T) {
+	f := setupCIFixture(t)
+	packDir, _ := createTestRulesPackWithGitleaks(t, "2026.12.3", "0.4.0")
+	glStub := filepath.Join(t.TempDir(), "gitleaks")
+	_ = os.WriteFile(glStub, []byte("#!/bin/sh\nprintf '[]'\nexit 0\n"), 0o755)
+
+	runGitTest(t, f.repo, "init", "-b", "main")
+	runGitTest(t, f.repo, "add", ".")
+	runGitTest(t, f.repo, "commit", "-m", "chore: base")
+	baseSHA := runGitTest(t, f.repo, "rev-parse", "HEAD")
+	_ = os.WriteFile(filepath.Join(f.repo, "README.md"), []byte("change\n"), 0o644)
+	runGitTest(t, f.repo, "add", "README.md")
+	runGitTest(t, f.repo, "commit", "-m", "feat: change")
+	targetSHA := runGitTest(t, f.repo, "rev-parse", "HEAD")
+
+	manifestNoMvnd, _ := writeTestManifestFile(t, map[string]map[string]any{
+		"rule_runner_jdk": {"version": "21.0.8", "path": filepath.Join(f.jre, "bin", "java"), "sha256": fileSHA256Test(t, filepath.Join(f.jre, "bin", "java"))},
+		"pmd":             {"version": "7.7.0", "path": f.pmdBin, "sha256": fileSHA256Test(t, f.pmdBin)},
+		"spotless_cli":    {"version": "3.1.1", "path": f.spotlessJar, "sha256": fileSHA256Test(t, f.spotlessJar)},
+		"archunit_runner": {"version": "1.3.0", "path": f.archJar, "sha256": fileSHA256Test(t, f.archJar)},
+		"gitleaks":        {"version": "8.30.1", "path": glStub, "sha256": fileSHA256Test(t, glStub)},
+	})
+	manifestWithMvnd, _ := writeTestManifestFile(t, map[string]map[string]any{
+		"rule_runner_jdk": {"version": "21.0.8", "path": filepath.Join(f.jre, "bin", "java"), "sha256": fileSHA256Test(t, filepath.Join(f.jre, "bin", "java"))},
+		"build_jdk":       {"version": "21.0.8", "path": filepath.Join(f.buildJDK, "bin", "java"), "sha256": fileSHA256Test(t, filepath.Join(f.buildJDK, "bin", "java"))},
+		"mvnd":            {"version": "1.0.2", "path": f.buildBin, "sha256": fileSHA256Test(t, f.buildBin)},
+		"pmd":             {"version": "7.7.0", "path": f.pmdBin, "sha256": fileSHA256Test(t, f.pmdBin)},
+		"spotless_cli":    {"version": "3.1.1", "path": f.spotlessJar, "sha256": fileSHA256Test(t, f.spotlessJar)},
+		"archunit_runner": {"version": "1.3.0", "path": f.archJar, "sha256": fileSHA256Test(t, f.archJar)},
+		"gitleaks":        {"version": "8.30.1", "path": glStub, "sha256": fileSHA256Test(t, glStub)},
+	})
+
+	warnEnfPolicy := filepath.Join(t.TempDir(), "warn-enf.yaml")
+	_ = os.WriteFile(warnEnfPolicy, []byte("schema_version: 1\nrules:\n  gitleaks: block\n  pmd: block\n  spotless: block\n  archunit: block\n  enforcer: warn\n"), 0o600)
+	blockEnfPolicy := filepath.Join(t.TempDir(), "block-enf.yaml")
+	_ = os.WriteFile(blockEnfPolicy, []byte("schema_version: 1\nrules:\n  gitleaks: block\n  pmd: block\n  spotless: block\n  archunit: block\n  enforcer: block\n"), 0o600)
+
+	allPassRunner := &ciStubRunner{fn: func(ctx context.Context, spec executil.Spec) (executil.Result, error) {
+		joined := strings.Join(spec.Args, " ")
+		switch {
+		case filepath.Base(spec.Path) == "git":
+			return executil.SystemRunner{}.Run(ctx, spec)
+		case spec.Path == glStub:
+			return executil.Result{Stdout: []byte("[]"), ExitCode: 0}, nil
+		case spec.Path == f.pmdBin:
+			_ = os.WriteFile(ciArgAfter(spec.Args, "-r"), []byte(`<pmd xmlns="http://pmd.sourceforge.net/report/2.0.0"></pmd>`), 0o600)
+			return executil.Result{ExitCode: 0}, nil
+		case spec.Path == f.jre+"/bin/java" && strings.Contains(joined, f.spotlessJar):
+			_ = os.WriteFile(ciArgPrefix(spec.Args, "--report="), []byte(f.spotlessReport), 0o600)
+			return executil.Result{ExitCode: 0}, nil
+		case spec.Path == f.jre+"/bin/java" && strings.Contains(joined, f.archJar):
+			_ = os.WriteFile(ciArgPrefix(spec.Args, "--report="), []byte(f.archReport), 0o600)
+			return executil.Result{ExitCode: 0}, nil
+		case spec.Path == f.buildBin && strings.Contains(joined, "maven-enforcer-plugin"):
+			out := "[INFO] --- enforcer:3.5.0:enforce (default-cli) @ app ---\n[INFO] Rule 0: org.apache.maven.enforcer.rules.dependency.DependencyConvergence passed\n[INFO] BUILD SUCCESS\n"
+			return executil.Result{Stdout: []byte(out), ExitCode: 0}, nil
+		}
+		t.Fatalf("unexpected invocation: %s %v", spec.Path, spec.Args)
+		return executil.Result{ExitCode: 0}, nil
+	}}
+
+	// P1-1: Default GeneratePlan (omitting --checks) on Maven repo with default enforcer=warn MUST pass
+	// when `xzhi check --stage=ci --policy-config` also omits --checks (no false rejection!).
+	defPlan, err := GeneratePlan(PlanOptions{
+		RepoPath: f.repo, BaseSHA: baseSHA, TargetSHA: targetSHA,
+		ManifestPath: manifestNoMvnd, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: warnEnfPolicy,
+	})
+	if err != nil {
+		t.Fatalf("default GeneratePlan: %v", err)
+	}
+	defPlanFile := filepath.Join(t.TempDir(), "def-plan.json")
+	dpb, _ := json.Marshal(defPlan)
+	_ = os.WriteFile(defPlanFile, dpb, 0o600)
+	outDef := Run(context.Background(), Options{
+		Stage: "ci", RepoPath: f.repo, PlanPath: defPlanFile,
+		ManifestPath: manifestNoMvnd, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: warnEnfPolicy, VerifyHead: true, ExpectedTargetSHA: targetSHA,
+		CompileOK: true, CompileOKSet: true, Runner: allPassRunner,
+	})
+	if outDef.ExitCode != 0 {
+		t.Fatalf("default plan without --checks expected PASS/0, got %d: %s", outDef.ExitCode, outDef.JSON)
+	}
+
+	// P1-1: Omitting --checks MUST NOT infer scope from a forged gitleaks-only plan on a Java repo.
+	glOnlyPlan, err := GeneratePlan(PlanOptions{
+		RepoPath: f.repo, BaseSHA: baseSHA, TargetSHA: targetSHA,
+		ManifestPath: manifestNoMvnd, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: warnEnfPolicy, Checks: []string{"gitleaks"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	glOnlyFile := filepath.Join(t.TempDir(), "gl-only.json")
+	gb, _ := json.Marshal(glOnlyPlan)
+	_ = os.WriteFile(glOnlyFile, gb, 0o600)
+	noRun := &ciStubRunner{}
+	outForgedScope := Run(context.Background(), Options{
+		Stage: "ci", RepoPath: f.repo, PlanPath: glOnlyFile,
+		ManifestPath: manifestNoMvnd, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: warnEnfPolicy, CompileOK: true, CompileOKSet: true, Runner: noRun,
+	})
+	if outForgedScope.ExitCode != 2 || !strings.Contains(string(outForgedScope.JSON), "policy_upgrade_removed_expectation") || len(noRun.specs) != 0 {
+		t.Fatalf("gitleaks-only plan without --checks on Java repo expected policy_upgrade_removed_expectation/2, got %d: %s", outForgedScope.ExitCode, outForgedScope.JSON)
+	}
+
+	// P1-2: Unmanifested --build-bin or unverified --build-jdk rejected in protected mode.
+	outBadBuildBin := Run(context.Background(), Options{
+		Stage: "ci", RepoPath: f.repo, PlanPath: defPlanFile,
+		ManifestPath: manifestNoMvnd, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: warnEnfPolicy, BuildBin: f.buildBin, Runner: noRun,
+	})
+	if outBadBuildBin.ExitCode != 2 || !strings.Contains(string(outBadBuildBin.JSON), "manifest_tool_override_forbidden") {
+		t.Fatalf("unmanifested --build-bin expected manifest_tool_override_forbidden/2, got %d: %s", outBadBuildBin.ExitCode, outBadBuildBin.JSON)
+	}
+	outBadBuildJDK := Run(context.Background(), Options{
+		Stage: "ci", RepoPath: f.repo, PlanPath: defPlanFile,
+		ManifestPath: manifestNoMvnd, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: warnEnfPolicy, BuildJDK: f.buildJDK, Runner: noRun,
+	})
+	if outBadBuildJDK.ExitCode != 2 || !strings.Contains(string(outBadBuildJDK.JSON), "manifest_tool_override_forbidden") {
+		t.Fatalf("unmanifested --build-jdk expected manifest_tool_override_forbidden/2, got %d: %s", outBadBuildJDK.ExitCode, outBadBuildJDK.JSON)
+	}
+
+	// P1-2: Block enforcer without mvnd in manifest fails closed with exit 2 (not silent UNCOVERED).
+	enfPlanNoMvnd, err := GeneratePlan(PlanOptions{
+		RepoPath: f.repo, BaseSHA: baseSHA, TargetSHA: targetSHA,
+		ManifestPath: manifestNoMvnd, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: blockEnfPolicy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enfNoMvndFile := filepath.Join(t.TempDir(), "enf-no-mvnd.json")
+	eb1, _ := json.Marshal(enfPlanNoMvnd)
+	_ = os.WriteFile(enfNoMvndFile, eb1, 0o600)
+	outNoMvnd := Run(context.Background(), Options{
+		Stage: "ci", RepoPath: f.repo, PlanPath: enfNoMvndFile,
+		ManifestPath: manifestNoMvnd, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: blockEnfPolicy, CompileOK: true, CompileOKSet: true, Runner: noRun,
+	})
+	if outNoMvnd.ExitCode != 2 || !strings.Contains(string(outNoMvnd.JSON), "manifest_enforcer_build_bin_missing") {
+		t.Fatalf("enforcer without manifest mvnd expected manifest_enforcer_build_bin_missing/2, got %d: %s", outNoMvnd.ExitCode, outNoMvnd.JSON)
+	}
+
+	// P1-2: Block enforcer WITH verified mvnd + build_jdk in manifest runs and passes cleanly.
+	enfPlanOK, err := GeneratePlan(PlanOptions{
+		RepoPath: f.repo, BaseSHA: baseSHA, TargetSHA: targetSHA,
+		ManifestPath: manifestWithMvnd, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: blockEnfPolicy,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	enfOKFile := filepath.Join(t.TempDir(), "enf-ok.json")
+	eb2, _ := json.Marshal(enfPlanOK)
+	_ = os.WriteFile(enfOKFile, eb2, 0o600)
+	outEnfOK := Run(context.Background(), Options{
+		Stage: "ci", RepoPath: f.repo, PlanPath: enfOKFile,
+		ManifestPath: manifestWithMvnd, RulesPackDir: packDir, XzhiVersion: "0.4.0",
+		PolicyConfigPath: blockEnfPolicy, VerifyHead: true, ExpectedTargetSHA: targetSHA,
+		CompileOK: true, CompileOKSet: true, Runner: allPassRunner,
+	})
+	if outEnfOK.ExitCode != 0 {
+		t.Fatalf("block enforcer with verified manifest mvnd+build_jdk expected PASS/0, got %d: %s", outEnfOK.ExitCode, outEnfOK.JSON)
 	}
 }

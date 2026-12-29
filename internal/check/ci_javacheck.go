@@ -115,10 +115,10 @@ func applyCIManifest(path string, tools *ciTools) (string, map[string]bool, erro
 	if err != nil {
 		return "", nil, err
 	}
-	verified := make(map[string]bool, 6)
+	verified := make(map[string]bool, 7)
 	// Verify every CI execution tool entry present in the manifest before any
 	// tool is launched. Any SHA-256/identity failure is fail-closed.
-	for _, name := range []string{"rule_runner_jdk", "pmd", "spotless_cli", "archunit_runner", "mvnd", "gitleaks"} {
+	for _, name := range []string{"rule_runner_jdk", "build_jdk", "pmd", "spotless_cli", "archunit_runner", "mvnd", "gitleaks"} {
 		e, ok := m.Tools[name]
 		if !ok {
 			continue
@@ -126,7 +126,7 @@ func applyCIManifest(path string, tools *ciTools) (string, map[string]bool, erro
 		if err := xzruntime.VerifyTool(e); err != nil {
 			return "", nil, errManifestToolVerify
 		}
-		if name == "rule_runner_jdk" {
+		if name == "rule_runner_jdk" || name == "build_jdk" {
 			binBase := filepath.Base(filepath.Dir(e.Path))
 			binOK := binBase == "bin"
 			if runtime.GOOS == "windows" {
@@ -152,6 +152,11 @@ func applyCIManifest(path string, tools *ciTools) (string, map[string]bool, erro
 	if e, ok := m.Tools["rule_runner_jdk"]; ok {
 		// Manifest records <jre-home>/bin/java as the verified executable.
 		if err := lockToolPath(&tools.jre21, filepath.Dir(filepath.Dir(e.Path))); err != nil {
+			return "", nil, err
+		}
+	}
+	if e, ok := m.Tools["build_jdk"]; ok {
+		if err := lockToolPath(&tools.buildJDK, filepath.Dir(filepath.Dir(e.Path))); err != nil {
 			return "", nil, err
 		}
 	}
@@ -430,7 +435,7 @@ func isProtectedCIMode(opts Options) bool {
 	return opts.PolicyConfigPath != "" || opts.VerifyHead || opts.ExpectedTargetSHA != "" || len(opts.ExpectedChecks) > 0
 }
 
-func validateProtectedManifestAndPack(plan verdict.CheckPlan, opts Options, manifestTools map[string]bool, pack *rulespack.Pack) error {
+func validateProtectedManifestAndPack(plan verdict.CheckPlan, opts Options, tools *ciTools, manifestTools map[string]bool, pack *rulespack.Pack) error {
 	if opts.ManifestPath == "" {
 		return errors.New("manifest_required")
 	}
@@ -446,12 +451,20 @@ func validateProtectedManifestAndPack(plan verdict.CheckPlan, opts Options, mani
 		{opts.PMDBin, "pmd"},
 		{opts.SpotlessJar, "spotless_cli"},
 		{opts.ArchUnitJar, "archunit_runner"},
+		{opts.BuildBin, "mvnd"},
 		{opts.GitleaksBin, "gitleaks"},
 	}
 	for _, ov := range overrides {
 		if ov.flagVal != "" && !manifestTools[ov.toolKey] {
 			return errManifestToolOverride
 		}
+	}
+	// Lock --build-jdk to a verified manifest JDK entry (build_jdk or rule_runner_jdk).
+	if opts.BuildJDK != "" && !manifestTools["build_jdk"] {
+		if !manifestTools["rule_runner_jdk"] || !sameResolvedPathCI(tools.buildJDK, tools.jre21) {
+			return errManifestToolOverride
+		}
+		tools.buildJDK = tools.jre21
 	}
 	for _, exp := range plan.Expectations {
 		if !exp.Applicable {
@@ -488,6 +501,16 @@ func validateProtectedManifestAndPack(plan verdict.CheckPlan, opts Options, mani
 			}
 			if _, ok := pack.FilePath(rulespack.RelArchUnitConfig); !ok {
 				return errors.New("rules_pack_archunit_missing")
+			}
+		case "enforcer":
+			if !manifestTools["mvnd"] {
+				return errors.New("manifest_enforcer_build_bin_missing")
+			}
+			if !manifestTools["build_jdk"] && !manifestTools["rule_runner_jdk"] {
+				return errors.New("manifest_enforcer_jdk_missing")
+			}
+			if tools.buildJDK == "" && manifestTools["rule_runner_jdk"] {
+				tools.buildJDK = tools.jre21
 			}
 		}
 	}
@@ -555,32 +578,10 @@ func pathInsideDir(baseDir, candidate string) bool {
 }
 
 func validatePlanAgainstCentralPolicy(plan verdict.CheckPlan, policyCfg config.Config, repoRoot string, expectedChecks []string) error {
-	scope := expectedChecks
-	if len(scope) == 0 {
-		// Derive independent baseline scope without trusting plan's check subset or module slicing.
-		onlyGitleaks := len(plan.Expectations) > 0
-		hasGitleaks := false
-		for _, exp := range plan.Expectations {
-			if ciCheckKind(exp.CheckID) == "gitleaks" {
-				hasGitleaks = true
-			} else {
-				onlyGitleaks = false
-			}
-		}
-		if onlyGitleaks {
-			scope = []string{"gitleaks"}
-		} else {
-			scope = []string{}
-			if hasGitleaks {
-				scope = append(scope, "gitleaks")
-			}
-			scope = append(scope, "java")
-			if policyCfg.Rules.Enforcer != "off" && repoHasRootPom(repoRoot) {
-				scope = append(scope, "enforcer")
-			}
-		}
-	}
-	_, baseExps, baseEmpty, err := buildPolicyExpectations(repoRoot, policyCfg, scope)
+	// Never infer scope from the untrusted plan: when --checks is omitted, use the exact
+	// same fixed default scope (`gitleaks,java`) as `xzhi plan`. Split jobs must pass their
+	// explicit protected scope via `--checks`.
+	_, baseExps, baseEmpty, err := buildPolicyExpectations(repoRoot, policyCfg, expectedChecks)
 	if err != nil {
 		return err
 	}
@@ -791,6 +792,45 @@ func discoverSourceDirs(root string) []string {
 		}
 		if d.Name() == "java" && filepath.Base(filepath.Dir(p)) == "main" &&
 			filepath.Base(filepath.Dir(filepath.Dir(p))) == "src" {
+			if len(out) < maxDiscoveredSourceDirs {
+				out = append(out, p)
+			}
+			return filepath.SkipDir
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out
+}
+
+// discoverGeneratedSourceDirs finds Maven `**/target/generated-sources` directories
+// (non-symlink) used as fallback for PMD when a Maven module contains no hand-written
+// `src/main/java` sources.
+func discoverGeneratedSourceDirs(root string) []string {
+	var out []string
+	if root == "" {
+		return nil
+	}
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		if d.Name() == ".git" || d.Name() == "node_modules" {
+			return filepath.SkipDir
+		}
+		if d.Name() == "generated-sources" && filepath.Base(filepath.Dir(p)) == "target" {
 			if len(out) < maxDiscoveredSourceDirs {
 				out = append(out, p)
 			}
@@ -1029,7 +1069,7 @@ func runCI(ctx context.Context, opts Options) Outcome {
 		return statusOutcome(verdict.StatusError, "ci", err.Error(), nil)
 	}
 	if protectedCI {
-		if err := validateProtectedManifestAndPack(plan, opts, manifestTools, pack); err != nil {
+		if err := validateProtectedManifestAndPack(plan, opts, &tools, manifestTools, pack); err != nil {
 			return statusOutcome(verdict.StatusError, "ci", err.Error(), nil)
 		}
 	}
@@ -1104,24 +1144,32 @@ func runCI(ctx context.Context, opts Options) Outcome {
 		} else {
 			compileStatus = javacheck.CompileFailed
 		}
-	} else if planNeedsCompile(plan, cfg) && tools.buildBin != "" && tools.buildJDK != "" {
-		tCompile := time.Now()
-		cr := javacheck.RunCompile(ctx, javacheck.CompileOptions{
-			Runner:         opts.Runner,
-			RepoRoot:       repoRoot,
-			BuildBin:       tools.buildBin,
-			BuildJDKHome:   tools.buildJDK,
-			MavenRepoLocal: tools.mavenRepoLocal,
-			Offline:        true,
-		})
-		timings["compile"] = time.Since(tCompile)
-		compileStatus = cr.Status
+	} else if planNeedsCompile(plan, cfg) {
+		if protectedCI && tools.buildJDK == "" && manifestTools["rule_runner_jdk"] {
+			tools.buildJDK = tools.jre21
+		}
+		if tools.buildBin != "" && tools.buildJDK != "" {
+			tCompile := time.Now()
+			cr := javacheck.RunCompile(ctx, javacheck.CompileOptions{
+				Runner:         opts.Runner,
+				RepoRoot:       repoRoot,
+				BuildBin:       tools.buildBin,
+				BuildJDKHome:   tools.buildJDK,
+				MavenRepoLocal: tools.mavenRepoLocal,
+				Offline:        true,
+			})
+			timings["compile"] = time.Since(tCompile)
+			compileStatus = cr.Status
+		}
 	}
 
 	var sourceDirs, classesDirs []string
 	if planHasApplicableJavaCheck(plan) {
 		tDisc := time.Now()
 		sourceDirs = discoverSourceDirs(repoRoot)
+		if len(sourceDirs) == 0 {
+			sourceDirs = discoverGeneratedSourceDirs(repoRoot)
+		}
 		if len(sourceDirs) == 0 {
 			sourceDirs = []string{repoRoot}
 		}
@@ -1219,6 +1267,9 @@ func runCI(ctx context.Context, opts Options) Outcome {
 			pmdSources := sourceDirs
 			if ms.concrete {
 				modSources := discoverSourceDirs(ms.abs)
+				if len(modSources) == 0 {
+					modSources = discoverGeneratedSourceDirs(ms.abs)
+				}
 				if len(modSources) == 0 {
 					modSources = []string{ms.abs}
 				}

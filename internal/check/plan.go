@@ -132,7 +132,7 @@ func buildPolicyExpectations(repoRoot string, policyCfg config.Config, rawChecks
 				RequireNonzeroExecuted: true,
 			})
 			applicableRequired++
-		case "pmd", "spotless", "archunit":
+		case "pmd", "archunit":
 			if hasJavaProject {
 				req := lvl == "block"
 				reason := "java_sources_detected"
@@ -159,6 +159,38 @@ func buildPolicyExpectations(repoRoot string, policyCfg config.Config, rawChecks
 					Level:               "warn",
 					Applicable:          false,
 					ApplicabilityReason: "no_java_project",
+				})
+			}
+		case "spotless":
+			// Spotless formats hand-written Java sources only (never target/generated-sources).
+			// Maven repos without hand-written .java files mark spotless explicitly inapplicable
+			// instead of failing with zero_executed while pmd/archunit remain required.
+			if hasJavaSources {
+				req := lvl == "block"
+				expectations = append(expectations, verdict.CheckExpectation{
+					CheckID:                "spotless",
+					Module:                 "",
+					Required:               req,
+					Level:                  lvl,
+					Applicable:             true,
+					ApplicabilityReason:    "java_sources_detected",
+					RequireNonzeroExecuted: true,
+				})
+				if req {
+					applicableRequired++
+				}
+			} else {
+				reason := "no_java_project"
+				if hasAnyPom {
+					reason = "no_handwritten_java_sources_for_spotless"
+				}
+				expectations = append(expectations, verdict.CheckExpectation{
+					CheckID:             "spotless",
+					Module:              "",
+					Required:            false,
+					Level:               "warn",
+					Applicable:          false,
+					ApplicabilityReason: reason,
 				})
 			}
 		case "enforcer":

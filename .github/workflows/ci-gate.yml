@@ -102,6 +102,7 @@ jobs:
           JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}
         run: |
           set -euo pipefail
+          # Inline validation runs before _xzhi_trusted/scripts/ci-gate-helper.sh is checked out.
           TRUSTED_REF="${INPUT_REF:-$JOB_WORKFLOW_SHA}"
           if [[ ! "$TRUSTED_REF" =~ ^[0-9a-f]{40}$ ]] || [[ "$TRUSTED_REF" =~ ^0+$ ]]; then
             echo "error: compat_manifest_ref / job.workflow_sha must be a full 40-char lowercase commit SHA, got '${TRUSTED_REF}'" >&2
@@ -256,6 +257,7 @@ jobs:
           JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}
         run: |
           set -euo pipefail
+          # Inline validation runs before _xzhi_trusted/scripts/ci-gate-helper.sh is checked out.
           TRUSTED_REF="${INPUT_REF:-$JOB_WORKFLOW_SHA}"
           if [[ ! "$TRUSTED_REF" =~ ^[0-9a-f]{40}$ ]] || [[ "$TRUSTED_REF" =~ ^0+$ ]]; then
             echo "error: compat_manifest_ref / job.workflow_sha must be a full 40-char lowercase commit SHA, got '${TRUSTED_REF}'" >&2
@@ -376,7 +378,21 @@ jobs:
           MAVEN_BUILD_CMD: ${{ inputs.maven_build_cmd }}
         run: |
           set -euo pipefail
-          if [[ -z "$MAVEN_BUILD_CMD" || ! -f "$PWD/target-repo/pom.xml" ]]; then
+          HAS_POM="$(python3 - "$PWD/target-repo" <<'PY'
+          import os, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          found = False
+          for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+              dirnames[:] = [d for d in dirnames if d not in (".git", "target", "node_modules") and not (pathlib.Path(dirpath) / d).is_symlink()]
+              if "pom.xml" in filenames:
+                  p = pathlib.Path(dirpath) / "pom.xml"
+                  if not p.is_symlink() and p.is_file():
+                      found = True
+                      break
+          print("true" if found else "false")
+          PY
+          )"
+          if [[ -z "$MAVEN_BUILD_CMD" || "$HAS_POM" != "true" ]]; then
             echo "compile_ok=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -427,6 +443,30 @@ jobs:
               CHECK_ARGS+=(--compile-ok=true)
             else
               CHECK_ARGS+=(--compile-ok=false)
+            fi
+          fi
+          # When enforcer is applicable, bind --build-jdk strictly from the verified manifest JDK
+          # (and pass local Maven repo cache if populated by the build step). Missing manifest
+          # mvnd/JDK fails closed inside `xzhi check` with exit 2 instead of silent UNCOVERED.
+          ENFORCER_JDK="$(python3 - "$PLAN_PATH" "$MANIFEST_PATH" <<'PY'
+          import json, pathlib, sys
+          plan = json.load(open(sys.argv[1], encoding="utf-8"))
+          if not any(e.get("applicable") and str(e.get("check_id", "")).split(".")[0].split(":")[0] == "enforcer" for e in plan.get("expectations", [])):
+              print("")
+              raise SystemExit(0)
+          tools = json.load(open(sys.argv[2], encoding="utf-8")).get("tools", {})
+          for key in ("build_jdk", "rule_runner_jdk"):
+              entry = tools.get(key)
+              if isinstance(entry, dict) and entry.get("path"):
+                  print(str(pathlib.Path(entry["path"]).parent.parent))
+                  raise SystemExit(0)
+          print("")
+          PY
+          )"
+          if [[ -n "$ENFORCER_JDK" ]]; then
+            CHECK_ARGS+=(--build-jdk "$ENFORCER_JDK")
+            if [[ -d "$HOME/.m2/repository" ]]; then
+              CHECK_ARGS+=(--maven-repo-local "$HOME/.m2/repository")
             fi
           fi
           if [[ -n "$RULES_VER" ]]; then

@@ -9,10 +9,6 @@ set -euo pipefail
 subcmd="${1:-}"
 shift || true
 
-is_valid_sha40() {
-  [[ "${1:-}" =~ ^[0-9a-f]{40}$ ]] && [[ ! "${1:-}" =~ ^0+$ ]]
-}
-
 is_valid_oid() {
   [[ "${1:-}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] && [[ ! "${1:-}" =~ ^0+$ ]]
 }
@@ -48,15 +44,19 @@ cmd_resolve_event() {
     exit 1
   fi
 
-  # Enforce Phase 1 ephemeral runner isolation boundary.
+  # Enforce Phase 1 ephemeral runner isolation boundary and supported Unix platforms.
   local runs_on="${RUNS_ON:-ubuntu-latest}"
   local allow_self_hosted="${ALLOW_SELF_HOSTED_EPHEMERAL:-false}"
   case "$runs_on" in
-    ubuntu-latest|ubuntu-24.04|ubuntu-22.04|ubuntu-24.04-arm|ubuntu-22.04-arm|macos-latest|macos-15|macos-14|windows-latest|windows-2022|windows-2025)
+    windows-*|Windows-*|*windows*)
+      echo "error: runs_on='${runs_on}' is unsupported; ci-gate.yml / scripts/install.sh only supports linux-amd64, linux-arm64, and darwin-arm64" >&2
+      exit 1
+      ;;
+    ubuntu-latest|ubuntu-24.04|ubuntu-22.04|ubuntu-24.04-arm|ubuntu-22.04-arm|macos-latest|macos-15|macos-14)
       ;;
     *)
       if [[ "$allow_self_hosted" != "true" ]]; then
-        echo "error: runs_on='${runs_on}' is not a standard GitHub-hosted ephemeral runner; Phase 1 isolation requires clean single-use runners (set allow_self_hosted_ephemeral=true ONLY for guaranteed ephemeral self-hosted runners)" >&2
+        echo "error: runs_on='${runs_on}' is not a supported GitHub-hosted ephemeral Unix runner; Phase 1 isolation requires clean single-use runners (set allow_self_hosted_ephemeral=true ONLY for guaranteed ephemeral Linux/macOS self-hosted runners)" >&2
         exit 1
       fi
       echo "warning: allow_self_hosted_ephemeral=true enabled for runs_on='${runs_on}'; caller is responsible for guaranteeing single-use runner isolation" >&2
@@ -127,6 +127,13 @@ PY
     *) echo "error: unsupported runner arch: ${raw_arch}" >&2; exit 1 ;;
   esac
   platform="${os_name}-${arch}"
+  case "$platform" in
+    darwin-arm64|linux-amd64|linux-arm64) ;;
+    *)
+      echo "error: unsupported runner platform '${platform}' (ci-gate.yml / scripts/install.sh supports darwin-arm64, linux-amd64, linux-arm64)" >&2
+      exit 1
+      ;;
+  esac
 
   local parsed
   parsed="$(python3 - "$compat_file" "$platform" "$rt_ver_override" "$rules_ver_override" "$rt_archive_sha_in" "$rules_archive_sha_in" <<'PY'
