@@ -67,6 +67,7 @@
   - 全部任务默认 `permissions: contents: read`，`actions/checkout` 关闭 `persist-credentials`，不注入任何写 token 或业务 secrets。
   - `secret-scan` 与 `java-check` 拆分为两个独立 job：`secret-scan` 绝不运行 Maven 或 PR 仓内任何脚本，确保恶意构建脚本无法干扰密钥扫描。
   - `java-check` 在隔离 runner 中先执行受控编译，仅编译退出码为 `0` 时向 `xzhi check` 传 `--compile-ok=true`，随后执行静态检查与裁决。
+  - **Maven 构建与 `mvnd` / Enforcer 边界**：Phase 1 不在官方 runtime 安装包内捆绑 `mvnd`（列为 T2 按需推进），Maven 编译与 Enforcer 插件默认通过受控的 `maven_build_cmd` 输入执行；受保护模式仍保持 `manifest_enforcer_build_bin_missing` fail-closed（绝不静默放行清单外 `mvnd`），仅当后续 T2 运行包包含经校验的 `mvnd` 清单条目时才启用 `xzhi check` 内置的受保护 `enforcer: block` 检查。
 - **Phase 2（构建容器与检查容器分离）**：
   - Phase 1 中，Maven 编译与 `xzhi check` 位于同一 `java-check` runner 内；若威胁模型要求防范**恶意 `pom.xml` / 构建插件在同一容器内篡改 runner 环境或伪造 `results.json`**，需在 Phase 2 将「构建阶段」与「检查/裁决阶段」拆到两个独立容器/job：构建容器只产出 `.class` 制品，检查容器以只读方式挂载源码与字节码执行 `xzhi check`，全程不运行任何构建工具。
 

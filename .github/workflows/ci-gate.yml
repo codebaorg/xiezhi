@@ -445,9 +445,10 @@ jobs:
               CHECK_ARGS+=(--compile-ok=false)
             fi
           fi
-          # When enforcer is applicable, bind --build-jdk strictly from the verified manifest JDK
-          # (and pass local Maven repo cache if populated by the build step). Missing manifest
-          # mvnd/JDK fails closed inside `xzhi check` with exit 2 instead of silent UNCOVERED.
+          # Phase 1 runtime bundles do not ship mvnd (deferred to T2); Maven builds/enforcer default to
+          # controlled maven_build_cmd. When enforcer is explicitly enabled in xzhi check, bind --build-jdk
+          # strictly from the verified manifest JDK; missing manifest mvnd/JDK fails closed (exit 2:
+          # manifest_enforcer_build_bin_missing) instead of silently accepting unmanifested tools or UNCOVERED.
           ENFORCER_JDK="$(python3 - "$PLAN_PATH" "$MANIFEST_PATH" <<'PY'
           import json, pathlib, sys
           plan = json.load(open(sys.argv[1], encoding="utf-8"))
