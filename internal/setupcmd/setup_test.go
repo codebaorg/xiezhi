@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 
@@ -345,5 +346,98 @@ func TestSetupUninstallWorksAfterOldManifestDeleted(t *testing.T) {
 	ru := Run(context.Background(), o)
 	if ru.ExitCode != 0 || ru.Status != "removed" {
 		t.Fatalf("uninstall after deleting old manifest failed: %+v", ru)
+	}
+}
+
+func TestSetupHumanGuidanceCoversDryRunApplyAndCustomHooksPath(t *testing.T) {
+	const secret = "SECRET_SETUP_ENV_12345"
+	t.Setenv("XZHI_TEST_SECRET", secret)
+
+	// 1. Dry-run with candidate preserves explicit --repo and --client claude, uses safe filename (no <...>), and never leaks env secrets.
+	o := fixture(t)
+	o.Mode = "dry-run"
+	r := Run(context.Background(), o)
+	h := r.Human()
+	if !strings.Contains(h, "Next:") ||
+		!strings.Contains(h, "xzhi setup --repo "+QuoteCLIArg(o.Repo)+" --client claude --architecture archunit-bindings.json --apply") {
+		t.Fatalf("dry-run human guidance missing --repo/--client/--architecture/--apply hint:\n%s", h)
+	}
+	if strings.Contains(h, secret) || strings.Contains(h, "<bindings.json>") {
+		t.Fatalf("dry-run human output leaked secret or used shell-redirection placeholder:\n%s", h)
+	}
+	if strings.Contains(h, "&&") {
+		t.Fatalf("dry-run human guidance must not chain preview and apply with &&:\n%s", h)
+	}
+
+	// 2. Apply with confirmed architecture binding preserves --repo, --client, and --architecture.
+	archFile := filepath.Join(t.TempDir(), "bindings.json")
+	if err := os.WriteFile(archFile, []byte(`{"schema_version":1,"base_packages":["org.demo"],"domain_packages":["org.demo.domain"],"service_packages":["org.demo.service"],"infra_packages":["org.demo.infra"]}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	o.Architecture = archFile
+	o.Mode = "dry-run"
+	r = Run(context.Background(), o)
+	h = r.Human()
+	if !strings.Contains(h, "xzhi setup --repo "+QuoteCLIArg(o.Repo)+" --client claude --architecture "+QuoteCLIArg(archFile)+" --apply") {
+		t.Fatalf("dry-run without candidate missing preserved flags:\n%s", h)
+	}
+	o.Mode = "apply"
+	r = Run(context.Background(), o)
+	h = r.Human()
+	if r.ExitCode != 0 || !strings.Contains(h, "xzhi doctor --repo "+QuoteCLIArg(o.Repo)+" --stage pre-commit --strict") {
+		t.Fatalf("apply human guidance missing target-repo doctor verification hint (rc=%d):\n%s", r.ExitCode, h)
+	}
+
+	// 3. Failure with custom core.hooksPath prints targeted Hint naming target repo without leaking secrets.
+	o2 := fixture(t)
+	if out, err := exec.Command("git", "-C", o2.Repo, "config", "core.hooksPath", ".githooks").CombinedOutput(); err != nil {
+		t.Fatalf("git config core.hooksPath: %v %s", err, out)
+	}
+	r2 := Run(context.Background(), o2)
+	h2 := r2.Human()
+	if r2.Error != "custom_hooks_path_requires_manual_integration" || !strings.Contains(h2, "Hint:") || !strings.Contains(h2, "core.hooksPath") || !strings.Contains(h2, QuoteCLIArg(o2.Repo)) {
+		t.Fatalf("custom_hooks_path human guidance missing targeted Hint:\n%s", h2)
+	}
+	if strings.Contains(h2, secret) {
+		t.Fatalf("failure human output leaked secret:\n%s", h2)
+	}
+
+	// 4. Malformed --client with shell metacharacters must NEVER be echoed into Human() retry command.
+	o3 := fixture(t)
+	o3.Client = "claude; echo injected"
+	r3 := Run(context.Background(), o3)
+	h3 := r3.Human()
+	if r3.Error == "" || strings.Contains(h3, "injected") || strings.Contains(h3, "--client") {
+		t.Fatalf("malformed --client must not be echoed in Human():\n%s", h3)
+	}
+
+	// 5. Shared strict shell quoting matches platform and safely quotes #demo, ~dir, {a,b}, spaces, and single quotes.
+	for _, tc := range []struct {
+		raw       string
+		wantUnix  string
+		wantWin   string
+	}{
+		{"../safe-repo_1", "../safe-repo_1", "../safe-repo_1"},
+		{"#demo", "'#demo'", "'#demo'"},
+		{"~dir", "'~dir'", "'~dir'"},
+		{"{a,b}", "'{a,b}'", "'{a,b}'"},
+		{"dir with space", "'dir with space'", "'dir with space'"},
+		{`/tmp/my's repo`, `'/tmp/my'\''s repo'`, `'/tmp/my''s repo'`},
+		{`C:\my's repo`, `'C:\my'\''s repo'`, `'C:\my''s repo'`},
+		{`C:\work\repo`, `'C:\work\repo'`, `C:\work\repo`},
+		{"C:\\a\u2018b\u2019c\u201ad\u201be", "'C:\\a\u2018b\u2019c\u201ad\u201be'", "'C:\\a\u2018\u2018b\u2019\u2019c\u201a\u201ad\u201b\u201be'"},
+	} {
+		if got := QuoteCLIArgForOS(tc.raw, "linux"); got != tc.wantUnix {
+			t.Fatalf("QuoteCLIArgForOS(%q, linux) = %q, want %q", tc.raw, got, tc.wantUnix)
+		}
+		if got := QuoteCLIArgForOS(tc.raw, "windows"); got != tc.wantWin {
+			t.Fatalf("QuoteCLIArgForOS(%q, windows) = %q, want %q", tc.raw, got, tc.wantWin)
+		}
+		if runtime.GOOS != "windows" {
+			out, err := exec.Command("bash", "-c", "printf '%s' "+QuoteCLIArgForOS(tc.raw, "linux")).Output()
+			if err != nil || string(out) != tc.raw {
+				t.Fatalf("bash round-trip for %q failed: got %q err=%v", tc.raw, string(out), err)
+			}
+		}
 	}
 }

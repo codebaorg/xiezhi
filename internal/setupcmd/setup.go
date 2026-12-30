@@ -46,6 +46,10 @@ type Result struct {
 	Init          *initcmd.Result        `json:"init,omitempty"`
 	Sync          *synccmd.Result        `json:"sync,omitempty"`
 	Error         string                 `json:"error,omitempty"`
+
+	rawRepo  string // caller's --repo for Human() next-step commands
+	client   string // caller's --client for Human() next-step commands
+	archFlag string // caller's --architecture for Human() next-step commands
 }
 
 type State struct {
@@ -60,9 +64,97 @@ type State struct {
 	BindingOwned   bool              `json:"binding_owned,omitempty"`
 }
 
+// QuoteCLIArg quotes a CLI argument for the current OS shell using a strict safe allowlist.
+func QuoteCLIArg(s string) string {
+	return QuoteCLIArgForOS(s, runtime.GOOS)
+}
+
+func escapePowerShellSingleQuoted(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('\'')
+	for _, r := range s {
+		switch r {
+		case '\'', '\u2018', '\u2019', '\u201a', '\u201b':
+			b.WriteRune(r)
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+// QuoteCLIArgForOS quotes a CLI argument for the target OS shell (PowerShell on Windows, POSIX sh elsewhere).
+// Only arguments with no leading #/~ (or @ on PowerShell) composed solely of strict safe characters remain unquoted.
+func QuoteCLIArgForOS(s, goos string) string {
+	if s == "" {
+		return "."
+	}
+	if goos == "windows" {
+		if isSafeUnquotedArg(s, true) {
+			return s
+		}
+		return escapePowerShellSingleQuoted(s)
+	}
+	if isSafeUnquotedArg(s, false) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func isSafeUnquotedArg(s string, windows bool) bool {
+	if s == "" {
+		return false
+	}
+	if s[0] == '#' || s[0] == '~' || (windows && s[0] == '@') {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '_' || c == '.' || c == '/' || c == ':' || c == '-' ||
+			(windows && c == '\\')
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (r Result) repoArg() string {
+	if r.rawRepo != "" {
+		return QuoteCLIArg(r.rawRepo)
+	}
+	return "."
+}
+
+func (r Result) clientFlag() string {
+	// Only echo validated client values so malformed input can never inject shell tokens.
+	if r.client == "claude" || r.client == "codex" {
+		return " --client " + r.client
+	}
+	return ""
+}
+
+func (r Result) archFlagArg() string {
+	if r.archFlag != "" {
+		return " --architecture " + QuoteCLIArg(r.archFlag)
+	}
+	return ""
+}
+
 func (r Result) JSON() []byte { b, _ := json.MarshalIndent(r, "", "  "); return append(b, '\n') }
 func (r Result) Human() string {
-	summary := fmt.Sprintf("xzhi setup mode=%s status=%s git_hooks=%s architecture=%s agent_hosts=UNVERIFIED\n", r.Mode, r.Status, r.Readiness["git_hooks"], r.Readiness["architecture"]) + r.Error + "\n"
+	summary := fmt.Sprintf("xzhi setup mode=%s status=%s git_hooks=%s architecture=%s agent_hosts=UNVERIFIED\n", r.Mode, r.Status, r.Readiness["git_hooks"], r.Readiness["architecture"])
+	if r.Error != "" {
+		summary += r.Error + "\n"
+	} else {
+		summary += "\n"
+	}
 	if r.Init != nil {
 		for _, c := range r.Init.Conflicts {
 			summary += "init conflict: " + c + "\n"
@@ -83,7 +175,49 @@ func (r Result) Human() string {
 		b, _ := json.MarshalIndent(r.Candidate, "", "  ")
 		summary += "Architecture candidate (requires confirmation)\n" + string(b) + "\n"
 	}
+	repoArg := r.repoArg()
+	setupBase := "xzhi setup --repo " + repoArg + r.clientFlag()
+	if r.Error != "" {
+		summary += "Hint: " + errorHint(r.Error, repoArg, setupBase, r.archFlagArg()) + "\n"
+		return summary
+	}
+	switch r.Mode {
+	case "dry-run":
+		if r.Candidate != nil {
+			summary += "Next: 请先审阅上方架构候选绑定并保存为 archunit-bindings.json，再执行 " + setupBase + " --architecture archunit-bindings.json --apply（或省略 --architecture 仅先应用 Git hooks）\n"
+		} else {
+			summary += "Next: 确认上述改动无误后执行 " + setupBase + r.archFlagArg() + " --apply\n"
+		}
+	case "apply":
+		if r.Status == "ready" || r.Status == "incomplete" || r.Status == "ok" {
+			docCmd := "xzhi doctor --repo " + repoArg + " --stage pre-commit --strict"
+			if r.Candidate != nil {
+				summary += "Next: 运行 " + docCmd + " 验证首条检查已就绪；确认架构候选绑定并保存为 archunit-bindings.json 后，可执行 " + setupBase + " --architecture archunit-bindings.json --apply 补全架构检查\n"
+			} else {
+				summary += "Next: 运行 " + docCmd + " 验证首条检查已就绪\n"
+			}
+		}
+	}
 	return summary
+}
+
+func errorHint(code, repoArg, setupBase, archFlagArg string) string {
+	switch code {
+	case "custom_hooks_path_requires_manual_integration":
+		return "检测到目标仓库（" + repoArg + "）自定义 git config core.hooksPath，请先核对并选择手工集成或取消该配置后再重试"
+	case "existing_hook_conflict":
+		return "目标仓库（" + repoArg + "）的 .git/hooks/ 存在非 xzhi 托管的钩子文件，请先备份或迁移后再执行 setup"
+	case "shared_or_nonstandard_git_directory":
+		return "仅支持独立标准 Git 仓库目录（不支持 linked worktree 或非标准 .git 目录）"
+	case "setup_client_change_requires_uninstall":
+		return "切换 --client 前请先执行 xzhi setup --repo " + repoArg + " --uninstall"
+	case "architecture_binding_conflict":
+		return "仓库已有手动维护的架构绑定文件，请移除 --architecture 或手工更新该文件"
+	case "init_preflight_failed", "sync_preflight_failed":
+		return "请先处理上述 conflict/error 后重新运行 " + setupBase + archFlagArg + " --dry-run"
+	default:
+		return "请先修复上述错误后重新运行 " + setupBase + archFlagArg + " --dry-run"
+	}
 }
 
 func cleanEnv() []string {
@@ -95,6 +229,34 @@ func cleanEnv() []string {
 		}
 	}
 	return append(out, "GIT_TERMINAL_PROMPT=0")
+}
+
+// CheckHookDir performs a read-only preflight of the repository's Git directory and hooks configuration.
+func CheckHookDir(ctx context.Context, repo string) error {
+	return hookDir(ctx, repo)
+}
+
+// CheckUnmanagedHooks checks for existing unmanaged Git hooks when no setup state is present.
+func CheckUnmanagedHooks(repo string) error {
+	root, err := os.OpenRoot(repo)
+	if err != nil {
+		return errors.New("open_repo_failed")
+	}
+	defer root.Close()
+	hookPaths := make([]string, 0, len(events))
+	for _, event := range events {
+		hookPaths = append(hookPaths, ".git/hooks/"+event)
+	}
+	snapshots, err := capture(root, hookPaths)
+	if err != nil {
+		return errors.New("setup_snapshot_failed")
+	}
+	for _, event := range events {
+		if snapshots[".git/hooks/"+event].data != nil {
+			return errors.New("existing_hook_conflict")
+		}
+	}
+	return nil
 }
 
 func hookDir(ctx context.Context, repo string) error {
@@ -186,7 +348,16 @@ func Run(ctx context.Context, o Options) (res Result) {
 	if o.Client == "" {
 		o.Client = "all"
 	}
-	res = Result{SchemaVersion: 1, Mode: o.Mode, Status: "error", ExitCode: 2, Readiness: map[string]string{"runtime": "UNVERIFIED", "git_hooks": "NOT_READY", "architecture": "UNCONFIRMED", "claude": "UNVERIFIED", "codex": "UNVERIFIED"}}
+	res = Result{
+		SchemaVersion: 1,
+		Mode:          o.Mode,
+		Status:        "error",
+		ExitCode:      2,
+		Readiness:     map[string]string{"runtime": "UNVERIFIED", "git_hooks": "NOT_READY", "architecture": "UNCONFIRMED", "claude": "UNVERIFIED", "codex": "UNVERIFIED"},
+		rawRepo:       o.Repo,
+		client:        o.Client,
+		archFlag:      o.Architecture,
+	}
 	fail := func(code string) Result { res.Error = code; res.Status = "error"; res.ExitCode = 2; return res }
 	if o.Mode != "dry-run" && o.Mode != "apply" && o.Mode != "check" && o.Mode != "uninstall" {
 		return fail("invalid_setup_mode")

@@ -146,6 +146,11 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 	}
 	for _, t := range rep.Tools {
 		_, _ = fmt.Fprintf(stdout, "%-16s %-11s %s %s\n", t.Name, t.Status, t.DiscoveredPath, t.Version)
+		if t.Status != "OK" {
+			if next := doctor.ToolNextStep(t); next != "" {
+				_, _ = fmt.Fprintf(stdout, "  -> 下一步: %s\n", next)
+			}
+		}
 	}
 	for _, c := range rep.CommandChecks {
 		_, _ = fmt.Fprintf(stdout, "cmd:%-12s %-11s %s %s\n", c.Name, c.Status, c.DiscoveredPath, c.Note)
@@ -153,6 +158,9 @@ func cmdDoctor(args []string, ctx context.Context, stdout, stderr io.Writer) int
 	for _, name := range []string{"git_hooks", "architecture", "claude", "codex"} {
 		if item, ok := rep.Readiness[name]; ok {
 			_, _ = fmt.Fprintf(stdout, "%-16s %-11s %s\n", name, item.Status, item.Reason)
+			if item.NextStep != "" {
+				_, _ = fmt.Fprintf(stdout, "  -> 下一步: %s\n", item.NextStep)
+			}
 		}
 	}
 	if len(strictFailed) > 0 {
