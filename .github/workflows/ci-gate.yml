@@ -1,0 +1,527 @@
+name: xzhi-ci-gate
+
+# Reusable CI gate workflow (workflow_call).
+# Note: GitHub Organization Rulesets / Required Workflows require a central
+# event-triggered workflow (on: pull_request + merge_group) that calls this
+# reusable workflow at a full 40-char commit SHA. See docs/ci-gate.md.
+on:
+  workflow_call:
+    inputs:
+      compat_manifest_ref:
+        description: Full 40-char lowercase commit SHA of codebaorg/xiezhi providing scripts/compat-manifest.json (defaults to job.workflow_sha)
+        required: false
+        type: string
+        default: ""
+      compat_manifest_sha256:
+        description: Optional expected lowercase SHA-256 of scripts/compat-manifest.json
+        required: false
+        type: string
+        default: ""
+      runtime_version:
+        description: Optional runtime version override (>= 0.4.0 with xzhi plan support; empty uses compat-manifest.json)
+        required: false
+        type: string
+        default: ""
+      runtime_archive_sha256:
+        description: Expected lowercase SHA-256 of the platform runtime tar.gz archive (required unless pinned in compat-manifest.json)
+        required: false
+        type: string
+        default: ""
+      rules_version:
+        description: Optional locked rules_version override (empty uses compat-manifest.json)
+        required: false
+        type: string
+        default: ""
+      rules_archive_sha256:
+        description: Expected lowercase SHA-256 of the rules pack tar.gz archive (required unless pinned in compat-manifest.json)
+        required: false
+        type: string
+        default: ""
+      rules_sha256:
+        description: Optional expected lowercase SHA-256 of rules-manifest.json inside the rules pack
+        required: false
+        type: string
+        default: ""
+      archunit_bindings_sha256:
+        description: Protected lowercase SHA-256 of repository .xiezhi/archunit-bindings.json (required when archunit is applicable and repo commits bindings)
+        required: false
+        type: string
+        default: ""
+      policy_config_path:
+        description: Optional relative path (.yaml/.yml/.json) inside trusted codebaorg/xiezhi checkout for central policy (never read from PR repo)
+        required: false
+        type: string
+        default: ""
+      checks:
+        description: Comma-separated checks (gitleaks,java,pmd,spotless,archunit,enforcer)
+        required: false
+        type: string
+        default: "gitleaks,java"
+      java_version:
+        description: JDK version for optional business build inside java-check
+        required: false
+        type: string
+        default: "21"
+      maven_build_cmd:
+        description: Controlled build command executed inside java-check before static checks (empty skips compile)
+        required: false
+        type: string
+        default: "mvn -B -DskipTests compile"
+      offline_dir:
+        description: Optional runner-local offline mirror directory passed to XZHI_OFFLINE_DIR
+        required: false
+        type: string
+        default: ""
+      runs_on:
+        description: Clean ephemeral runner label (Phase 1 defaults to GitHub-hosted ubuntu-latest)
+        required: false
+        type: string
+        default: "ubuntu-latest"
+      allow_self_hosted_ephemeral:
+        description: Explicitly acknowledge that a custom runs_on label uses guaranteed single-use ephemeral runners
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    name: secret-scan
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve pinned trusted workflow commit SHA
+        id: ref
+        shell: bash
+        env:
+          INPUT_REF: ${{ inputs.compat_manifest_ref }}
+          JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Inline validation runs before _xzhi_trusted/scripts/ci-gate-helper.sh is checked out.
+          TRUSTED_REF="${INPUT_REF:-$JOB_WORKFLOW_SHA}"
+          if [[ ! "$TRUSTED_REF" =~ ^[0-9a-f]{40}$ ]] || [[ "$TRUSTED_REF" =~ ^0+$ ]]; then
+            echo "error: compat_manifest_ref / job.workflow_sha must be a full 40-char lowercase commit SHA, got '${TRUSTED_REF}'" >&2
+            exit 1
+          fi
+          echo "trusted_ref=${TRUSTED_REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout trusted xiezhi release metadata
+        uses: actions/checkout@v4
+        with:
+          repository: codebaorg/xiezhi
+          ref: ${{ steps.ref.outputs.trusted_ref }}
+          path: _xzhi_trusted
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Validate event commit range and runner isolation
+        id: ctx
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          RUNS_ON: ${{ inputs.runs_on }}
+          ALLOW_SELF_HOSTED_EPHEMERAL: ${{ inputs.allow_self_hosted_ephemeral }}
+        run: bash "$PWD/_xzhi_trusted/scripts/ci-gate-helper.sh" resolve-event
+
+      - name: Checkout target commit without persisted credentials
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ctx.outputs.target_sha }}
+          path: target-repo
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure base commit is present for commit-range diff
+        shell: bash
+        env:
+          BASE_SHA: ${{ steps.ctx.outputs.base_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! git -C target-repo cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+            SERVER_URL="${GITHUB_SERVER_URL:-https://github.com}"
+            git -C target-repo -c "http.${SERVER_URL%/}/.extraheader=${AUTH_HEADER}" fetch --no-tags --prune origin "$BASE_SHA"
+          fi
+          git -C target-repo cat-file -e "${BASE_SHA}^{commit}"
+
+      - name: Install and verify pinned xzhi runtime and rules pack
+        id: install
+        shell: bash
+        env:
+          COMPAT_SHA: ${{ inputs.compat_manifest_sha256 }}
+          RUNTIME_VER: ${{ inputs.runtime_version }}
+          RUNTIME_ARCHIVE_SHA: ${{ inputs.runtime_archive_sha256 }}
+          RULES_VER: ${{ inputs.rules_version }}
+          RULES_ARCHIVE_SHA: ${{ inputs.rules_archive_sha256 }}
+          OFFLINE_DIR: ${{ inputs.offline_dir }}
+        run: bash "$PWD/_xzhi_trusted/scripts/ci-gate-helper.sh" install-verified
+
+      - name: Prepare trusted central policy config
+        id: policy
+        shell: bash
+        env:
+          POLICY_REL: ${{ inputs.policy_config_path }}
+        run: bash "$PWD/_xzhi_trusted/scripts/ci-gate-helper.sh" prepare-policy
+
+      - name: Generate plan and run isolated commit-range Gitleaks scan
+        shell: bash
+        env:
+          XZHI_BIN: ${{ steps.install.outputs.xzhi_bin }}
+          MANIFEST_PATH: ${{ steps.install.outputs.manifest_path }}
+          RULES_PACK: ${{ steps.install.outputs.rules_pack }}
+          RULES_VER: ${{ inputs.rules_version }}
+          RULES_SHA: ${{ inputs.rules_sha256 }}
+          POLICY_CONFIG: ${{ steps.policy.outputs.policy_config }}
+          BASE_SHA: ${{ steps.ctx.outputs.base_sha }}
+          TARGET_SHA: ${{ steps.ctx.outputs.target_sha }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/xzhi-secret-out"
+          mkdir -p "$OUT_DIR"
+          PLAN_ARGS=(
+            plan
+            --repo "$PWD/target-repo"
+            --base-sha "$BASE_SHA"
+            --target-sha "$TARGET_SHA"
+            --manifest "$MANIFEST_PATH"
+            --rules-pack "$RULES_PACK"
+            --policy-config "$POLICY_CONFIG"
+            --checks gitleaks
+            --out "$OUT_DIR/secret-plan.json"
+          )
+          CHECK_ARGS=(
+            check
+            --stage=ci
+            --repo "$PWD/target-repo"
+            --plan "$OUT_DIR/secret-plan.json"
+            --results-out "$OUT_DIR/secret-results.json"
+            --manifest "$MANIFEST_PATH"
+            --rules-pack "$RULES_PACK"
+            --policy-config "$POLICY_CONFIG"
+            --checks gitleaks
+            --verify-head
+            --expected-target-sha "$TARGET_SHA"
+            --json
+          )
+          if [[ -n "$RULES_VER" ]]; then
+            PLAN_ARGS+=(--rules-version "$RULES_VER")
+            CHECK_ARGS+=(--rules-version "$RULES_VER")
+          fi
+          if [[ -n "$RULES_SHA" ]]; then
+            PLAN_ARGS+=(--rules-sha256 "$RULES_SHA")
+            CHECK_ARGS+=(--rules-sha256 "$RULES_SHA")
+          fi
+          "$XZHI_BIN" "${PLAN_ARGS[@]}" > /dev/null
+          set +e
+          "$XZHI_BIN" "${CHECK_ARGS[@]}" > "$OUT_DIR/secret-report.json"
+          RC=$?
+          set -e
+          cat "$OUT_DIR/secret-report.json"
+          exit "$RC"
+
+      - name: Upload redacted secret-scan evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xzhi-secret-scan-evidence
+          path: |
+            ${{ runner.temp }}/xzhi-secret-out/secret-plan.json
+            ${{ runner.temp }}/xzhi-secret-out/secret-report.json
+            ${{ runner.temp }}/xzhi-secret-out/secret-results.json
+            ${{ runner.temp }}/xzhi-secret-out/secret-results.json.evidence.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  java-check:
+    name: java-check
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Resolve pinned trusted workflow commit SHA
+        id: ref
+        shell: bash
+        env:
+          INPUT_REF: ${{ inputs.compat_manifest_ref }}
+          JOB_WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          # Inline validation runs before _xzhi_trusted/scripts/ci-gate-helper.sh is checked out.
+          TRUSTED_REF="${INPUT_REF:-$JOB_WORKFLOW_SHA}"
+          if [[ ! "$TRUSTED_REF" =~ ^[0-9a-f]{40}$ ]] || [[ "$TRUSTED_REF" =~ ^0+$ ]]; then
+            echo "error: compat_manifest_ref / job.workflow_sha must be a full 40-char lowercase commit SHA, got '${TRUSTED_REF}'" >&2
+            exit 1
+          fi
+          echo "trusted_ref=${TRUSTED_REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout trusted xiezhi release metadata
+        uses: actions/checkout@v4
+        with:
+          repository: codebaorg/xiezhi
+          ref: ${{ steps.ref.outputs.trusted_ref }}
+          path: _xzhi_trusted
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Validate event commit range, check scope, and runner isolation
+        id: ctx
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          RUNS_ON: ${{ inputs.runs_on }}
+          ALLOW_SELF_HOSTED_EPHEMERAL: ${{ inputs.allow_self_hosted_ephemeral }}
+          INPUT_CHECKS: ${{ inputs.checks }}
+        run: bash "$PWD/_xzhi_trusted/scripts/ci-gate-helper.sh" resolve-event
+
+      - name: Checkout target commit without secrets or persisted credentials
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ctx.outputs.target_sha }}
+          path: target-repo
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install and verify pinned xzhi runtime and rules pack
+        id: install
+        shell: bash
+        env:
+          COMPAT_SHA: ${{ inputs.compat_manifest_sha256 }}
+          RUNTIME_VER: ${{ inputs.runtime_version }}
+          RUNTIME_ARCHIVE_SHA: ${{ inputs.runtime_archive_sha256 }}
+          RULES_VER: ${{ inputs.rules_version }}
+          RULES_ARCHIVE_SHA: ${{ inputs.rules_archive_sha256 }}
+          OFFLINE_DIR: ${{ inputs.offline_dir }}
+        run: bash "$PWD/_xzhi_trusted/scripts/ci-gate-helper.sh" install-verified
+
+      - name: Prepare trusted central policy config
+        id: policy
+        shell: bash
+        env:
+          POLICY_REL: ${{ inputs.policy_config_path }}
+        run: bash "$PWD/_xzhi_trusted/scripts/ci-gate-helper.sh" prepare-policy
+
+      - name: Generate deterministic Java CheckPlan
+        id: plan
+        shell: bash
+        env:
+          XZHI_BIN: ${{ steps.install.outputs.xzhi_bin }}
+          MANIFEST_PATH: ${{ steps.install.outputs.manifest_path }}
+          RULES_PACK: ${{ steps.install.outputs.rules_pack }}
+          RULES_VER: ${{ inputs.rules_version }}
+          RULES_SHA: ${{ inputs.rules_sha256 }}
+          BINDINGS_SHA: ${{ inputs.archunit_bindings_sha256 }}
+          POLICY_CONFIG: ${{ steps.policy.outputs.policy_config }}
+          BASE_SHA: ${{ steps.ctx.outputs.base_sha }}
+          TARGET_SHA: ${{ steps.ctx.outputs.target_sha }}
+          JAVA_CHECKS: ${{ steps.ctx.outputs.java_checks }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/xzhi-java-out"
+          mkdir -p "$OUT_DIR"
+          PLAN_ARGS=(
+            plan
+            --repo "$PWD/target-repo"
+            --base-sha "$BASE_SHA"
+            --target-sha "$TARGET_SHA"
+            --manifest "$MANIFEST_PATH"
+            --rules-pack "$RULES_PACK"
+            --policy-config "$POLICY_CONFIG"
+            --checks "$JAVA_CHECKS"
+            --out "$OUT_DIR/java-plan.json"
+          )
+          if [[ -n "$RULES_VER" ]]; then
+            PLAN_ARGS+=(--rules-version "$RULES_VER")
+          fi
+          if [[ -n "$RULES_SHA" ]]; then
+            PLAN_ARGS+=(--rules-sha256 "$RULES_SHA")
+          fi
+          if [[ -n "$BINDINGS_SHA" ]]; then
+            PLAN_ARGS+=(--archunit-bindings-sha256 "$BINDINGS_SHA")
+          fi
+          "$XZHI_BIN" "${PLAN_ARGS[@]}" > /dev/null
+          HAS_APPLICABLE="$(python3 - "$OUT_DIR/java-plan.json" <<'PY'
+          import json, sys
+          plan = json.load(open(sys.argv[1], encoding="utf-8"))
+          print("true" if any(e.get("applicable") for e in plan.get("expectations", [])) else "false")
+          PY
+          )"
+          echo "has_applicable=$HAS_APPLICABLE" >> "$GITHUB_OUTPUT"
+          echo "plan_path=$OUT_DIR/java-plan.json" >> "$GITHUB_OUTPUT"
+
+      - name: Setup business build JDK
+        if: steps.plan.outputs.has_applicable == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+
+      - name: Run controlled compilation when applicable
+        id: build
+        if: steps.plan.outputs.has_applicable == 'true'
+        shell: bash
+        env:
+          MAVEN_BUILD_CMD: ${{ inputs.maven_build_cmd }}
+        run: |
+          set -euo pipefail
+          HAS_POM="$(python3 - "$PWD/target-repo" <<'PY'
+          import os, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          found = False
+          for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+              dirnames[:] = [d for d in dirnames if d not in (".git", "target", "node_modules") and not (pathlib.Path(dirpath) / d).is_symlink()]
+              if "pom.xml" in filenames:
+                  p = pathlib.Path(dirpath) / "pom.xml"
+                  if not p.is_symlink() and p.is_file():
+                      found = True
+                      break
+          print("true" if found else "false")
+          PY
+          )"
+          if [[ -z "$MAVEN_BUILD_CMD" || "$HAS_POM" != "true" ]]; then
+            echo "compile_ok=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          set +e
+          (cd "$PWD/target-repo" && bash -euo pipefail -c "$MAVEN_BUILD_CMD")
+          BUILD_RC=$?
+          set -e
+          if [[ "$BUILD_RC" -eq 0 ]]; then
+            echo "compile_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "compile_ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run xzhi CI check and adjudicate
+        shell: bash
+        env:
+          XZHI_BIN: ${{ steps.install.outputs.xzhi_bin }}
+          MANIFEST_PATH: ${{ steps.install.outputs.manifest_path }}
+          RULES_PACK: ${{ steps.install.outputs.rules_pack }}
+          RULES_VER: ${{ inputs.rules_version }}
+          RULES_SHA: ${{ inputs.rules_sha256 }}
+          BINDINGS_SHA: ${{ inputs.archunit_bindings_sha256 }}
+          POLICY_CONFIG: ${{ steps.policy.outputs.policy_config }}
+          TARGET_SHA: ${{ steps.ctx.outputs.target_sha }}
+          JAVA_CHECKS: ${{ steps.ctx.outputs.java_checks }}
+          PLAN_PATH: ${{ steps.plan.outputs.plan_path }}
+          HAS_APPLICABLE: ${{ steps.plan.outputs.has_applicable }}
+          COMPILE_OK: ${{ steps.build.outputs.compile_ok }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/xzhi-java-out"
+          CHECK_ARGS=(
+            check
+            --stage=ci
+            --repo "$PWD/target-repo"
+            --plan "$PLAN_PATH"
+            --results-out "$OUT_DIR/java-results.json"
+            --manifest "$MANIFEST_PATH"
+            --rules-pack "$RULES_PACK"
+            --policy-config "$POLICY_CONFIG"
+            --checks "$JAVA_CHECKS"
+            --verify-head
+            --expected-target-sha "$TARGET_SHA"
+            --json
+          )
+          if [[ "$HAS_APPLICABLE" == "true" ]]; then
+            if [[ "${COMPILE_OK:-false}" == "true" ]]; then
+              CHECK_ARGS+=(--compile-ok=true)
+            else
+              CHECK_ARGS+=(--compile-ok=false)
+            fi
+          fi
+          # Phase 1 runtime bundles do not ship mvnd (deferred to T2); Maven builds/enforcer default to
+          # controlled maven_build_cmd. When enforcer is explicitly enabled in xzhi check, bind --build-jdk
+          # strictly from the verified manifest JDK; missing manifest mvnd/JDK fails closed (exit 2:
+          # manifest_enforcer_build_bin_missing) instead of silently accepting unmanifested tools or UNCOVERED.
+          ENFORCER_JDK="$(python3 - "$PLAN_PATH" "$MANIFEST_PATH" <<'PY'
+          import json, pathlib, sys
+          plan = json.load(open(sys.argv[1], encoding="utf-8"))
+          if not any(e.get("applicable") and str(e.get("check_id", "")).split(".")[0].split(":")[0] == "enforcer" for e in plan.get("expectations", [])):
+              print("")
+              raise SystemExit(0)
+          tools = json.load(open(sys.argv[2], encoding="utf-8")).get("tools", {})
+          for key in ("build_jdk", "rule_runner_jdk"):
+              entry = tools.get(key)
+              if isinstance(entry, dict) and entry.get("path"):
+                  print(str(pathlib.Path(entry["path"]).parent.parent))
+                  raise SystemExit(0)
+          print("")
+          PY
+          )"
+          if [[ -n "$ENFORCER_JDK" ]]; then
+            CHECK_ARGS+=(--build-jdk "$ENFORCER_JDK")
+            if [[ -d "$HOME/.m2/repository" ]]; then
+              CHECK_ARGS+=(--maven-repo-local "$HOME/.m2/repository")
+            fi
+          fi
+          if [[ -n "$RULES_VER" ]]; then
+            CHECK_ARGS+=(--rules-version "$RULES_VER")
+          fi
+          if [[ -n "$RULES_SHA" ]]; then
+            CHECK_ARGS+=(--rules-sha256 "$RULES_SHA")
+          fi
+          if [[ -n "$BINDINGS_SHA" ]]; then
+            CHECK_ARGS+=(--archunit-bindings-sha256 "$BINDINGS_SHA")
+          fi
+          set +e
+          "$XZHI_BIN" "${CHECK_ARGS[@]}" > "$OUT_DIR/java-report.json"
+          RC=$?
+          set -e
+          cat "$OUT_DIR/java-report.json"
+          exit "$RC"
+
+      - name: Upload redacted java-check evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xzhi-java-check-evidence
+          path: |
+            ${{ runner.temp }}/xzhi-java-out/java-plan.json
+            ${{ runner.temp }}/xzhi-java-out/java-report.json
+            ${{ runner.temp }}/xzhi-java-out/java-results.json
+            ${{ runner.temp }}/xzhi-java-out/java-results.json.evidence.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  xzhi-gate:
+    name: xzhi-gate
+    needs: [secret-scan, java-check]
+    if: always()
+    runs-on: ${{ inputs.runs_on }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Enforce strict gate aggregation
+        shell: bash
+        env:
+          SECRET_RESULT: ${{ needs.secret-scan.result }}
+          JAVA_RESULT: ${{ needs.java-check.result }}
+        run: |
+          set -euo pipefail
+          echo "secret-scan=${SECRET_RESULT:-missing} java-check=${JAVA_RESULT:-missing}"
+          if [[ "${SECRET_RESULT:-}" != "success" ]]; then
+            echo "GATE BLOCKED: secret-scan result is '${SECRET_RESULT:-missing}' (expected 'success')" >&2
+            exit 1
+          fi
+          if [[ "${JAVA_RESULT:-}" != "success" ]]; then
+            echo "GATE BLOCKED: java-check result is '${JAVA_RESULT:-missing}' (expected 'success')" >&2
+            exit 1
+          fi
+          echo "GATE PASSED: all required checks succeeded"

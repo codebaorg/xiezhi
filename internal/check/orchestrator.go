@@ -36,8 +36,12 @@ type Options struct {
 	RepoPath               string
 	CallerCWD              string
 	ConfigPath             string
+	PolicyConfigPath       string
+	ExpectedChecks         []string
 	PlanPath               string
 	ResultsOutPath         string
+	VerifyHead             bool
+	ExpectedTargetSHA      string
 	MsgFile                string
 	IndexFile              string
 	GitleaksBin            string

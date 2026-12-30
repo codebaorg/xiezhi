@@ -352,18 +352,14 @@ try {
     $PmdIncluded = $true
   }
 
-  # 4. Copy templates (regular non-reparse files only)
+  # 4. Copy templates recursively (regular non-reparse files and directories only)
   $templatesSrc = Join-Path $RepoRoot "templates"
   if (Test-Path -LiteralPath $templatesSrc -PathType Container) {
     Assert-NoReparsePoint $templatesSrc "templates"
-    foreach ($item in Get-ChildItem -LiteralPath $templatesSrc -Force) {
-      if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-        Fail "refusing reparse point template: $($item.FullName)"
-      }
-      if ($item.PSIsContainer) {
-        Fail "refusing subdirectory in templates: $($item.FullName)"
-      }
-      Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $StageDir ("templates\" + $item.Name)) -Force
+    Assert-TreeNoReparsePoints $templatesSrc
+    $stageTemplates = Join-Path $StageDir "templates"
+    Get-ChildItem -LiteralPath $templatesSrc -Force | ForEach-Object {
+      Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $stageTemplates $_.Name) -Recurse -Force
     }
   }
 

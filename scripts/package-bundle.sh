@@ -372,20 +372,37 @@ PY
   PMD_INCLUDED=1
 fi
 
-# 4. Copy templates (regular non-symlink files only).
-for f in "${REPO_ROOT}/templates"/*; do
-  [ -e "$f" ] || continue
-  if [ -L "$f" ] || [ ! -f "$f" ]; then
-    printf 'error: refusing symlink or non-regular template: %s\n' "$f" >&2
-    exit 2
-  fi
-  base="$(basename -- "$f")"
-  cp -- "$f" "${STAGE_DIR}/templates/${base}"
-  case "$base" in
-    *.sh) chmod 0755 "${STAGE_DIR}/templates/${base}" ;;
-    *) chmod 0644 "${STAGE_DIR}/templates/${base}" ;;
-  esac
-done
+# 4. Copy templates recursively (regular non-symlink files and directories only).
+if [ -L "${REPO_ROOT}/templates" ]; then
+  printf 'error: refusing symlink templates directory: %s\n' "${REPO_ROOT}/templates" >&2
+  exit 2
+fi
+if [ -d "${REPO_ROOT}/templates" ]; then
+  python3 - "${REPO_ROOT}/templates" "${STAGE_DIR}/templates" <<'PY'
+import os, shutil, stat, sys
+src_root, dst_root = sys.argv[1:3]
+for cur_dir, dirnames, filenames in os.walk(src_root, followlinks=False):
+    dirnames.sort()
+    filenames.sort()
+    rel_dir = os.path.relpath(cur_dir, src_root)
+    dst_dir = dst_root if rel_dir == "." else os.path.join(dst_root, rel_dir)
+    os.makedirs(dst_dir, exist_ok=True)
+    for d in dirnames:
+        full_d = os.path.join(cur_dir, d)
+        if os.path.islink(full_d):
+            print(f"error: refusing symlink template directory: {full_d}", file=sys.stderr)
+            sys.exit(2)
+    for name in filenames:
+        src_p = os.path.join(cur_dir, name)
+        st = os.lstat(src_p)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            print(f"error: refusing symlink or non-regular template: {src_p}", file=sys.stderr)
+            sys.exit(2)
+        dst_p = os.path.join(dst_dir, name)
+        shutil.copyfile(src_p, dst_p)
+        os.chmod(dst_p, 0o755 if name.endswith(".sh") else 0o644)
+PY
+fi
 
 # 5. Generate strict schema_version=1 manifest.json (compatible with internal/runtime.LoadManifest).
 XZHI_REPO_ROOT="$REPO_ROOT" python3 - "$STAGE_DIR" "$VERSION" "$INSTALL_PREFIX" "$JRE_INCLUDED" "$TOOLS_INCLUDED" "$PMD_INCLUDED" <<'PY'

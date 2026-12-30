@@ -24,9 +24,10 @@ type ArchUnitOptions struct {
 	CheckID       string
 	JarPath       string
 	ClassesDirs   []string // real module target/classes directories
-	ConfigPath    string
-	BaselineDir   string // optional read-only baseline directory
-	CompileStatus CompileStatus
+	ConfigPath            string
+	BaselineDir           string // optional read-only baseline directory
+	AllowExternalBaseline bool   // true in protected CI mode when baseline is supplied outside the checked repo
+	CompileStatus         CompileStatus
 	Timeout       time.Duration
 }
 
@@ -107,7 +108,15 @@ func RunArchUnit(ctx context.Context, opts ArchUnitOptions) Result {
 	}
 	baselineAbs := ""
 	if opts.BaselineDir != "" {
-		abs, _, bErr := resolveWithinRepo(root, opts.BaselineDir, true)
+		var (
+			abs  string
+			bErr error
+		)
+		if opts.AllowExternalBaseline {
+			abs, bErr = resolveRepoRoot(opts.BaselineDir)
+		} else {
+			abs, _, bErr = resolveWithinRepo(root, opts.BaselineDir, true)
+		}
 		if bErr != nil {
 			if errors.Is(bErr, ErrFileMissing) {
 				return newResult(opts.CheckID, opts.Module, defaultID, verdict.StatusUncovered, ReasonArchUnitBaselineMissing, 0, 0)

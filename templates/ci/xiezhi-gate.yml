@@ -1,0 +1,22 @@
+name: xzhi-gate
+
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    # Pin to a full 40-char commit SHA from a promoted codebaorg/xiezhi release (>= 0.4.0).
+    # Never use floating @main; compat_manifest_ref defaults to this exact pinned job.workflow_sha.
+    uses: codebaorg/xiezhi/.github/workflows/ci-gate.yml@<40-char-commit-sha>
+    with:
+      # Optional: required only when ArchUnit is applicable and the repo commits .xiezhi/archunit-bindings.json.
+      # archunit_bindings_sha256: ${{ vars.XZHI_ARCHUNIT_BINDINGS_SHA256 }}
+      # Optional: supply pinned runtime/rules archive SHA-256 if compat-manifest.json at that ref does not embed them.
+      # runtime_version: "0.4.0"
+      # runtime_archive_sha256: "<64-char-lowercase-sha256>"
+      # rules_archive_sha256: "<64-char-lowercase-sha256>"
+      checks: "gitleaks,java"
