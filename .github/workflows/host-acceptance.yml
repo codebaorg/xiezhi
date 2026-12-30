@@ -28,6 +28,8 @@ jobs:
           CANDIDATE_TAG: ${{ inputs.candidate_tag }}
           TARGET: ${{ matrix.target }}
         run: |
+          # macOS / is SIP-protected; prefer runner .env XZHI_RUNNER_ACCEPTANCE_ROOT over vars.XZHI_ACCEPTANCE_ROOT (Linux/Windows fallback).
+          ACCEPTANCE_ROOT="${XZHI_RUNNER_ACCEPTANCE_ROOT:-${ACCEPTANCE_ROOT:-}}"
           test -n "$ACCEPTANCE_ROOT" || { echo "UNVERIFIED: acceptance runner is not prepared"; exit 1; }
           python scripts/host-acceptance.py collect --root "$ACCEPTANCE_ROOT" --tag "$CANDIDATE_TAG" --target "$TARGET" --out "$RUNNER_TEMP/host-evidence"
       - uses: actions/upload-artifact@v4
