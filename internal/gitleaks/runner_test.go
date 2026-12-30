@@ -378,9 +378,12 @@ func TestScanCommitRangeSuccessArgsRedactionAndIgnoreAllow(t *testing.T) {
 
 	argsFile := filepath.Join(t.TempDir(), "args.txt")
 	envFile := filepath.Join(t.TempDir(), "env.txt")
-	stub := makeStub(t, `printf '%s\n' "$@" > "`+argsFile+`"; env > "`+envFile+`"; printf '[{"RuleID":"generic-api-key","StartLine":1,"File":"feat.txt","Secret":"`+marker+`","Match":"`+marker+`"}]'; exit 42`)
+	// Use POSIX sh builtins (printf) instead of external `env` so the stub works even when
+	// isolated PATH points only to a non-/usr/bin git directory (e.g. /opt/homebrew/bin on macOS CI).
+	stub := makeStub(t, `printf '%s\n' "$@" > "`+argsFile+`"; printf 'GITLEAKS_CONFIG=%s\nGIT_CONFIG_PARAMETERS=%s\nGIT_CONFIG_NOSYSTEM=%s\nGIT_CONFIG_KEY_0=%s\nGIT_CONFIG_VALUE_0=%s\n' "$GITLEAKS_CONFIG" "$GIT_CONFIG_PARAMETERS" "$GIT_CONFIG_NOSYSTEM" "$GIT_CONFIG_KEY_0" "$GIT_CONFIG_VALUE_0" > "`+envFile+`"; printf '[{"RuleID":"generic-api-key","StartLine":1,"File":"feat.txt","Secret":"`+marker+`","Match":"`+marker+`"}]'; exit 42`)
 
 	t.Setenv("GITLEAKS_CONFIG", "/evil/gitleaks.toml")
+	t.Setenv("GIT_CONFIG_PARAMETERS", "evil=1")
 	res := ScanCommitRange(context.Background(), executil.SystemRunner{}, CommitRangeOptions{
 		Options:      Options{BinaryPath: stub, ConfigPath: cfg, IgnorePath: ign},
 		RepoRoot:     repo,
@@ -418,11 +421,19 @@ func TestScanCommitRangeSuccessArgsRedactionAndIgnoreAllow(t *testing.T) {
 	if strings.Join(gotArgs, "\x00") != strings.Join(wantArgs, "\x00") {
 		t.Fatalf("unexpected commit-range args:\ngot:  %v\nwant: %v", gotArgs, wantArgs)
 	}
-	rawEnv, _ := os.ReadFile(envFile)
-	if strings.Contains(string(rawEnv), "/evil/gitleaks.toml") ||
-		!strings.Contains(string(rawEnv), "GIT_CONFIG_NOSYSTEM=1") ||
-		!strings.Contains(string(rawEnv), "GIT_CONFIG_KEY_0=core.attributesfile") {
-		t.Fatalf("env not isolated: %s", rawEnv)
+	rawEnv, err := os.ReadFile(envFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envStr := string(rawEnv)
+	if strings.Contains(envStr, "/evil/gitleaks.toml") ||
+		strings.Contains(envStr, "evil=1") ||
+		!strings.Contains(envStr, "GITLEAKS_CONFIG=\n") ||
+		!strings.Contains(envStr, "GIT_CONFIG_PARAMETERS=\n") ||
+		!strings.Contains(envStr, "GIT_CONFIG_NOSYSTEM=1\n") ||
+		!strings.Contains(envStr, "GIT_CONFIG_KEY_0=core.attributesfile\n") ||
+		!strings.Contains(envStr, "GIT_CONFIG_VALUE_0=/dev/null\n") {
+		t.Fatalf("env not isolated: %q", envStr)
 	}
 }
 
@@ -430,7 +441,7 @@ func TestScanCommitRangeValidationEmptyRangeIgnoreAndStderr(t *testing.T) {
 	repo, baseSHA, targetSHA := makeTwoCommitRepo(t)
 	cfg, ign := makeTrustedFiles(t)
 	calledFile := filepath.Join(t.TempDir(), "called")
-	stub := makeStub(t, `touch "`+calledFile+`"; printf '[]'; exit 0`)
+	stub := makeStub(t, `: > "`+calledFile+`"; printf '[]'; exit 0`)
 
 	// Invalid SHAs (leading '-', uppercase, short, zero OID, mismatched length) must fail closed without invoking gitleaks.
 	badSHAs := []struct {
