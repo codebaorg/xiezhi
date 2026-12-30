@@ -359,7 +359,7 @@ func TestSetupHumanGuidanceCoversDryRunApplyAndCustomHooksPath(t *testing.T) {
 	r := Run(context.Background(), o)
 	h := r.Human()
 	if !strings.Contains(h, "Next:") ||
-		!strings.Contains(h, "xzhi setup --repo "+o.Repo+" --client claude --architecture archunit-bindings.json --apply") {
+		!strings.Contains(h, "xzhi setup --repo "+QuoteCLIArg(o.Repo)+" --client claude --architecture archunit-bindings.json --apply") {
 		t.Fatalf("dry-run human guidance missing --repo/--client/--architecture/--apply hint:\n%s", h)
 	}
 	if strings.Contains(h, secret) || strings.Contains(h, "<bindings.json>") {
@@ -378,13 +378,13 @@ func TestSetupHumanGuidanceCoversDryRunApplyAndCustomHooksPath(t *testing.T) {
 	o.Mode = "dry-run"
 	r = Run(context.Background(), o)
 	h = r.Human()
-	if !strings.Contains(h, "xzhi setup --repo "+o.Repo+" --client claude --architecture "+archFile+" --apply") {
+	if !strings.Contains(h, "xzhi setup --repo "+QuoteCLIArg(o.Repo)+" --client claude --architecture "+QuoteCLIArg(archFile)+" --apply") {
 		t.Fatalf("dry-run without candidate missing preserved flags:\n%s", h)
 	}
 	o.Mode = "apply"
 	r = Run(context.Background(), o)
 	h = r.Human()
-	if r.ExitCode != 0 || !strings.Contains(h, "xzhi doctor --repo "+o.Repo+" --stage pre-commit --strict") {
+	if r.ExitCode != 0 || !strings.Contains(h, "xzhi doctor --repo "+QuoteCLIArg(o.Repo)+" --stage pre-commit --strict") {
 		t.Fatalf("apply human guidance missing target-repo doctor verification hint (rc=%d):\n%s", r.ExitCode, h)
 	}
 
@@ -395,7 +395,7 @@ func TestSetupHumanGuidanceCoversDryRunApplyAndCustomHooksPath(t *testing.T) {
 	}
 	r2 := Run(context.Background(), o2)
 	h2 := r2.Human()
-	if r2.Error != "custom_hooks_path_requires_manual_integration" || !strings.Contains(h2, "Hint:") || !strings.Contains(h2, "core.hooksPath") || !strings.Contains(h2, o2.Repo) {
+	if r2.Error != "custom_hooks_path_requires_manual_integration" || !strings.Contains(h2, "Hint:") || !strings.Contains(h2, "core.hooksPath") || !strings.Contains(h2, QuoteCLIArg(o2.Repo)) {
 		t.Fatalf("custom_hooks_path human guidance missing targeted Hint:\n%s", h2)
 	}
 	if strings.Contains(h2, secret) {

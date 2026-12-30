@@ -244,7 +244,7 @@ func TestReadinessExplainsMissingRepoInvalidRepoAndMissingSetup(t *testing.T) {
 		t.Fatalf("git init: %v %s", err, out)
 	}
 	rep = RunWithOptions(context.Background(), stubVersionRunner{}, Options{Repo: rawRepo, Stage: "pre-commit", EvidenceDir: t.TempDir()})
-	if got := rep.Readiness["git_hooks"]; got.Status != "NOT_READY" || got.Reason != "setup_not_applied" || !strings.Contains(got.NextStep, "xzhi setup --repo "+rawRepo+" --dry-run") {
+	if got := rep.Readiness["git_hooks"]; got.Status != "NOT_READY" || got.Reason != "setup_not_applied" || !strings.Contains(got.NextStep, "xzhi setup --repo "+setupcmd.QuoteCLIArg(rawRepo)+" --dry-run") {
 		t.Fatalf("setup_not_applied readiness: %+v", got)
 	}
 	if got := rep.Readiness["codex"]; got.Status != "UNVERIFIED" || got.Reason != "setup_not_applied" || got.NextStep == "" {
@@ -397,7 +397,7 @@ func TestReadinessSeparatesGitHooksAndArchitectureReasons(t *testing.T) {
 		RulesPack:    rules4,
 		Version:      "0.4.0",
 	})
-	if got := rep.Readiness["git_hooks"]; got.Reason != "setup_drift_or_incomplete" || strings.Contains(got.NextStep, "&&") || !strings.Contains(got.NextStep, repo4) {
+	if got := rep.Readiness["git_hooks"]; got.Reason != "setup_drift_or_incomplete" || strings.Contains(got.NextStep, "&&") || !strings.Contains(got.NextStep, setupcmd.QuoteCLIArg(repo4)) {
 		t.Fatalf("drift NextStep must name target repo and avoid && chaining: %+v", got)
 	}
 
